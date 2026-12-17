@@ -1,0 +1,25 @@
+# Default permission policy (spec §6.12).
+#
+# The policy engine (permissions/policy.py) lands in step 2/3.  This file
+# documents the effective defaults; rules are matched strictly and the
+# strictest match wins.  Unknown tools or risk categories deny by default.
+
+[defaults]
+approval_mode = "ask"            # ask | auto
+allow_workspace_reads = true
+ask_before_workspace_writes = true   # ask on first use per session
+ask_before_commands = true           # sandboxed via bubblewrap
+deny_privilege_escalation = true
+
+[rules]
+# tool action                        decision
+workspace_read = "allow"             # read/search inside active workspace
+workspace_write = "ask_first_use"    # write/edit inside active workspace
+delete = "ask"                       # every time
+command = "ask"                      # executed in bwrap, never on host
+shell_network = "deny"               # browser/API use separate policy
+privilege_escalation = "deny"        # sudo, pkexec, system services, kernel
+package_install = "deny"             # host package managers
+home_directory = "deny"              # ~/.ssh, browser profiles, token stores
+outside_roots = "deny"               # unless explicitly authorized
+unknown = "deny"

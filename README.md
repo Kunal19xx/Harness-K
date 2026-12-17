@@ -1,0 +1,65 @@
+# local-agent
+
+Local general-purpose agent harness around the `bchat` Textual chat UI,
+built to `local_agent_harness_spec.md` (in the parent directory).
+
+- **Runtime:** Python 3.14, asyncio, Textual TUI
+- **Model:** Basalt (OpenAI-compatible streaming), `http://127.0.0.1:8080`
+- **Isolation:** Bubblewrap (`bwrap`) for all shell execution; fails closed
+- **Storage:** SQLite + ordinary files under `~/.local/share/local-agent`
+
+## Build steps
+
+Implemented step by step; each step's tests must pass before the next
+capability is enabled (spec §16, §17).
+
+- [x] **Step 0 — Scaffold**: repo layout, typed contracts (§5), typed errors
+      (§13), config loader + validation (§6.15/§12), example config/prompts,
+      unit tests.
+- [ ] **Step 1 — Stabilize chat (Phase 1)**: async model client with SSE
+      streaming + cancellation (§6.2), SQLite sessions (§6.13), app
+      lifecycle (§6.1), migrate `bchat.py` into `ui/` + `app/` preserving
+      behavior.
+- [ ] **Step 2 — Tool protocol + read-only tools (Phase 2)**: registry +
+      strict validation (§6.5), `read_file`/`list_directory`/`search_files`
+      (§6.6), agent loop skeleton (§6.3), Chat/Agent modes.
+- [ ] **Step 3 — Bubblewrap terminal (Phase 3)**: sandbox profiles/argv/
+      supervision (§6.8, §9), `run_command` (§6.7), approvals + audit
+      (§6.12), adversarial isolation tests before enabling.
+- [ ] **Step 4 — File modification (Phase 4)**: `write_file`/`edit_file`/
+      `apply_patch`, atomic writes, diff approval.
+- [ ] **Step 5 — Skills + prompts (Phase 5)**: TOML manifests, on-demand
+      loading, ranking (§6.11), prompt composition (§6.4/§10).
+- [ ] **Step 6 — Browser + HTTP (Phase 6)**: lazy browser worker, SSRF/
+      redirect filtering (§6.9), restricted `http_request` (§6.10).
+- [ ] **Step 7 — Memory + polish (Phase 7)**: notes + FTS (§6.14), context
+      compaction, session management, UI indicators, performance profiling.
+
+## Documented deviations from the spec layout
+
+- `errors.py` at the project root holds the shared typed-error hierarchy
+  (§13); the spec lists no module for them.
+- Spec §5 contracts live in area modules: `ChatMessage`/model events in
+  `model/schemas.py`, `ToolCall`/`ToolResult`/`ToolSpec` in
+  `tools/protocol.py`, `AgentConfig`/`AgentState` in `agent/state.py`
+  ("small modules may be consolidated", §3).
+- `AgentConfig` gains three optional fields with spec §8 defaults
+  (`max_aggregate_tool_output_chars`, `max_repeated_identical_calls`,
+  `approval_timeout_seconds`); §5 field order and semantics are unchanged.
+- `[permissions].approval_mode` is authoritative and synced into
+  `AgentConfig.approval_mode` at load time.
+
+## Development
+
+```sh
+uv venv .venv --system-site-packages   # offline: reuses system textual/rich/httpx/pytest
+.venv/bin/python main.py               # config smoke check
+.venv/bin/python -m pytest             # run tests
+```
+
+Async tests use the already-installed `anyio` pytest plugin (no network
+needed for `pytest-asyncio`).  A regular `uv pip install -e ".[dev]"`
+works once a PyPI mirror is reachable.
+
+Environment overrides: `LOCAL_AGENT_BASE_URL` (legacy `BCHAT_URL`),
+`LOCAL_AGENT_DATA_DIR`.

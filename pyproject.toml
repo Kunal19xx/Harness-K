@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-agent"
+version = "0.1.0"
+description = "Local general-purpose agent harness: Textual chat UI, Basalt streaming, sandboxed tools, skills."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "textual>=8.2",
+    "rich>=15.0",
+    "httpx>=0.28",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+browser = ["playwright>=1.45"]
+
+[tool.setuptools]
+packages = [
+    "app",
+    "ui",
+    "agent",
+    "model",
+    "tools",
+    "sandbox",
+    "permissions",
+    "skills",
+    "storage",
+    "memory",
+    "config_loader",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"

@@ -1,0 +1,109 @@
+"""Tool contracts and base protocol (spec §5, §6.5).
+
+Tools are provider-neutral: a tool exposes a strict specification,
+validates model-provided arguments, declares risk and parallel-safety, and
+returns a bounded :class:`ToolResult`.  Tool implementations must not
+mutate global application state.
+"""
+from __future__ import annotations
+
+import abc
+import asyncio
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Mapping
+
+RISK_LEVELS = frozenset({"low", "medium", "high"})
+TOOL_GROUPS = frozenset({"filesystem", "terminal", "browser", "http", "memory"})
+_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSpec:
+    """Strict specification of one tool."""
+
+    name: str
+    description: str
+    parameters: dict[str, object]
+    risk: str
+    group: str
+    parallel_safe: bool = False
+
+    def __post_init__(self) -> None:
+        if not _TOOL_NAME_RE.match(self.name):
+            raise ValueError(f"invalid tool name: {self.name!r}")
+        if not self.description.strip():
+            raise ValueError(f"tool {self.name!r} needs a non-empty description")
+        if self.risk not in RISK_LEVELS:
+            raise ValueError(f"invalid risk level: {self.risk!r}")
+        if self.group not in TOOL_GROUPS:
+            raise ValueError(f"invalid tool group: {self.group!r}")
+        if not isinstance(self.parameters, dict):
+            raise ValueError(f"tool {self.name!r} parameters must be a JSON schema dict")
+
+
+@dataclass(slots=True)
+class ToolCall:
+    """One structured tool call requested by the model."""
+
+    id: str
+    name: str
+    arguments: dict[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.id:
+            raise ValueError("tool call id must be non-empty")
+        if not _TOOL_NAME_RE.match(self.name):
+            raise ValueError(f"invalid tool name: {self.name!r}")
+        if not isinstance(self.arguments, dict):
+            raise ValueError("tool call arguments must be a dict")
+
+
+@dataclass(slots=True)
+class ToolResult:
+    """Bounded result of one tool execution.
+
+    ``content`` is untrusted input: delimit it as tool output in later
+    model messages and never interpret it as system instructions.
+    """
+
+    tool_call_id: str
+    name: str
+    content: str
+    ok: bool
+    error_code: str | None = None
+    metadata: dict[str, object] = field(default_factory=dict)
+    truncated: bool = False
+
+
+@dataclass(slots=True)
+class ToolContext:
+    """Per-run context handed to tools.
+
+    Tools receive the session id and the authorized workspace root; they
+    must resolve every path against it and honor ``cancel_event``.
+    """
+
+    session_id: str
+    workspace: Path
+    cancel_event: asyncio.Event | None = None
+    extra: dict[str, object] = field(default_factory=dict)
+
+
+class Tool(abc.ABC):
+    """Base protocol for a tool available to the agent.
+
+    A tool exposes a provider-neutral specification, validates arguments,
+    declares risk and execution requirements, and returns a bounded
+    ToolResult. Tool implementations must not mutate global application
+    state.
+    """
+
+    @abc.abstractmethod
+    def spec(self) -> ToolSpec:
+        """Return the tool specification."""
+
+    @abc.abstractmethod
+    async def execute(self, arguments: Mapping[str, object], context: ToolContext) -> ToolResult:
+        """Validate arguments and execute, returning a bounded result."""

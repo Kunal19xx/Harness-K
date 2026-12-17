@@ -1,0 +1,55 @@
+# local-agent settings (spec §12).  Values shown are the documented
+# defaults; delete keys to fall back to them.  Never put secrets here.
+# Environment overrides: LOCAL_AGENT_BASE_URL (or legacy BCHAT_URL),
+# LOCAL_AGENT_DATA_DIR.
+
+[model]
+base_url = "http://127.0.0.1:8080"
+model = "qwen4-35b-a3b"
+temperature = 0.2
+request_timeout = 900
+
+[app]
+data_dir = "~/.local/share/local-agent"
+default_mode = "chat"
+max_context_tokens = 100000
+
+[agent]
+max_steps = 20
+max_tool_calls = 30
+max_parallel_tools = 2
+tool_timeout_seconds = 30
+max_tool_output_chars = 20000
+# Spec §8 loop limits (optional; safe defaults shown):
+max_aggregate_tool_output_chars = 60000
+max_repeated_identical_calls = 2
+approval_timeout_seconds = 120
+
+[workspace]
+default_root = "~/Agents/workspace"
+allowed_roots = ["~/Agents/workspace"]
+
+[sandbox]
+enabled = true
+default_profile = "workspace"
+network = false
+require_bwrap = true
+
+[permissions]
+approval_mode = "ask"
+allow_workspace_reads = true
+ask_before_workspace_writes = true
+ask_before_commands = true
+deny_privilege_escalation = true
+
+[skills]
+enabled = true
+roots = ["~/.local/share/local-agent/skills", "./skills"]
+auto_select = false
+
+[tools]
+filesystem = true
+terminal = true
+browser = false
+http = false
+memory = true
