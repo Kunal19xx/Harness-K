@@ -1,13 +1,14 @@
 # Handover — local-agent harness
 
-Snapshot at the end of **Step 2**. Read this first if you are picking the
+Snapshot at the end of **Step 3**. Read this first if you are picking the
 work up cold.
 
 - **Spec:** `local_agent_harness_spec.md` (repo root). This is the source
   of truth; section numbers below (`§n`) refer to it.
 - **Repo:** `https://github.com/Kunal19xx/Harness-K.git`, branch `master`.
-- **Last commit:** `730199f` — "Step 2: tool protocol + read-only tools + agent loop".
-- **Test status:** `137 passed, 3 skipped` (skips are the opt-in live
+- **Last commit:** `de1aaa2` — "Step 3: Bubblewrap sandbox, run_command,
+  approvals + audit".
+- **Test status:** `206 passed, 4 skipped` (skips are the opt-in live
   Basalt tests; see "Running tests" below).
 
 ---
@@ -23,8 +24,8 @@ Each step's tests must pass before the next capability is enabled.
 | — | Flatten `local-agent/` → repo root, default port 8080→800 | — | ✅ `3be0b8a` |
 | 1 | Stabilize chat: SSE client (§6.2), SQLite sessions (§6.13), lifecycle (§6.1), migrate `bchat.py` → `ui/`+`app/` | Phase 1 | ✅ `177167d` |
 | 2 | Tool protocol + registry (§6.5), read-only FS tools (§6.6), agent loop (§6.3), Chat/Agent modes | Phase 2 | ✅ `730199f` |
-| **3** | **Bubblewrap terminal: sandbox profiles (§6.8, §9), `run_command` (§6.7), approvals + audit (§6.12), adversarial isolation tests** | **Phase 3** | **← next** |
-| 4 | File modification: `write_file`/`edit_file`/`apply_patch`, atomic writes, diff approval | Phase 4 | ⬜ |
+| 3 | Bubblewrap terminal: sandbox profiles (§6.8, §9), `run_command` (§6.7), approvals + audit (§6.12), adversarial isolation tests | Phase 3 | ✅ `de1aaa2` |
+| **4** | **File modification: `write_file`/`edit_file`/`apply_patch`, atomic writes, diff approval** | **Phase 4** | **← next** |
 | 5 | Skills + prompts: TOML manifests, ranking (§6.11), composition (§6.4/§10) | Phase 5 | ⬜ |
 | 6 | Browser + HTTP (§6.9/§6.10), SSRF/redirect filtering | Phase 6 | ⬜ |
 | 7 | Memory + FTS (§6.14), context compaction, UI polish, profiling | Phase 7 | ⬜ |
@@ -63,8 +64,10 @@ tools/
   protocol.py            # ToolSpec, ToolCall, ToolResult, ToolContext, Tool base (§5)
   registry.py            # ToolRegistry, register_tool, validate_tool_arguments (§6.5)
   filesystem.py          # read_file, list_directory, search_files (§6.6)
+  terminal.py            # run_command + (disabled-by-default) command sessions (§6.7)
 permissions/
   policy.py              # classify_tool_action, evaluate_permission, audit log (§6.12)
+  approval.py            # request_approval broker; fails closed (§6.12)
 ui/
   chat.py                # ChatApp (full bchat port + agent mode)
   messages.py            # UserMsg, SysMsg, AssistantMsg, ToolActivityMsg
@@ -72,13 +75,17 @@ ui/
 app/
   application.py         # Services, Application, create/start/shutdown (§6.1)
   events.py              # StatusEvent, AgentActivityEvent, AgentStepEvent
-sandbox/                 # ← EMPTY: Step 3 target (bubblewrap.py, profiles.py)
+sandbox/
+  profiles.py            # SandboxProfile, get_sandbox_profile (§6.8/§9)
+  bubblewrap.py          # build_bwrap_argv, validate_sandbox_environment,
+                         # validate_workspace_path, supervise_process (§6.8)
 skills/                  # ← EMPTY: Step 5 target
 memory/                  # ← EMPTY: Step 7 target
 workspaces/              # default workspace root placeholder (.gitkeep)
 tests/
   unit/                  # contracts, config, storage, streaming, model events,
-                         # registry, filesystem tools, permissions policy
+                         # registry, filesystem + terminal tools, permissions policy
+  sandbox/               # profiles, bubblewrap argv/supervision, adversarial isolation
   integration/           # model client, UI smoke, agent loop, Basalt live (opt-in)
 ```
 
@@ -105,10 +112,14 @@ These are deliberate; see the "Documented deviations" section of
   optional kwargs (`emit`, `policy`, `workspace`, `context`,
   `timeout_seconds`) so the loop can stream UI events and receive the
   policy + authorized root. Positional spec params are unchanged.
-- **Approvals fail closed until Step 3:** actions that require approval
-  currently return `approval_required` instead of blocking on a UI that
-  does not exist yet. Step 3 adds `permissions/approval.py`
-  (`request_approval`).
+- **Approvals are implemented (Step 3):** `permissions/approval.py`
+  (`request_approval`) brokers the in-UI Approve/Deny prompt. A missing
+  handler, a handler error, a timeout, or cancellation all **fail closed
+  with a denial**, and approval binds only to the displayed action + exact
+  arguments. `ToolActivityMsg.status` gained an `awaiting_approval` value.
+- **Shell never touches the host:** `run_command` builds a `bwrap` argv
+  (never a host shell string) and fails closed with `sandbox_unavailable`
+  when the capability probe fails — there is no host-execution fallback.
 - **One shared pooled `httpx.AsyncClient`** in `model/client.py`;
   `set_http_client_factory()` lets tests inject transports.
 
@@ -172,133 +183,97 @@ Async tests use the **anyio** pytest plugin (markers
 
 ---
 
-## 6. Step 3 — what to build (Bubblewrap terminal, Phase 3)
+## 6. Step 3 — completed (Bubblewrap terminal, Phase 3)
 
-Spec references: §6.7 (`tools/terminal.py`), §6.8
-(`sandbox/bubblewrap.py`, `sandbox/profiles.py`), §9 (profiles +
-implementation notes), §6.12 (`permissions/approval.py`), §16 Phase 3.
+Shipped in `de1aaa2`.  Spec refs: §6.7 (`tools/terminal.py`), §6.8 + §9
+(`sandbox/`), §6.12 (`permissions/approval.py`), §16 Phase 3.
 
-### 6.1 New modules to create
+### 6.1 What was built
 
-- **`sandbox/profiles.py`** — `SandboxProfile` (immutable) +
-  `get_sandbox_profile(name)`. Profiles: `workspace` (default),
-  `workspace-network` (explicit config only), `browser` (separate, no
-  workspace access). Unknown profiles must **fail closed**. A profile
-  defines mounts, network access, writable roots, env allowlist, process
-  limits, timeouts. Also `SandboxCheck` for the capability report.
+- **`sandbox/profiles.py`** — frozen `SandboxProfile` +
+  `get_sandbox_profile(name)`.  Profiles: `workspace` (default),
+  `workspace-network`, `browser`; unknown names raise `ValueError`
+  (**fail closed**).  `WORKSPACE_MOUNT_POINT = "/workspace"`; default env
+  allowlist `PATH/LANG/LC_ALL/TERM` (host `HOME` excluded — the argv
+  builder sets a sandbox-local `HOME`).  `VALID_PROFILE_NAMES` /
+  `all_profile_names()` exported for the config validator.
 - **`sandbox/bubblewrap.py`**:
-  - `build_bwrap_argv(profile, workspace, cwd, command, env) -> list[str]`
-    — argv list, **no shell string**. Read-only system runtime mounts
-    (remember `/usr` **and** `/lib64`), private `/tmp`, minimal `/dev`,
-    writable bind only for the active workspace, fixed cwd under
-    workspace, network namespace off by default. Never expose host home,
-    SSH agent, D-Bus, Wayland/X11, browser profile, credentials, or
-    arbitrary `/run`.
+  - `build_bwrap_argv(...)` — returns an **argv list** (never a host shell
+    string).  Arch-aware read-only runtime mounts (`/usr`, `/lib64`,
+    `/lib`), `--dev /dev`, private `--tmpfs /tmp`, workspace bind +
+    `--chdir`, `--clearenv` + env allowlist + sandbox-local `HOME`, and
+    `prlimit` rlimits (`--name=value` form — the space form exits 127).
+    Network namespace off unless the profile allows it.
   - `validate_sandbox_environment() -> SandboxCheck` — bwrap present +
-    namespace features; clear capability report; do **not** auto-weaken
-    isolation.
-  - `validate_workspace_path(path, workspace, must_exist=False) -> Path`
-    — resolve + reject traversal/unauthorized absolute/symlink escape;
-    recheck immediately before access (TOCTOU). (Note: `tools/
-    filesystem.py` already has `resolve_authorized_path`; reconcile or
-    reuse it — avoid two divergent implementations.)
+    probe; **probed once at startup** in `create_application` and surfaced
+    via `/sandbox`.  Does not auto-weaken isolation.
+  - `validate_workspace_path(...)` — delegates to
+    `tools.filesystem.resolve_authorized_path` (single implementation, no
+    divergence).
   - `supervise_process(argv, timeout_seconds, output_limit_bytes,
-    cancel_event=None, env=None) -> ProcessResult` — launch without a
-    host shell; bounded stdout/stderr capture that keeps draining (avoid
-    deadlock); timeout/cancellation; **process-group kill + reap all
-    children**; structured status.
-- **`tools/terminal.py`** — `run_command(command, cwd=".",
-  timeout_seconds=30.0, env=None, profile="workspace", context=None)`,
-  plus `start_command_session` / `send_command_input` /
-  `close_command_session` (interactive sessions are **disabled by
-  default**, time-limited, tied to one workspace). Treat command text as
-  untrusted; fixed shell entry point inside the sandbox; never
-  concatenate model-controlled values into a host-side launcher. **Never
-  fall back to host execution if bwrap is unavailable** (fail closed).
+    cancel_event=None, env=None) -> ProcessResult` — bounded output that
+    keeps draining, timeout/cancellation, **process-group SIGTERM→SIGKILL
+    kill + reap**.  No host-execution fallback.
+- **`tools/terminal.py`** — `RunCommandTool` (`run_command`, **high** risk,
+  `parallel_safe=False`).  The command string is a **single argv element**
+  to a fixed `/usr/bin/bash -c` *inside* the sandbox; it is never
+  concatenated into a host launcher.  Output bounded (`_MAX_RESULT_CHARS`,
+  `context.extra["max_output_chars"]`).  Error codes:
+  `invalid_arguments` / `cancelled` / `path_denied` / `invalid_path` /
+  `denied` / `sandbox_unavailable` / `sandbox_error` / `timeout`.  A
+  non-zero exit is **data** (`ok` stays True); timeout/cancel are tool
+  failures.  Model-requestable profiles are limited to `("workspace",)`
+  unless `context.extra["allowed_profiles"]` widens.  Interactive
+  `CommandSession` API exists but is **disabled by default**
+  (`set_sessions_enabled`) and is not a model tool.
 - **`permissions/approval.py`** — `request_approval(action, reason,
-  timeout_seconds=120.0) -> ApprovalResult`. Show exact command/targets/
-  side effects; approval applies only to the displayed action + exact
-  arguments; **timeout means denial**. This replaces the current
-  fail-closed `approval_required` path in `agent/loop.py`.
-- **Contracts still missing** (referenced by spec, not yet defined
-  anywhere): `SandboxProfile`, `SandboxCheck`, `ProcessResult`,
-  `CommandSession`, `ApprovalResult`. Define them (likely in
-  `sandbox/` + `permissions/` or a small contracts module).
+  timeout_seconds=120.0, cancel_event=None) -> ApprovalResult`.  Missing
+  handler, handler exception, timeout, and cancellation all **fail closed
+  (denial)**; approval binds to the displayed action + exact arguments.
+- **Wiring** — `agent/loop.py::default_registry()` registers the terminal
+  tools and turns `DECISION_ASK` into an `awaiting_approval` activity +
+  `request_approval` (granted → execute; denied/timeout → audit + fail with
+  `approval_denied`/`approval_timeout`).  `app/application.py` probes the
+  sandbox once and configures the audit log (`<data_dir>/audit.log`).
+  `ui/chat.py` mounts the Approve/Deny prompt, adds `/sandbox`, and includes
+  `run_command` in `_enabled_tool_names()` when `[tools].terminal`.
 
-### 6.2 Integration points already in place
+### 6.2 Isolation verified adversarially (§16 Phase 3)
 
-- `agent/loop.py::default_registry()` currently registers only
-  `default_filesystem_tools()`. **Add the terminal tool here** (and keep
-  it gated so it is only exposed when `[tools].terminal` is enabled).
-- `ui/chat.py::_enabled_tool_names()` currently returns only the
-  filesystem names based on `self.tools_cfg.filesystem`. **Add
-  `run_command` when `self.tools_cfg.terminal` is true.**
-- `config/settings.toml` already has `[sandbox]`
-  (`enabled`, `default_profile`, `network`, `require_bwrap`) and
-  `[permissions].ask_before_commands = true`. `config_loader` already
-  validates `sandbox.default_profile ∈ {workspace, workspace-network,
-  browser}` and rejects `network=true` with `default_profile=
-  "workspace"`.
-- `permissions/policy.py::classify_tool_action` already maps
-  `run_command`-style names to **high** risk and denies escalation;
-  `evaluate_permission` returns **ask** for high-risk in `ask` mode.
-  Step 3 wires that "ask" to the real `request_approval` UI instead of
-  failing closed.
-- The audit log (`record_audit_event`, redacted JSON-lines) already
-  exists in `permissions/policy.py`; extend it for command approvals.
+`tests/sandbox/test_isolation.py` **actually runs** (not skipped) on this
+box and confirms, from inside the `workspace` profile: cannot read
+`/etc/shadow` or host `~/.ssh`; `$HOME` is `/workspace`; cannot write
+outside the workspace; private `/tmp`; symlink + relative-traversal escapes
+contained; no network egress; host env secrets invisible; `yes x` bounded;
+timeout kills; cancellation terminates; a SIGTERM-ignoring process is
+killed via SIGKILL escalation.  Plus `test_profiles.py` (13) and
+`test_bubblewrap.py` (20) for profiles/argv/supervision.
 
-### 6.3 Isolation must be verified adversarially before enabling
+### 6.3 Test status
 
-Spec §16 Phase 3 is explicit: **"Verify isolation with adversarial
-tests before enabling terminal."** Add tests that attempt, from inside
-the sandbox, to:
-- read/write outside the workspace (e.g. `~/.ssh`, `/etc/shadow`),
-- reach the network (with the `workspace` no-network profile),
-- escape via symlink/traversal,
-- see host env secrets,
-- exceed output/time limits,
-- spawn processes that survive cancellation.
+Offline suite: **`206 passed, 4 skipped`** (skips = opt-in live Basalt
+tests).  The live `run_command` end-to-end test (model → sandbox → output,
+`approval_mode="auto"`) passes against Basalt `:8080`.
 
-All must fail (be denied/blocked). Only then register `run_command` in
-the default registry.
+---
 
-### 6.4 Profile specifics (§9)
+## 6b. Step 4 — what to build next (file modification, Phase 4)
 
-- `workspace`: new mount/PID/IPC/UTS/net namespaces; read-only system
-  runtime mounts for chosen binaries; writable bind only for the active
-  workspace; private `/tmp` + minimal `/dev`; no host home; no `/run`,
-  D-Bus, Wayland, X11, SSH-agent, browser sockets; no host network;
-  minimal env allowlist (`PATH`, sandbox-local `HOME`, `LANG`, `LC_ALL`,
-  `TERM`, + explicitly approved vars); fixed cwd under workspace;
-  process/file-size/open-file/output/wall-clock limits; no privilege
-  escalation or host package manager.
-- `workspace-network`: enable only after explicit configuration; a
-  network namespace alone is **not** egress filtering; prefer a
-  host-side network broker with destination allowlisting.
-- `browser`: separate from shell; no workspace access by default;
-  dedicated download quarantine; validate destination on every
-  navigation/redirect.
+Spec refs: §6.6 (`write_file`/`edit_file`/`apply_patch`), §16 Phase 4.
 
-### 6.5 Suggested Step 3 sequence (test-gated)
-
-1. `sandbox/profiles.py` + `SandboxProfile`/`SandboxCheck` contracts +
-   unit tests (profile lookup, fail-closed on unknown).
-2. `sandbox/bubblewrap.py::build_bwrap_argv` + argv unit tests (assert
-   `/lib64` present, no host home, network off by default).
-3. `validate_sandbox_environment` + a live check that the workspace
-   profile actually runs `/usr/bin/true` under bwrap on this box.
-4. `supervise_process` + timeout/output-cap/cancellation/process-group
-   tests.
-5. `validate_workspace_path` (reconcile with `resolve_authorized_path`).
-6. `tools/terminal.py::run_command` + unit tests with a fake argv
-   builder; wire into `default_registry` + `_enabled_tool_names` **but
-   keep it disabled** until isolation tests pass.
-7. `permissions/approval.py::request_approval` + UI approval prompt;
-   replace the fail-closed `approval_required` branch in `agent/loop.py`.
-8. Adversarial isolation tests (§6.3). Only then flip
-   `[tools].terminal` on and register `run_command` by default.
-9. Update README (check off Step 3, note deviations), run full suite +
-   live tests, commit.
+- Add the editing tools (extend `tools/filesystem.py` or a new
+  `tools/editing.py`): `write_file`, `edit_file` (exact-match replace),
+  `apply_patch` (diff/patch).  **Atomic writes** (tmp file + `os.replace`),
+  path authorization via `resolve_authorized_path`, bounded `ToolResult`s.
+- Risk: writes are **medium** — `permissions/policy.py::classify_tool_action`
+  already maps `write/edit/patch/delete/remove` → medium.  In `ask` mode
+  these must surface the approval prompt showing a **diff** for review
+  before executing.
+- Wire into `default_registry()` + `_enabled_tool_names()` behind
+  `[tools].filesystem` (already enabled), but gate on the diff-approval UI
+  landing first.
+- Tests: atomic-write crash safety, traversal/authorization denial, diff
+  rendering, medium-risk approval flow, agent-loop integration.
 
 ---
 
