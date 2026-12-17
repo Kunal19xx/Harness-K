@@ -33,7 +33,7 @@ def test_shipped_settings_file_loads():
 
 def test_empty_file_gives_documented_defaults(tmp_path):
     config = load_config(write_toml(tmp_path, ""))
-    assert config.model.base_url == "http://127.0.0.1:8080"
+    assert config.model.base_url == "http://127.0.0.1:800"
     assert config.model.model == "qwen4-35b-a3b"
     assert config.model.temperature == 0.2
     assert config.model.request_timeout == 900.0

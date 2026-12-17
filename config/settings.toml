@@ -4,7 +4,7 @@
 # LOCAL_AGENT_DATA_DIR.
 
 [model]
-base_url = "http://127.0.0.1:8080"
+base_url = "http://127.0.0.1:800"
 model = "qwen4-35b-a3b"
 temperature = 0.2
 request_timeout = 900

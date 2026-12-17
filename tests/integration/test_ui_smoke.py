@@ -1,0 +1,170 @@
+"""Headless UI smoke tests for the migrated chat interface (spec §11, §15).
+
+Uses Textual's Pilot; the model client is replaced with a fake stream so no
+network access is required.
+"""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import ui.chat as chat_module
+from app.application import Application, Services
+from config_loader.loader import load_config
+from model.schemas import ChatMessage, ModelEvent, ModelEventKind, ModelInfo
+from storage.database import initialize_database
+from storage.sessions import SessionStore
+from ui.chat import ChatApp, Prompt
+from ui.messages import AssistantMsg, UserMsg
+
+
+def make_host(tmp_path):
+    db_path = tmp_path / "agent.db"
+    db = initialize_database(db_path)
+    config = load_config()
+    # Point config at the temp data dir without touching the user's real one.
+    config.app.data_dir = tmp_path
+    return Application(services=Services(config=config, db=db, store=SessionStore(db)))
+
+
+def fake_events():
+    async def gen(*args, **kwargs):
+        yield ModelEvent(kind=ModelEventKind.REASONING_DELTA, text="pondering ")
+        yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="Hello ")
+        yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="there")
+        yield ModelEvent(kind=ModelEventKind.USAGE, usage={"prompt_tokens": 12, "completion_tokens": 2})
+        yield ModelEvent(kind=ModelEventKind.TIMING, timing={"predicted_per_second": 30.0})
+        yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    return gen
+
+
+@pytest.mark.anyio
+async def test_send_message_renders_and_persists(tmp_path, monkeypatch):
+    monkeypatch.setattr(chat_module, "stream_chat_completion", fake_events())
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        prompt.text = "hello"
+        prompt.post_message(Prompt.Submit())
+
+        # Wait for generation to start (the submit handler runs async),
+        # then for it to finish.
+        for _ in range(100):
+            if app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        for _ in range(300):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        assistants = list(app.query(AssistantMsg))
+        assert len(assistants) == 1
+        assert assistants[0].answer == "Hello there"
+        assert assistants[0].thinking == "pondering "
+        assert app.ctx_used == 14  # prompt + completion tokens from the fake usage
+        assert app.last_tps == 30.0
+
+        # Persisted to SQLite, not just the widget tree.
+        session_id = host.services.store.get_last_session_id()
+        session = host.services.store.load_session(session_id)
+        roles = [m.role for m in session.messages]
+        assert roles == ["user", "assistant"]
+
+        # Status line shows the probed model.
+        assert "test-model" in str(app.query_one("#status").render())
+
+
+@pytest.mark.anyio
+async def test_stop_before_answer_restores_prompt(tmp_path, monkeypatch):
+    async def slow_stream(*args, **kwargs):
+        stop = kwargs.get("stop_event")
+        yield ModelEvent(kind=ModelEventKind.REASONING_DELTA, text="thinking...")
+        if stop is not None:
+            await stop.wait()
+        yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="too late")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "stream_chat_completion", slow_stream)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        prompt.text = "will it stop?"
+        prompt.post_message(Prompt.Submit())
+        for _ in range(100):  # wait for generation to start
+            if app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        assert app.generating
+
+        app.action_stop()
+        for _ in range(200):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        # No answer arrived: the user's text goes back into the prompt box
+        # and nothing is persisted (baseline bchat behavior).
+        assert app.query_one(Prompt).text == "will it stop?"
+        assert not list(app.query(AssistantMsg))
+        session = host.services.store.load_session(
+            host.services.store.get_last_session_id()
+        )
+        assert session.messages == []
+
+
+@pytest.mark.anyio
+async def test_commands_and_history(tmp_path, monkeypatch):
+    monkeypatch.setattr(chat_module, "stream_chat_completion", fake_events())
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+
+        # /help prints usage without contacting the model.
+        prompt.text = "/help"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        from ui.messages import SysMsg
+
+        notices = list(app.query(SysMsg))
+        assert notices and "Keys:" in notices[-1].message_text
+
+        # /new creates a fresh session; the old one stays persisted.
+        first_id = host.services.store.get_last_session_id()
+        prompt.text = "/new"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert host.services.store.get_last_session_id() != first_id
+
+        # Prompt history recall works (baseline behavior: commands are
+        # remembered too, just like in bchat).
+        prompt.remember("earlier prompt")
+        assert prompt.hist == ["/help", "/new", "earlier prompt"]

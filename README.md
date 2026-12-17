@@ -4,7 +4,7 @@ Local general-purpose agent harness around the `bchat` Textual chat UI,
 built to `local_agent_harness_spec.md` (in the parent directory).
 
 - **Runtime:** Python 3.14, asyncio, Textual TUI
-- **Model:** Basalt (OpenAI-compatible streaming), `http://127.0.0.1:8080`
+- **Model:** Basalt (OpenAI-compatible streaming), `http://127.0.0.1:800`
 - **Isolation:** Bubblewrap (`bwrap`) for all shell execution; fails closed
 - **Storage:** SQLite + ordinary files under `~/.local/share/local-agent`
 
@@ -16,7 +16,7 @@ capability is enabled (spec §16, §17).
 - [x] **Step 0 — Scaffold**: repo layout, typed contracts (§5), typed errors
       (§13), config loader + validation (§6.15/§12), example config/prompts,
       unit tests.
-- [ ] **Step 1 — Stabilize chat (Phase 1)**: async model client with SSE
+- [x] **Step 1 — Stabilize chat (Phase 1)**: async model client with SSE
       streaming + cancellation (§6.2), SQLite sessions (§6.13), app
       lifecycle (§6.1), migrate `bchat.py` into `ui/` + `app/` preserving
       behavior.
@@ -48,18 +48,29 @@ capability is enabled (spec §16, §17).
   `approval_timeout_seconds`); §5 field order and semantics are unchanged.
 - `[permissions].approval_mode` is authoritative and synced into
   `AgentConfig.approval_mode` at load time.
+- Spec §6.13 lists session-store free functions; they are implemented as
+  methods on `SessionStore` (injected `Database`) to avoid global mutable
+  state (spec §17).
 
 ## Development
 
 ```sh
 uv venv .venv --system-site-packages   # offline: reuses system textual/rich/httpx/pytest
-.venv/bin/python main.py               # config smoke check
-.venv/bin/python -m pytest             # run tests
+.venv/bin/python main.py               # run the chat TUI
+.venv/bin/python -m pytest             # run tests (offline; no server needed)
 ```
 
 Async tests use the already-installed `anyio` pytest plugin (no network
 needed for `pytest-asyncio`).  A regular `uv pip install -e ".[dev]"`
 works once a PyPI mirror is reachable.
 
+Live-server tests (opt-in, skipped by default):
+
+```sh
+LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:800 \
+    .venv/bin/python -m pytest tests/integration/test_basalt_live.py
+```
+
 Environment overrides: `LOCAL_AGENT_BASE_URL` (legacy `BCHAT_URL`),
-`LOCAL_AGENT_DATA_DIR`.
+`LOCAL_AGENT_DATA_DIR`.  (`LOCAL_AGENT_MODEL` is only read by the opt-in
+live tests.)

@@ -39,7 +39,7 @@ VALID_RISK_MODES = VALID_APPROVAL_MODES
 
 @dataclass(slots=True)
 class ModelConfig:
-    base_url: str = "http://127.0.0.1:8080"
+    base_url: str = "http://127.0.0.1:800"
     model: str = "qwen4-35b-a3b"
     temperature: float | None = 0.2
     request_timeout: float = 900.0
