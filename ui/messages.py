@@ -52,9 +52,13 @@ class ToolActivityMsg(Static):
         self._render_line()
 
     def _render_line(self) -> None:
-        icon = {"running": "…", "ok": "✓", "error": "✗", "denied": "⛔"}.get(
-            self.status, "·"
-        )
+        icon = {
+            "running": "…",
+            "ok": "✓",
+            "error": "✗",
+            "denied": "⛔",
+            "awaiting_approval": "⏳",
+        }.get(self.status, "·")
         line = f"{icon} {self.tool_name}({self.preview})"
         if self.elapsed is not None:
             line += f"  {self.elapsed:.1f}s"

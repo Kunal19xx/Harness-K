@@ -23,9 +23,12 @@ capability is enabled (spec §16, §17).
 - [x] **Step 2 — Tool protocol + read-only tools (Phase 2)**: registry +
       strict validation (§6.5), `read_file`/`list_directory`/`search_files`
       (§6.6), agent loop skeleton (§6.3), Chat/Agent modes.
-- [ ] **Step 3 — Bubblewrap terminal (Phase 3)**: sandbox profiles/argv/
+- [x] **Step 3 — Bubblewrap terminal (Phase 3)**: sandbox profiles/argv/
       supervision (§6.8, §9), `run_command` (§6.7), approvals + audit
-      (§6.12), adversarial isolation tests before enabling.
+      (§6.12), adversarial isolation tests before enabling.  Shell runs only
+      inside `bwrap` (private tmpfs, no network, cleared env, rlimits);
+      high-risk actions surface an in-UI Approve/Deny prompt; capability is
+      probed once at startup and reported via `/sandbox`.
 - [ ] **Step 4 — File modification (Phase 4)**: `write_file`/`edit_file`/
       `apply_patch`, atomic writes, diff approval.
 - [ ] **Step 5 — Skills + prompts (Phase 5)**: TOML manifests, on-demand
@@ -56,9 +59,17 @@ capability is enabled (spec §16, §17).
   `context`, `timeout_seconds`) so the loop can stream UI events, receive
   the permission policy and authorized root, and bound tool execution;
   positional spec parameters are unchanged.
-- The permission policy is enforced in the agent loop, but the interactive
-  approval prompt lands in Step 3: actions that require approval currently
-  fail closed with `approval_required` rather than blocking on a missing UI.
+- The permission policy and the interactive approval prompt are implemented
+  (Step 3): high-risk actions show an in-UI Approve/Deny prompt, every
+  decision is audited, and approval binds to the exact displayed action +
+  arguments.  With no handler wired (e.g. headless runs) approval fails
+  closed with `approval_denied` rather than executing.
+- `ToolActivityMsg.status` gains an `awaiting_approval` value (spec §6.3
+  lists `tool_call/running/completed/failed`) so a pending approval renders
+  distinctly in the chat.
+- The permission audit log is configured at startup to
+  `<data_dir>/audit.log` (spec §6.12, redacted).  Interactive command
+  sessions exist but are disabled by default and not exposed as model tools.
 
 ## Development
 

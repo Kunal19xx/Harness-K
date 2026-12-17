@@ -101,3 +101,57 @@ async def test_live_agent_tool_call(configured_base_url, tmp_path):
     assert result.status == "completed", result.error
     assert result.tool_calls >= 1, "model did not use the read_file tool"
     assert "banana-42" in (result.content or "")
+
+
+@pytest.mark.anyio
+async def test_live_agent_run_command(configured_base_url, tmp_path):
+    """Full agent turn through the Bubblewrap sandbox: the model runs a
+    command via ``run_command`` and reports its output.  Requires a working
+    sandbox (skipped otherwise); uses ``approval_mode='auto'`` so the
+    headless run is not blocked on an interactive approval prompt."""
+    import asyncio
+    import shutil
+    import time
+
+    from agent.loop import run_agent
+    from agent.state import AgentConfig
+    from model.client import list_models
+    from sandbox.bubblewrap import validate_sandbox_environment
+    from storage.sessions import Session
+
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap not available for the live run_command test")
+    check = validate_sandbox_environment()
+    if not check.ok:
+        pytest.skip(f"sandbox unavailable: {check.describe()}")
+
+    (tmp_path / "live-cmd.txt").write_text("sandbox-marker-777")
+    models = await list_models(timeout=5.0)
+    session = Session(
+        id="live-cmd",
+        title=None,
+        created_at=time.time(),
+        updated_at=time.time(),
+        model=models[0].id,
+        system_prompt_id=None,
+        settings_json="{}",
+    )
+    config = AgentConfig(
+        max_steps=4,
+        max_tool_calls=6,
+        enabled_tools=["run_command"],
+        approval_mode="auto",
+    )
+    result = await run_agent(
+        session,
+        "Use the run_command tool to execute this shell command in the "
+        "sandbox: cat live-cmd.txt\nThen tell me the exact marker text it "
+        "prints.",
+        config,
+        lambda event: None,
+        asyncio.Event(),
+        workspace=tmp_path,
+    )
+    assert result.status == "completed", result.error
+    assert result.tool_calls >= 1, "model did not use the run_command tool"
+    assert "sandbox-marker-777" in (result.content or "")

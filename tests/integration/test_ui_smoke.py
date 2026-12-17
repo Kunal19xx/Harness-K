@@ -241,3 +241,84 @@ async def test_agent_mode_runs_tools_and_persists(tmp_path, monkeypatch):
         roles = [m.role for m in session.messages]
         assert roles == ["user", "assistant", "tool", "assistant"]
         assert "agent note" in session.messages[2].content
+
+
+@pytest.mark.anyio
+async def test_agent_command_requires_approval_and_deny_blocks(tmp_path, monkeypatch):
+    """A run_command call must surface the approval prompt; denying it blocks
+    execution (spec §6.12).  The deny path needs no sandbox."""
+    import agent.loop as loop_mod
+    from ui.chat import ApprovalPrompt
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    calls = {"n": 0}
+
+    async def fake(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            yield ModelEvent(
+                kind=ModelEventKind.TOOL_CALL_DELTA,
+                delta=ToolCallDelta(
+                    index=0,
+                    call_id="c1",
+                    name="run_command",
+                    arguments_fragment='{"command": "echo hi"}',
+                ),
+            )
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="tool_calls")
+        else:
+            yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="ok, skipped")
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    host.services.config.workspace.default_root = ws
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+
+        prompt.text = "/agent"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert "run_command" in app._enabled_tool_names()
+
+        prompt.text = "run echo hi"
+        prompt.post_message(Prompt.Submit())
+        # Wait for the approval prompt to appear.
+        approval_widget = None
+        for _ in range(200):
+            widgets = list(app.query(ApprovalPrompt))
+            if widgets:
+                approval_widget = widgets[0]
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        assert approval_widget is not None, "approval prompt was not shown"
+        assert "run_command" in approval_widget.request.describe()
+
+        # Deny the action.
+        await pilot.click("#approval-deny")
+        for _ in range(400):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        # The tool result is a denial and the model wraps up.
+        assistants = list(app.query(AssistantMsg))
+        assert assistants and assistants[-1].answer == "ok, skipped"
+        denied = [a for a in app.query(ToolActivityMsg) if "⛔" in a.message_text]
+        assert denied, "denied tool activity was not rendered"
+        session = host.services.store.load_session(
+            host.services.store.get_last_session_id()
+        )
+        tool_msgs = [m for m in session.messages if m.role == "tool"]
+        assert tool_msgs and "approval denied" in tool_msgs[0].content

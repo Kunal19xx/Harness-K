@@ -23,9 +23,9 @@ from pathlib import Path
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
 from textual.message import Message
-from textual.widgets import Footer, Static, TextArea
+from textual.widgets import Button, Footer, Static, TextArea
 
 from agent.loop import AgentStep, ToolActivity, run_agent
 from app.application import Application
@@ -33,6 +33,7 @@ from app.events import AgentActivityEvent, AgentStepEvent, StatusEvent
 from errors import ModelUnavailable, StorageError
 from model.client import list_models, stream_chat_completion
 from model.schemas import ChatMessage, ModelEvent, ModelEventKind
+from permissions.approval import ApprovalRequest, ApprovalResult, set_approval_handler
 from permissions.policy import PermissionPolicy
 from storage.sessions import Session
 from ui.messages import AssistantMsg, SysMsg, ToolActivityMsg, UserMsg
@@ -42,7 +43,39 @@ HELP = """Keys: Enter send | Ctrl+J newline | Esc stop | Ctrl+T fold/unfold all 
 Ctrl+Y copy reply | Ctrl+K copy code block (press again for earlier ones) | Ctrl+N new chat
 PgUp/PgDn scroll | Up/Down (in prompt) recall earlier prompts | Ctrl+Q quit
 Click a "thinking" bar to fold or unfold it. Hold Shift while dragging to select text with the mouse.
-Commands: /new  /load [n]  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /agent  /chat  /tools  /workspace  /permissions  /help"""
+Commands: /new  /load [n]  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /agent  /chat  /tools  /sandbox  /workspace  /permissions  /help"""
+
+
+class ApprovalPrompt(Static):
+    """Inline prompt showing the exact action awaiting approval (spec §6.12).
+
+    The user approves or denies this one action; approval is never inferred
+    from other actions.  Timeout (handled by the approval broker) denies.
+    """
+
+    class Decision(Message):
+        def __init__(self, prompt: "ApprovalPrompt", approved: bool) -> None:
+            self.prompt = prompt
+            self.approved = approved
+            super().__init__()
+
+    def __init__(self, request: ApprovalRequest, **kw) -> None:
+        self.request = request
+        self.decision_future: asyncio.Future | None = None
+        super().__init__(**kw)
+
+    def compose(self) -> ComposeResult:
+        yield Static(
+            f"[b]Approval needed[/b]  {self.request.describe()}", id="approval-title"
+        )
+        if self.request.reason:
+            yield Static(self.request.reason, id="approval-reason")
+        with Horizontal(id="approval-buttons"):
+            yield Button("Approve", id="approval-approve", variant="success")
+            yield Button("Deny", id="approval-deny", variant="error")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.post_message(self.Decision(self, event.button.id == "approval-approve"))
 
 
 class Prompt(TextArea):
@@ -110,6 +143,11 @@ class ChatApp(App):
     AssistantMsg Markdown { margin: 0; padding: 0; }
     AssistantMsg .meta { display: none; color: $text-muted; height: auto; }
     ToolActivityMsg { margin: 1 0 0 2; padding: 0 1; color: $text-muted; height: auto; }
+    ApprovalPrompt { margin: 1 0 0 2; padding: 1 2; height: auto; border: thick $warning; background: $boost; }
+    ApprovalPrompt #approval-title { height: auto; }
+    ApprovalPrompt #approval-reason { height: auto; color: $text-muted; }
+    ApprovalPrompt #approval-buttons { height: auto; margin-top: 1; }
+    ApprovalPrompt Button { margin-right: 2; }
     #status { height: 1; padding: 0 2; color: $text-muted; }
     Prompt { height: auto; min-height: 3; max-height: 12; margin: 0 1; border: round $accent; }
     """
@@ -152,6 +190,9 @@ class ChatApp(App):
         self.agent_step = 0
         self.agent_tool_calls = 0
         self._activities: dict[str, ToolActivityMsg] = {}
+        # Sandbox capability + pending approvals (spec §6.12).
+        self.sandbox_check = getattr(host.services, "sandbox_check", None)
+        self._pending_approvals: dict[str, ApprovalPrompt] = {}
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="chat")
@@ -162,12 +203,22 @@ class ChatApp(App):
     async def on_mount(self) -> None:
         self.set_interval(0.12, self.tick)
         self.query_one(Prompt).focus()
+        # Register this UI as the approval handler (spec §6.12).  Only one
+        # handler is active at a time; it is cleared on cleanup.
+        set_approval_handler(self.handle_approval_request)
         await self._restore_last_session()
         for issue in self.host.warnings:
             self.notify(
                 f"{issue.field}: {issue.message}",
                 severity="warning" if issue.severity == "warning" else "error",
                 timeout=8,
+            )
+        if self.sandbox_check is not None and not self.sandbox_check.ok:
+            self.notify(
+                "Sandbox unavailable: terminal commands are disabled "
+                f"({self.sandbox_check.describe()}).",
+                severity="warning",
+                timeout=10,
             )
         self.set_status()
         self._probe_task = asyncio.create_task(self._probe())
@@ -335,7 +386,7 @@ class ChatApp(App):
             self.mode = "agent"
             await self.say(
                 "Agent mode on: workspace tools enabled. Sensitive actions "
-                "still require approval (approval UI lands in step 3)."
+                "(like running commands) ask for your approval first."
             )
         elif cmd == "chat":
             self.mode = "chat"
@@ -343,6 +394,17 @@ class ChatApp(App):
         elif cmd == "tools":
             names = self._enabled_tool_names()
             await self.say("Enabled tools: " + (", ".join(names) if names else "none"))
+        elif cmd == "sandbox":
+            check = self.sandbox_check
+            if check is None:
+                await self.say("Sandbox: not probed yet.")
+            elif check.ok:
+                await self.say(f"Sandbox: ready ({check.describe()}).")
+            else:
+                await self.say(
+                    f"Sandbox: unavailable ({check.describe()}). Terminal "
+                    "commands are disabled; nothing falls back to the host."
+                )
         elif cmd == "workspace":
             await self.say(f"Workspace root: {self.workspace}")
         elif cmd == "permissions":
@@ -450,12 +512,50 @@ class ChatApp(App):
     def _enabled_tool_names(self) -> list[str]:
         """Tool names enabled for agent mode, from the [tools] config.
 
-        Terminal/browser/http/memory groups register in later steps.
+        The terminal tool is only listed when ``[tools].terminal`` is on and
+        the sandbox is available; otherwise it fails closed.  Browser/http/
+        memory groups register in later steps.
         """
         names: list[str] = []
         if self.tools_cfg.filesystem:
             names += ["read_file", "list_directory", "search_files"]
+        if self.tools_cfg.terminal:
+            names.append("run_command")
         return names
+
+    async def handle_approval_request(self, request: ApprovalRequest) -> ApprovalResult:
+        """Approval handler (spec §6.12): show the exact action and await an
+        explicit decision.  The broker enforces the timeout; a cancelled run
+        or a missing decision denies rather than approving.
+        """
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
+        prompt = ApprovalPrompt(request)
+        prompt.decision_future = future
+        self._pending_approvals[request.request_id] = prompt
+        chat = self.query_one("#chat")
+        await chat.mount(prompt)
+        self.call_after_refresh(chat.scroll_end, animate=False)
+        try:
+            approved = await future
+        except asyncio.CancelledError:
+            approved = False
+            raise
+        finally:
+            self._pending_approvals.pop(request.request_id, None)
+            try:
+                await prompt.remove()
+            except Exception:  # noqa: BLE001 — widget may already be gone
+                pass
+        return ApprovalResult(
+            approved=bool(approved),
+            reason="approved by user" if approved else "denied by user",
+        )
+
+    def on_approval_prompt_decision(self, event: ApprovalPrompt.Decision) -> None:
+        future = event.prompt.decision_future
+        if future is not None and not future.done():
+            future.set_result(event.approved)
 
     def _agent_config(self):
         cfg = self.agent_cfg
@@ -513,6 +613,7 @@ class ChatApp(App):
                 self._stop,
                 policy=policy,
                 workspace=self.workspace,
+                sandbox_config=config.sandbox,
             )
         except asyncio.CancelledError:
             result = None
@@ -712,6 +813,13 @@ class ChatApp(App):
 
     async def cleanup(self) -> None:
         """Cancel background tasks (called by shutdown_application)."""
+        set_approval_handler(None)
+        # Deny any approval still pending so nothing hangs on shutdown.
+        for prompt in list(self._pending_approvals.values()):
+            fut = prompt.decision_future
+            if fut is not None and not fut.done():
+                fut.set_result(False)
+        self._pending_approvals.clear()
         tasks = [t for t in (self._task, self._probe_task) if t is not None and not t.done()]
         for t in tasks:
             t.cancel()

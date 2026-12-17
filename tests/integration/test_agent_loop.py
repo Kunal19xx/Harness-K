@@ -23,6 +23,7 @@ from agent.loop import (
 )
 from agent.state import AgentConfig, AgentState
 from model.schemas import ModelEvent, ModelEventKind, ModelResponse, ToolCallDelta
+from permissions.approval import ApprovalResult, set_approval_handler
 from permissions.policy import PermissionPolicy
 from storage.sessions import Session
 from tools.filesystem import default_filesystem_tools
@@ -302,8 +303,9 @@ class TestRunAgent:
 
     @pytest.mark.anyio
     async def test_approval_required_fails_closed(self, monkeypatch, workspace):
-        """Write tools require approval; without the approval UI (step 3)
-        the action must fail closed instead of executing."""
+        """Write tools require approval; with no approval handler registered
+        the action must fail closed (denied) instead of executing."""
+        set_approval_handler(None)  # isolate from any previously-set handler
 
         class WriteTool(Tool):
             def spec(self):
@@ -336,7 +338,136 @@ class TestRunAgent:
         )
         assert len(result) == 1
         assert not result[0].ok
-        assert result[0].error_code == "approval_required"
+        # No handler -> fail closed as a denial (not a timeout).
+        assert result[0].error_code == "approval_denied"
+
+
+class TestApprovalFlow:
+    """Spec §6.12: approval applies to the exact action; timeout denies;
+    only an explicit approval lets the tool execute."""
+
+    class WriteTool(Tool):
+        executed = False
+
+        def spec(self):
+            return ToolSpec(
+                name="write_file",
+                description="Write a file.",
+                parameters={
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                    "required": ["path", "content"],
+                },
+                risk="medium",
+                group="filesystem",
+            )
+
+        async def execute(self, arguments, context):
+            TestApprovalFlow.WriteTool.executed = True
+            return ToolResult(tool_call_id="", name="write_file", content="written", ok=True)
+
+    def _setup(self):
+        TestApprovalFlow.WriteTool.executed = False
+        registry = ToolRegistry()
+        register_tool(registry, TestApprovalFlow.WriteTool())
+        for tool in default_filesystem_tools():
+            register_tool(registry, tool)
+        policy = PermissionPolicy(approval_mode="ask", known_tools=frozenset(registry.names()))
+        return registry, policy
+
+    @pytest.mark.anyio
+    async def test_approval_granted_executes(self, workspace):
+        registry, policy = self._setup()
+
+        async def handler(request):
+            # The request must carry the exact action being approved.
+            assert request.tool_name == "write_file"
+            assert request.arguments["path"] == "a.txt"
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(handler)
+        try:
+            result = await execute_tool_calls(
+                [ToolCall("c1", "write_file", {"path": "a.txt", "content": "x"})],
+                registry,
+                policy,
+            )
+        finally:
+            set_approval_handler(None)
+        assert result[0].ok
+        assert TestApprovalFlow.WriteTool.executed
+
+    @pytest.mark.anyio
+    async def test_approval_denied_does_not_execute(self, workspace):
+        registry, policy = self._setup()
+
+        async def handler(request):
+            return ApprovalResult(approved=False, reason="denied by user")
+
+        set_approval_handler(handler)
+        try:
+            result = await execute_tool_calls(
+                [ToolCall("c1", "write_file", {"path": "a.txt", "content": "x"})],
+                registry,
+                policy,
+            )
+        finally:
+            set_approval_handler(None)
+        assert not result[0].ok
+        assert result[0].error_code == "approval_denied"
+        assert not TestApprovalFlow.WriteTool.executed
+
+    @pytest.mark.anyio
+    async def test_approval_timeout_denies(self, workspace):
+        registry, policy = self._setup()
+
+        async def handler(request):
+            await asyncio.sleep(30)  # never decides in time
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(handler)
+        try:
+            result = await execute_tool_calls(
+                [ToolCall("c1", "write_file", {"path": "a.txt", "content": "x"})],
+                registry,
+                policy,
+                approval_timeout_seconds=0.2,
+            )
+        finally:
+            set_approval_handler(None)
+        assert not result[0].ok
+        assert result[0].error_code == "approval_timeout"
+        assert not TestApprovalFlow.WriteTool.executed
+
+    @pytest.mark.anyio
+    async def test_approval_cancelled_denies(self, workspace):
+        registry, policy = self._setup()
+
+        async def handler(request):
+            await asyncio.sleep(30)
+            return ApprovalResult(approved=True)
+
+        cancel = asyncio.Event()
+        set_approval_handler(handler)
+        try:
+            # Cancel shortly after the approval wait begins.
+            task = asyncio.create_task(
+                execute_tool_calls(
+                    [ToolCall("c1", "write_file", {"path": "a.txt", "content": "x"})],
+                    registry,
+                    policy,
+                    approval_timeout_seconds=30,
+                    context=ToolContext(session_id="", workspace=workspace, cancel_event=cancel),
+                )
+            )
+            await asyncio.sleep(0.1)
+            cancel.set()
+            result = await task
+        finally:
+            set_approval_handler(None)
+        assert not result[0].ok
+        assert result[0].error_code == "approval_denied"
+        assert not TestApprovalFlow.WriteTool.executed
 
 
 class TestExecuteToolCalls:

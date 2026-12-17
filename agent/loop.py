@@ -21,7 +21,10 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from config_loader.loader import SandboxConfig
 
 from agent.context import build_model_messages
 from agent.prompts import PROMPTS_DIR, compose_system_prompt, load_prompt
@@ -42,6 +45,7 @@ from agent.state import (
 from errors import ModelProtocolError, ModelUnavailable
 from model.client import assemble_response, stream_chat_completion
 from model.schemas import ChatMessage, ModelEvent, ModelEventKind, ModelResponse
+from permissions.approval import request_approval
 from permissions.policy import (
     DECISION_ALLOW,
     DECISION_ASK,
@@ -63,6 +67,7 @@ from tools.registry import (
     register_tool,
     validate_tool_arguments,
 )
+from tools.terminal import default_terminal_tools
 
 # Emitted to the UI: model stream events, tool activity, step counters.
 EventCallback = Callable[[object], None]
@@ -97,9 +102,18 @@ class AgentStep:
 
 
 def default_registry() -> ToolRegistry:
-    """Registry with the step-2 read-only filesystem tools."""
+    """Registry with the read-only filesystem tools (step 2) and the
+    sandboxed terminal tool (step 3).
+
+    Registering a tool makes it *available*; whether the model actually sees
+    it is decided by ``config.enabled_tools`` (derived from the ``[tools]``
+    config in the UI).  ``run_command`` fails closed when the sandbox is
+    unavailable, so registering it is safe.
+    """
     registry = ToolRegistry()
     for tool in default_filesystem_tools():
+        register_tool(registry, tool)
+    for tool in default_terminal_tools():
         register_tool(registry, tool)
     return registry
 
@@ -169,6 +183,7 @@ async def execute_tool_calls(
     timeout_seconds: float | None = None,
     context: ToolContext | None = None,
     emit: EventCallback | None = None,
+    approval_timeout_seconds: float = 120.0,
 ) -> list[ToolResult]:
     """Validate and execute a batch of model-requested calls.
 
@@ -224,14 +239,38 @@ async def execute_tool_calls(
                 emit(ToolActivity(call.id, call.name, _preview_arguments(call), "denied", error=decision.reason))
             continue
         if decision.decision == DECISION_ASK:
-            # Approval interaction lands in step 3; until then, actions
-            # requiring approval fail closed.
-            record_audit_event(action, decision)
-            results[index] = _fail(
-                call, "approval required; not granted in this mode", "approval_required"
-            )
+            # Present the exact action to the user and await an explicit
+            # decision (spec §6.12).  Timeout or denial fails the call; only
+            # an explicit approval proceeds.  Approval is per-action and is
+            # never inferred from unrelated previous actions.
             if emit is not None:
-                emit(ToolActivity(call.id, call.name, _preview_arguments(call), "denied", error="approval required"))
+                emit(
+                    ToolActivity(
+                        call.id, call.name, _preview_arguments(call), "awaiting_approval"
+                    )
+                )
+            approval = await request_approval(
+                action,
+                decision.reason,
+                approval_timeout_seconds,
+                cancel_event=context.cancel_event,
+            )
+            if approval.approved:
+                record_audit_event(action, PermissionDecision(DECISION_ALLOW, "approved by user"))
+                exec_args = dict(validated.arguments)
+                exec_args["_call_id"] = call.id
+                executable.append((index, call, tool, exec_args))
+            else:
+                code = "approval_timeout" if approval.timed_out else "approval_denied"
+                record_audit_event(action, PermissionDecision(DECISION_DENY, approval.reason))
+                outcome = "timed out" if approval.timed_out else "denied"
+                results[index] = _fail(call, f"approval {outcome}: {approval.reason}", code)
+                if emit is not None:
+                    emit(
+                        ToolActivity(
+                            call.id, call.name, _preview_arguments(call), "denied", error=approval.reason
+                        )
+                    )
             continue
         exec_args = dict(validated.arguments)
         exec_args["_call_id"] = call.id
@@ -358,17 +397,22 @@ async def run_agent(
     cancel_event: asyncio.Event,
     policy: PermissionPolicy | None = None,
     workspace: Path | None = None,
+    sandbox_config: "SandboxConfig | None" = None,
 ) -> AgentResult:
     """Run one agent turn from user input to final assistant response.
 
-    ``policy`` and ``workspace`` are documented extensions to the spec
-    §6.3 signature (permission knobs and the authorized root cannot be
-    derived from :class:`AgentConfig` alone).
+    ``policy``, ``workspace`` and ``sandbox_config`` are documented
+    extensions to the spec §6.3 signature (permission knobs, the authorized
+    root, and sandbox profile selection cannot be derived from
+    :class:`AgentConfig` alone).
     """
     state = AgentState.start(session.id)
     _ACTIVE_RUNS[state.run_id] = cancel_event
     try:
-        return await _run_turn(session, user_input, config, emit, cancel_event, state, policy, workspace)
+        return await _run_turn(
+            session, user_input, config, emit, cancel_event, state, policy, workspace,
+            sandbox_config,
+        )
     finally:
         _ACTIVE_RUNS.pop(state.run_id, None)
 
@@ -382,6 +426,7 @@ async def _run_turn(
     state: AgentState,
     policy: PermissionPolicy | None,
     workspace: Path | None,
+    sandbox_config: "SandboxConfig | None" = None,
 ) -> AgentResult:
     registry = default_registry()
     if policy is None:
@@ -390,6 +435,14 @@ async def _run_turn(
     context = ToolContext(
         session_id=session.id, workspace=workspace, cancel_event=cancel_event
     )
+    # Sandbox knobs for the terminal tool (spec §6.7/§9).  The tool fails
+    # closed on an unknown profile or an unavailable sandbox, so these only
+    # widen what is permitted, never narrow safety.
+    context.extra["max_output_chars"] = config.max_tool_output_chars
+    allowed_profiles = ["workspace"]
+    if sandbox_config is not None and getattr(sandbox_config, "network", False):
+        allowed_profiles.append("workspace-network")
+    context.extra["allowed_profiles"] = tuple(allowed_profiles)
 
     # Ensure the user message is present exactly once (the UI may have
     # appended and persisted it already).
@@ -569,6 +622,7 @@ async def _run_turn(
             timeout_seconds=config.tool_timeout_seconds,
             context=context,
             emit=emit,
+            approval_timeout_seconds=config.approval_timeout_seconds,
         )
         state.tool_calls += len(calls)
 

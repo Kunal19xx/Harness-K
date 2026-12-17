@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 from config_loader.loader import AppConfig, ConfigIssue, load_config, validate_config
 from errors import ConfigError
 from model.client import close_model_client, configure_model_client
+from permissions.policy import configure_audit_log
+from sandbox.bubblewrap import SandboxCheck, validate_sandbox_environment
 from storage.database import Database, initialize_database
 from storage.sessions import SessionStore
 
@@ -27,6 +29,9 @@ class Services:
     config: AppConfig
     db: Database
     store: SessionStore
+    # Sandbox capability check, probed once at startup.  ``None`` until the
+    # probe completes; the terminal tool fails closed if it is not ok.
+    sandbox_check: SandboxCheck | None = None
 
 
 @dataclass
@@ -60,8 +65,17 @@ async def create_application(config_path: Path | None = None) -> Application:
     db = initialize_database(db_path)
     store = SessionStore(db)
     configure_model_client(config.model.base_url, config.model.request_timeout)
+    # Audit events land in the data directory (spec §6.12); redaction is
+    # handled by the policy layer before anything is written.
+    configure_audit_log(config.app.data_dir / "audit.log")
+    # Probe sandbox capability once so the terminal tool can fail closed and
+    # the UI can report it.  The probe is a fast, bounded subprocess; run it
+    # off the event loop.
+    sandbox_check = await asyncio.to_thread(validate_sandbox_environment)
     return Application(
-        services=Services(config=config, db=db, store=store),
+        services=Services(
+            config=config, db=db, store=store, sandbox_check=sandbox_check
+        ),
         config_path=config_path,
         warnings=[i for i in issues if i.severity == "warning"],
     )
@@ -96,5 +110,18 @@ async def shutdown_application(app: Application) -> None:
             await asyncio.wait_for(ui.cleanup(), timeout=5.0)
         except Exception:
             pass
+    # Close any managed sandbox shell sessions and drop the approval handler.
+    try:
+        from tools.terminal import close_all_sessions
+
+        await asyncio.wait_for(close_all_sessions(), timeout=2.0)
+    except Exception:
+        pass
+    try:
+        from permissions.approval import set_approval_handler
+
+        set_approval_handler(None)
+    except Exception:
+        pass
     await close_model_client()
     app.services.db.close()
