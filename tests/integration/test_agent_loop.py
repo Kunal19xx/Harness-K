@@ -1,0 +1,466 @@
+"""Step 2 integration tests: the agent loop with a fake model client.
+
+The loop's only provider dependency is ``stream_chat_completion``; these
+tests monkeypatch it with scripted event streams so the full
+turn → tool → continuation path runs offline.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import pytest
+
+import agent.loop as loop_mod
+from agent.loop import (
+    AgentStep,
+    ToolActivity,
+    cancel_agent_run,
+    execute_tool_calls,
+    run_agent,
+    should_continue,
+)
+from agent.state import AgentConfig, AgentState
+from model.schemas import ModelEvent, ModelEventKind, ModelResponse, ToolCallDelta
+from permissions.policy import PermissionPolicy
+from storage.sessions import Session
+from tools.filesystem import default_filesystem_tools
+from tools.protocol import Tool, ToolCall, ToolContext, ToolResult, ToolSpec
+from tools.registry import ToolRegistry, register_tool
+
+
+def make_session() -> Session:
+    return Session(
+        id="s-test",
+        title=None,
+        created_at=time.time(),
+        updated_at=time.time(),
+        model="test-model",
+        system_prompt_id=None,
+        settings_json="{}",
+    )
+
+
+def content_events(text: str) -> list[ModelEvent]:
+    return [
+        ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text=text),
+        ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop"),
+    ]
+
+
+def tool_call_events(name: str, arguments: dict, call_id: str = "call-1") -> list[ModelEvent]:
+    return [
+        ModelEvent(
+            kind=ModelEventKind.TOOL_CALL_DELTA,
+            delta=ToolCallDelta(
+                index=0,
+                call_id=call_id,
+                name=name,
+                arguments_fragment=json.dumps(arguments),
+            ),
+        ),
+        ModelEvent(kind=ModelEventKind.FINISH, finish_reason="tool_calls"),
+    ]
+
+
+def install_fake_stream(monkeypatch, scripted: list[list[ModelEvent]]):
+    """Scripted responses; the last one repeats if more steps occur."""
+    state = {"n": 0, "calls": 0}
+
+    async def fake(
+        messages,
+        model="",
+        tools=None,
+        temperature=None,
+        max_tokens=None,
+        stop_event=None,
+    ):
+        state["calls"] += 1
+        i = min(state["n"], len(scripted) - 1)
+        state["n"] += 1
+        for ev in scripted[i]:
+            if stop_event is not None and stop_event.is_set():
+                return
+            yield ev
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    return state
+
+
+def make_config(**kw) -> AgentConfig:
+    base = dict(
+        max_steps=5,
+        max_tool_calls=10,
+        max_parallel_tools=2,
+        tool_timeout_seconds=5.0,
+        approval_mode="ask",
+        enabled_tools=["read_file", "list_directory", "search_files"],
+    )
+    base.update(kw)
+    return AgentConfig(**base)
+
+
+@pytest.fixture()
+def workspace(tmp_path):
+    (tmp_path / "README.md").write_text("# Workspace\nhello\n")
+    (tmp_path / "code.py").write_text("x = 1\n")
+    return tmp_path
+
+
+class TestShouldContinue:
+    def test_complete_without_tool_calls(self):
+        response = ModelResponse(content="done")
+        decision = should_continue(AgentState.start("r"), make_config(), response)
+        assert decision.action == "complete"
+
+    def test_max_steps(self):
+        state = AgentState.start("r")
+        state.step = 3
+        response = ModelResponse()
+        response.tool_calls = [ToolCall("c", "read_file")]
+        decision = should_continue(state, make_config(max_steps=3), response)
+        assert decision.action == "stop"
+        assert "max_steps" in decision.reason
+
+    def test_max_tool_calls(self):
+        state = AgentState.start("r")
+        state.tool_calls = 9
+        response = ModelResponse()
+        response.tool_calls = [ToolCall(f"c{i}", "read_file") for i in range(3)]
+        decision = should_continue(state, make_config(max_tool_calls=10), response)
+        assert decision.action == "stop"
+        assert "max_tool_calls" in decision.reason
+
+
+class TestRunAgent:
+    @pytest.mark.anyio
+    async def test_single_step_completion(self, monkeypatch, workspace):
+        install_fake_stream(monkeypatch, [content_events("all done")])
+        session = make_session()
+        emitted = []
+        result = await run_agent(
+            session,
+            "hi",
+            make_config(),
+            emitted.append,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        assert result.content == "all done"
+        assert result.steps == 1
+        assert result.tool_calls == 0
+        roles = [m.role for m in session.messages]
+        assert roles == ["user", "assistant"]
+        assert session.messages[-1].content == "all done"
+        assert any(isinstance(e, ModelEvent) for e in emitted)
+
+    @pytest.mark.anyio
+    async def test_tool_call_then_final(self, monkeypatch, workspace):
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": "README.md"}),
+                content_events("read it"),
+            ],
+        )
+        session = make_session()
+        emitted = []
+        result = await run_agent(
+            session,
+            "look",
+            make_config(),
+            emitted.append,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        assert result.content == "read it"
+        assert result.tool_calls == 1
+        roles = [m.role for m in session.messages]
+        assert roles == ["user", "assistant", "tool", "assistant"]
+        tool_msg = session.messages[2]
+        assert tool_msg.metadata["ok"] is True
+        assert "Workspace" in tool_msg.content
+        activities = [e for e in emitted if isinstance(e, ToolActivity)]
+        assert activities[0].status == "running"
+        assert any(a.status == "ok" for a in activities)
+        steps = [e for e in emitted if isinstance(e, AgentStep)]
+        assert [s.step for s in steps] == [1, 2]
+
+    @pytest.mark.anyio
+    async def test_unknown_tool_not_executed(self, monkeypatch, workspace):
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("run_shell_command", {"cmd": "rm -rf /"}, call_id="c-x"),
+                content_events("ok, moving on"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "danger",
+            make_config(),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is False
+        assert "unknown tool" in tool_msg.content
+
+    @pytest.mark.anyio
+    async def test_invalid_arguments_rejected(self, monkeypatch, workspace):
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": "../etc/passwd"}),
+                content_events("no"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "escape",
+            make_config(),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is False
+        assert "invalid arguments" in tool_msg.content
+
+    @pytest.mark.anyio
+    async def test_max_steps_limit(self, monkeypatch, workspace):
+        install_fake_stream(
+            monkeypatch, [tool_call_events("read_file", {"path": "README.md"})]
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(max_steps=1),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "failed"
+        assert "max_steps" in (result.error or "")
+        assert result.tool_calls == 0  # never got to execute
+
+    @pytest.mark.anyio
+    async def test_repeated_identical_calls_stop(self, monkeypatch, workspace):
+        install_fake_stream(
+            monkeypatch, [tool_call_events("read_file", {"path": "README.md"})]
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(max_steps=10, max_repeated_identical_calls=2),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "failed"
+        assert "repeated identical call" in (result.error or "")
+        assert result.tool_calls == 2  # two allowed, third refused
+
+    @pytest.mark.anyio
+    async def test_cancel_before_start(self, monkeypatch, workspace):
+        install_fake_stream(monkeypatch, [content_events("never")])
+        session = make_session()
+        cancel = asyncio.Event()
+        cancel.set()
+        result = await run_agent(
+            session, "hi", make_config(), lambda e: None, cancel, workspace=workspace
+        )
+        assert result.status == "cancelled"
+        assert result.steps == 0
+
+    @pytest.mark.anyio
+    async def test_cancel_agent_run_unknown_id(self):
+        assert await cancel_agent_run("no-such-run") is False
+
+    @pytest.mark.anyio
+    async def test_model_error_fails_turn(self, monkeypatch, workspace):
+        async def fake(messages, **kw):
+            yield ModelEvent(kind=ModelEventKind.ERROR, error="upstream exploded")
+
+        monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+        session = make_session()
+        result = await run_agent(
+            session, "hi", make_config(), lambda e: None, asyncio.Event(), workspace=workspace
+        )
+        assert result.status == "failed"
+        assert "upstream exploded" in (result.error or "")
+
+    @pytest.mark.anyio
+    async def test_approval_required_fails_closed(self, monkeypatch, workspace):
+        """Write tools require approval; without the approval UI (step 3)
+        the action must fail closed instead of executing."""
+
+        class WriteTool(Tool):
+            def spec(self):
+                return ToolSpec(
+                    name="write_file",
+                    description="Write a file.",
+                    parameters={
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                        "required": ["path", "content"],
+                    },
+                    risk="medium",
+                    group="filesystem",
+                )
+
+            async def execute(self, arguments, context):
+                raise AssertionError("must not execute without approval")
+
+        registry = ToolRegistry()
+        register_tool(registry, WriteTool())
+
+        for tool in default_filesystem_tools():
+            register_tool(registry, tool)
+
+        policy = PermissionPolicy(approval_mode="ask", known_tools=frozenset(registry.names()))
+        result = await execute_tool_calls(
+            [ToolCall("c1", "write_file", {"path": "a.txt", "content": "x"})],
+            registry,
+            policy,
+        )
+        assert len(result) == 1
+        assert not result[0].ok
+        assert result[0].error_code == "approval_required"
+
+
+class TestExecuteToolCalls:
+    def _registry(self):
+        registry = ToolRegistry()
+        for tool in default_filesystem_tools():
+            register_tool(registry, tool)
+        return registry
+
+    @pytest.mark.anyio
+    async def test_order_preserved(self, workspace):
+        registry = self._registry()
+        policy = PermissionPolicy(known_tools=frozenset(registry.names()))
+        calls = [
+            ToolCall("c1", "read_file", {"path": "README.md"}),
+            ToolCall("c2", "read_file", {"path": "code.py"}),
+        ]
+        results = await execute_tool_calls(
+            calls,
+            registry,
+            policy,
+            context=ToolContext(session_id="s", workspace=workspace),
+        )
+        assert [r.tool_call_id for r in results] == ["c1", "c2"]
+        assert all(r.ok for r in results)
+
+    @pytest.mark.anyio
+    async def test_parallel_used_only_for_safe_tools(self, workspace):
+        class SlowTool(Tool):
+            def spec(self):
+                return ToolSpec(
+                    name="slow_read",
+                    description="Slow but safe.",
+                    parameters={"type": "object", "properties": {}},
+                    risk="low",
+                    group="filesystem",
+                    parallel_safe=True,
+                )
+
+            async def execute(self, arguments, context):
+                await asyncio.sleep(0.05)
+                return ToolResult(tool_call_id="", name="slow_read", content="ok", ok=True)
+
+        registry = self._registry()
+        register_tool(registry, SlowTool())
+        policy = PermissionPolicy(known_tools=frozenset(registry.names()))
+        calls = [ToolCall(f"c{i}", "slow_read", {}) for i in range(4)]
+        started = time.monotonic()
+        results = await execute_tool_calls(
+            calls,
+            registry,
+            policy,
+            max_parallel=4,
+            context=ToolContext(session_id="s", workspace=workspace),
+        )
+        elapsed = time.monotonic() - started
+        assert len(results) == 4
+        assert elapsed < 0.15  # parallel, not 4×0.05 sequential
+
+    @pytest.mark.anyio
+    async def test_timeout_produces_structured_error(self, workspace):
+        class Hang(Tool):
+            def spec(self):
+                return ToolSpec(
+                    name="hang_read",
+                    description="Hangs.",
+                    parameters={"type": "object", "properties": {}},
+                    risk="low",
+                    group="filesystem",
+                )
+
+            async def execute(self, arguments, context):
+                await asyncio.sleep(10)
+                return ToolResult(tool_call_id="", name="hang_read", content="", ok=True)
+
+        registry = self._registry()
+        register_tool(registry, Hang())
+        policy = PermissionPolicy(known_tools=frozenset(registry.names()))
+        attempts = {"n": 0}
+        original = Hang.execute
+
+        async def counting_execute(self, arguments, context):
+            attempts["n"] += 1
+            return await original(self, arguments, context)
+
+        Hang.execute = counting_execute
+        try:
+            results = await execute_tool_calls(
+                [ToolCall("c1", "hang_read", {})],
+                registry,
+                policy,
+                timeout_seconds=0.05,
+                context=ToolContext(session_id="s", workspace=workspace),
+            )
+        finally:
+            Hang.execute = original
+        assert not results[0].ok
+        assert results[0].error_code == "timeout"
+        assert attempts["n"] == 2  # low risk: one retry
+
+    @pytest.mark.anyio
+    async def test_tool_exception_becomes_structured_error(self, workspace):
+        class Boom(Tool):
+            def spec(self):
+                return ToolSpec(
+                    name="boom_read",
+                    description="Explodes.",
+                    parameters={"type": "object", "properties": {}},
+                    risk="low",
+                    group="filesystem",
+                )
+
+            async def execute(self, arguments, context):
+                raise RuntimeError("secret internal detail")
+
+        registry = self._registry()
+        register_tool(registry, Boom())
+        policy = PermissionPolicy(known_tools=frozenset(registry.names()))
+        results = await execute_tool_calls(
+            [ToolCall("c1", "boom_read", {})],
+            registry,
+            policy,
+            context=ToolContext(session_id="s", workspace=workspace),
+        )
+        assert not results[0].ok
+        assert results[0].error_code == "tool_error"
+        assert "secret internal detail" not in results[0].content

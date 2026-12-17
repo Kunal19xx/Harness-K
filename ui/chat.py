@@ -27,20 +27,22 @@ from textual.containers import VerticalScroll
 from textual.message import Message
 from textual.widgets import Footer, Static, TextArea
 
+from agent.loop import AgentStep, ToolActivity, run_agent
 from app.application import Application
-from app.events import StatusEvent
+from app.events import AgentActivityEvent, AgentStepEvent, StatusEvent
 from errors import ModelUnavailable, StorageError
 from model.client import list_models, stream_chat_completion
-from model.schemas import ChatMessage, ModelEventKind
+from model.schemas import ChatMessage, ModelEvent, ModelEventKind
+from permissions.policy import PermissionPolicy
 from storage.sessions import Session
-from ui.messages import AssistantMsg, SysMsg, UserMsg
+from ui.messages import AssistantMsg, SysMsg, ToolActivityMsg, UserMsg
 from ui.status import format_status
 
 HELP = """Keys: Enter send | Ctrl+J newline | Esc stop | Ctrl+T fold/unfold all thinking | Ctrl+R retry
 Ctrl+Y copy reply | Ctrl+K copy code block (press again for earlier ones) | Ctrl+N new chat
 PgUp/PgDn scroll | Up/Down (in prompt) recall earlier prompts | Ctrl+Q quit
 Click a "thinking" bar to fold or unfold it. Hold Shift while dragging to select text with the mouse.
-Commands: /new  /load [n]  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /help"""
+Commands: /new  /load [n]  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /agent  /chat  /tools  /workspace  /permissions  /help"""
 
 
 class Prompt(TextArea):
@@ -107,6 +109,7 @@ class ChatApp(App):
     AssistantMsg .think-body { color: $text-muted; text-style: italic; }
     AssistantMsg Markdown { margin: 0; padding: 0; }
     AssistantMsg .meta { display: none; color: $text-muted; height: auto; }
+    ToolActivityMsg { margin: 1 0 0 2; padding: 0 1; color: $text-muted; height: auto; }
     #status { height: 1; padding: 0 2; color: $text-muted; }
     Prompt { height: auto; min-height: 3; max-height: 12; margin: 0 1; border: round $accent; }
     """
@@ -125,7 +128,8 @@ class ChatApp(App):
         super().__init__()
         self.host = host
         self.store = host.services.store
-        cfg = host.services.config.model
+        app_cfg = host.services.config
+        cfg = app_cfg.model
         self.model = cfg.model
         self.temp: float | None = cfg.temperature
         self.system = ""
@@ -140,6 +144,14 @@ class ChatApp(App):
         self._task: asyncio.Task | None = None
         self._probe_task: asyncio.Task | None = None
         self._ci = 0
+        # Agent mode (spec §11): tools only when the mode is explicitly on.
+        self.mode = "agent" if app_cfg.app.default_mode == "agent" else "chat"
+        self.agent_cfg = app_cfg.agent
+        self.tools_cfg = app_cfg.tools
+        self.workspace = app_cfg.workspace.default_root
+        self.agent_step = 0
+        self.agent_tool_calls = 0
+        self._activities: dict[str, ToolActivityMsg] = {}
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="chat")
@@ -235,6 +247,10 @@ class ChatApp(App):
                 temp=self.temp,
                 has_system=bool(self.system),
                 autocollapse=self.autocollapse,
+                mode=self.mode,
+                agent_counters=(self.agent_step, self.agent_tool_calls)
+                if self.mode == "agent"
+                else None,
             )
         )
 
@@ -315,6 +331,28 @@ class ChatApp(App):
                 self.model = arg
                 self._persist_settings()
             await self.say(f"Model: {self.model}")
+        elif cmd == "agent":
+            self.mode = "agent"
+            await self.say(
+                "Agent mode on: workspace tools enabled. Sensitive actions "
+                "still require approval (approval UI lands in step 3)."
+            )
+        elif cmd == "chat":
+            self.mode = "chat"
+            await self.say("Chat mode on: plain conversation, no tools.")
+        elif cmd == "tools":
+            names = self._enabled_tool_names()
+            await self.say("Enabled tools: " + (", ".join(names) if names else "none"))
+        elif cmd == "workspace":
+            await self.say(f"Workspace root: {self.workspace}")
+        elif cmd == "permissions":
+            pol = self.host.services.config.permissions
+            await self.say(
+                f"Approval mode: {pol.approval_mode} · workspace reads: "
+                f"{'allowed' if pol.allow_workspace_reads else 'denied'} · "
+                f"writes need approval: {pol.ask_before_workspace_writes} · "
+                f"commands need approval: {pol.ask_before_commands}"
+            )
         elif cmd == "export":
             await self._export()
         elif cmd == "load":
@@ -369,6 +407,9 @@ class ChatApp(App):
     # ---------- generation ----------
 
     async def begin_generation(self) -> None:
+        if self.mode == "agent":
+            await self._begin_agent_generation()
+            return
         chat = self.query_one("#chat")
         msg = AssistantMsg()
         msg.autocollapse = self.autocollapse
@@ -387,13 +428,182 @@ class ChatApp(App):
             msgs.extend(self.session.messages)
         return msgs
 
+    def _consume_model_event(self, msg: AssistantMsg, ev, state: dict) -> None:
+        """Apply one model event to the active assistant message."""
+        if ev.kind == ModelEventKind.CONTENT_DELTA:
+            if msg.think_end is None:
+                msg.think_end = time.time()
+            msg.answer += ev.text
+            state["n"] += 1
+            state["first"] = state["first"] or time.time()
+        elif ev.kind == ModelEventKind.REASONING_DELTA:
+            msg.thinking += ev.text
+            state["n"] += 1
+            state["first"] = state["first"] or time.time()
+        elif ev.kind == ModelEventKind.USAGE:
+            state["usage"] = ev.usage or {}
+        elif ev.kind == ModelEventKind.TIMING:
+            state["timings"] = ev.timing or {}
+        elif ev.kind == ModelEventKind.ERROR:
+            state["error"] = ev.error or "server error"
+
+    def _enabled_tool_names(self) -> list[str]:
+        """Tool names enabled for agent mode, from the [tools] config.
+
+        Terminal/browser/http/memory groups register in later steps.
+        """
+        names: list[str] = []
+        if self.tools_cfg.filesystem:
+            names += ["read_file", "list_directory", "search_files"]
+        return names
+
+    def _agent_config(self):
+        cfg = self.agent_cfg
+        cfg.enabled_tools = self._enabled_tool_names()
+        return cfg
+
+    async def _begin_agent_generation(self) -> None:
+        chat = self.query_one("#chat")
+        msg = AssistantMsg()
+        msg.autocollapse = self.autocollapse
+        await chat.mount(msg)
+        self.call_after_refresh(chat.scroll_end, animate=False)
+        self.active = msg
+        self.generating = True
+        self._stop = asyncio.Event()
+        self.agent_step = 0
+        self.agent_tool_calls = 0
+        self._activities = {}
+        self._task = asyncio.create_task(self._run_agent_generation(msg))
+
+    async def _run_agent_generation(self, msg: AssistantMsg) -> None:
+        session = self.session
+        if session is None:
+            self.generating = False
+            return
+        user_text = next(
+            (m.content for m in reversed(session.messages) if m.role == "user"), ""
+        )
+        pre_count = len(session.messages)
+        try:
+            self.workspace.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # tools report path errors if the root is unusable
+        config = self.host.services.config
+        policy = PermissionPolicy.from_config(
+            config.permissions, tool_names=self._enabled_tool_names()
+        )
+        state: dict = {"n": 0, "first": None, "usage": {}, "timings": {}}
+
+        def emit(event) -> None:
+            if isinstance(event, ModelEvent):
+                self._consume_model_event(msg, event, state)
+            elif isinstance(event, ToolActivity):
+                self.post_message(AgentActivityEvent(event))
+            elif isinstance(event, AgentStep):
+                self.post_message(AgentStepEvent(event.step, event.tool_calls))
+
+        result = None
+        try:
+            result = await run_agent(
+                session,
+                user_text,
+                self._agent_config(),
+                emit,
+                self._stop,
+                policy=policy,
+                workspace=self.workspace,
+            )
+        except asyncio.CancelledError:
+            result = None
+        await self._finish_agent_turn(msg, result, pre_count, state)
+
+    async def _finish_agent_turn(
+        self, msg: AssistantMsg, result, pre_count: int, state: dict
+    ) -> None:
+        session = self.session
+        chat = self.query_one("#chat")
+        stopped = result is None or result.status == "cancelled"
+        err = "" if result is None else (result.error or "")
+        # Persist everything the loop appended (assistant/tool messages).
+        if session is not None:
+            for m in session.messages[pre_count:]:
+                try:
+                    self.store.save_message(session.id, m)
+                except StorageError as exc:
+                    self.notify(exc.user_message, severity="error")
+        end = time.time()
+        if msg.think_end is None:
+            msg.think_end = end
+        msg.think_secs = msg.think_end - msg.t0
+        us = state.get("usage") or {}
+        toks = us.get("completion_tokens") or (len(msg.answer) // 4)
+        msg.meta_text = (
+            f"{toks} tok · step {self.agent_step} · {self.agent_tool_calls} tool calls · "
+            f"{end - msg.t0:.1f}s"
+        ) + ("  · stopped" if stopped else "")
+        if err:
+            msg.err = err
+        await msg.render_now(final=True)
+        self.active = None
+        self.generating = False
+        if not msg.answer.strip():
+            # Nothing usable came back: roll the whole turn back and give
+            # the user their prompt back (baseline behavior).
+            last_user = None
+            if session is not None:
+                for m in reversed(session.messages[pre_count:]):
+                    try:
+                        self.store.delete_message(m.id)
+                    except StorageError:
+                        pass
+                del session.messages[pre_count:]
+                if session.messages and session.messages[-1].role == "user":
+                    last_user = session.messages.pop()
+                    try:
+                        self.store.delete_message(last_user.id)
+                    except StorageError:
+                        pass
+            for widget in list(self._activities.values()):
+                await widget.remove()
+            self._activities = {}
+            await msg.remove()
+            users = list(chat.query(UserMsg))
+            if users and last_user:
+                await users[-1].remove()
+            if last_user:
+                p = self.query_one(Prompt)
+                p.text = last_user.content
+                p.move_cursor(p.document.end)
+            self.notify(
+                err or "Stopped before any answer. Your prompt is back in the box.",
+                severity="error" if err else "warning",
+            )
+            self._probe_task = asyncio.create_task(self._probe())
+        self.set_status()
+        self.query_one(Prompt).focus()
+
+    async def on_agent_activity_event(self, event: AgentActivityEvent) -> None:
+        act = event.activity
+        widget = self._activities.get(act.tool_call_id)
+        chat = self.query_one("#chat")
+        if widget is None:
+            widget = ToolActivityMsg(act.name, act.arguments_preview)
+            self._activities[act.tool_call_id] = widget
+            await chat.mount(widget)
+            self.call_after_refresh(chat.scroll_end, animate=False)
+        else:
+            widget.update_status(act.status, act.elapsed_seconds, act.error)
+
+    def on_agent_step_event(self, event: AgentStepEvent) -> None:
+        self.agent_step = event.step
+        self.agent_tool_calls = event.tool_calls
+        self.set_status()
+
     async def _run_generation(self, msg: AssistantMsg) -> None:
         stopped = False
         err = ""
-        first: float | None = None
-        n = 0
-        usage: dict = {}
-        timings: dict = {}
+        state: dict = {"n": 0, "first": None, "usage": {}, "timings": {}}
         try:
             async for ev in stream_chat_completion(
                 self.api_messages(),
@@ -401,22 +611,9 @@ class ChatApp(App):
                 temperature=self.temp,
                 stop_event=self._stop,
             ):
-                if ev.kind == ModelEventKind.CONTENT_DELTA:
-                    if msg.think_end is None:
-                        msg.think_end = time.time()
-                    msg.answer += ev.text
-                    n += 1
-                    first = first or time.time()
-                elif ev.kind == ModelEventKind.REASONING_DELTA:
-                    msg.thinking += ev.text
-                    n += 1
-                    first = first or time.time()
-                elif ev.kind == ModelEventKind.USAGE:
-                    usage = ev.usage or {}
-                elif ev.kind == ModelEventKind.TIMING:
-                    timings = ev.timing or {}
-                elif ev.kind == ModelEventKind.ERROR:
-                    err = ev.error or "server error"
+                self._consume_model_event(msg, ev, state)
+                if state.get("error"):
+                    err = state["error"]
                     break
         except asyncio.CancelledError:
             stopped = True
@@ -428,7 +625,14 @@ class ChatApp(App):
                 err = f"{type(exc).__name__}: {exc}"
         else:
             stopped = self._stop is not None and self._stop.is_set()
-        await self.finish(msg, n, first, {"usage": usage, "timings": timings}, stopped, err)
+        await self.finish(
+            msg,
+            state["n"],
+            state["first"],
+            {"usage": state["usage"], "timings": state["timings"]},
+            stopped,
+            err,
+        )
 
     async def finish(self, msg: AssistantMsg, n: int, first, info: dict, stopped: bool, err: str = "") -> None:
         end = time.time()

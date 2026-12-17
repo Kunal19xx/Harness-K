@@ -12,11 +12,11 @@ import pytest
 import ui.chat as chat_module
 from app.application import Application, Services
 from config_loader.loader import load_config
-from model.schemas import ChatMessage, ModelEvent, ModelEventKind, ModelInfo
+from model.schemas import ChatMessage, ModelEvent, ModelEventKind, ModelInfo, ToolCallDelta
 from storage.database import initialize_database
 from storage.sessions import SessionStore
 from ui.chat import ChatApp, Prompt
-from ui.messages import AssistantMsg, UserMsg
+from ui.messages import AssistantMsg, ToolActivityMsg, UserMsg
 
 
 def make_host(tmp_path):
@@ -168,3 +168,76 @@ async def test_commands_and_history(tmp_path, monkeypatch):
         # remembered too, just like in bchat).
         prompt.remember("earlier prompt")
         assert prompt.hist == ["/help", "/new", "earlier prompt"]
+
+
+@pytest.mark.anyio
+async def test_agent_mode_runs_tools_and_persists(tmp_path, monkeypatch):
+    import agent.loop as loop_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "note.txt").write_text("agent note")
+
+    calls = {"n": 0}
+
+    async def fake(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            yield ModelEvent(
+                kind=ModelEventKind.TOOL_CALL_DELTA,
+                delta=ToolCallDelta(
+                    index=0,
+                    call_id="c1",
+                    name="read_file",
+                    arguments_fragment='{"path": "note.txt"}',
+                ),
+            )
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="tool_calls")
+        else:
+            yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="done reading")
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    host.services.config.workspace.default_root = ws
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+
+        prompt.text = "/agent"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app.mode == "agent"
+        assert "mode: agent" in str(app.query_one("#status").render())
+
+        prompt.text = "read note.txt"
+        prompt.post_message(Prompt.Submit())
+        for _ in range(100):
+            if app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        for _ in range(300):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        assistants = list(app.query(AssistantMsg))
+        assert assistants and assistants[-1].answer == "done reading"
+        activities = list(app.query(ToolActivityMsg))
+        assert activities and activities[0].tool_name == "read_file"
+        assert "✓" in activities[0].message_text
+
+        session = host.services.store.load_session(
+            host.services.store.get_last_session_id()
+        )
+        roles = [m.role for m in session.messages]
+        assert roles == ["user", "assistant", "tool", "assistant"]
+        assert "agent note" in session.messages[2].content

@@ -1,0 +1,596 @@
+"""Agent orchestration (spec §6.3, §8).
+
+One turn runs from user input to a final assistant response: build
+context, stream a model request with enabled tool specs, validate
+structured tool calls, evaluate the permission policy, execute allowed
+calls with bounded results, append them, and continue until a final
+response or a stopping condition.  Text that merely resembles a tool
+call is never executed; only structured calls from the provider are.
+
+UI events are emitted incrementally through ``emit`` (model deltas, tool
+activity, step counters).  Cancellation is cooperative: ``cancel_event``
+stops model streaming between chunks and is honoured by tools and
+between steps.  Intermediate assistant/tool messages are appended to
+``session.messages``; persisting them is the caller's job (the UI saves
+after the turn).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Sequence
+
+from agent.context import build_model_messages
+from agent.prompts import PROMPTS_DIR, compose_system_prompt, load_prompt
+from agent.state import (
+    STATUS_CANCELLED,
+    STATUS_COMPLETED,
+    STATUS_EXECUTING_TOOL,
+    STATUS_FAILED,
+    STATUS_THINKING,
+    STOP_COMPLETE,
+    STOP_CONTINUE,
+    STOP_STOP,
+    AgentConfig,
+    AgentResult,
+    AgentState,
+    StopDecision,
+)
+from errors import ModelProtocolError, ModelUnavailable
+from model.client import assemble_response, stream_chat_completion
+from model.schemas import ChatMessage, ModelEvent, ModelEventKind, ModelResponse
+from permissions.policy import (
+    DECISION_ALLOW,
+    DECISION_ASK,
+    DECISION_DENY,
+    PermissionDecision,
+    PermissionPolicy,
+    RiskLevel,
+    ToolAction,
+    classify_tool_action,
+    evaluate_permission,
+    record_audit_event,
+)
+from storage.sessions import Session
+from tools.filesystem import default_filesystem_tools
+from tools.protocol import ToolCall, ToolContext, ToolResult
+from tools.registry import (
+    ToolRegistry,
+    get_model_tool_specs,
+    register_tool,
+    validate_tool_arguments,
+)
+
+# Emitted to the UI: model stream events, tool activity, step counters.
+EventCallback = Callable[[object], None]
+
+# Process-level registry of running turns for :func:`cancel_agent_run`.
+_ACTIVE_RUNS: dict[str, asyncio.Event] = {}
+
+# Transient error codes retried at most once for read-only tools.
+_RETRYABLE_READ_CODES = frozenset({"timeout", "io_error"})
+
+_RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
+
+
+@dataclass(slots=True)
+class ToolActivity:
+    """UI-facing status of one tool call."""
+
+    tool_call_id: str
+    name: str
+    arguments_preview: str
+    status: str = "running"  # running | ok | error | denied
+    elapsed_seconds: float | None = None
+    error: str | None = None
+
+
+@dataclass(slots=True)
+class AgentStep:
+    """UI-facing loop counters."""
+
+    step: int
+    tool_calls: int
+
+
+def default_registry() -> ToolRegistry:
+    """Registry with the step-2 read-only filesystem tools."""
+    registry = ToolRegistry()
+    for tool in default_filesystem_tools():
+        register_tool(registry, tool)
+    return registry
+
+
+async def cancel_agent_run(run_id: str, reason: str = "user_cancelled") -> bool:
+    """Request cancellation of a running turn.  Cooperative first; the run
+    stops model streaming and active tools on its next check.  Returns
+    whether a matching run was found.
+    """
+    del reason  # recorded by the caller (audit); cancellation itself is the event
+    event = _ACTIVE_RUNS.get(run_id)
+    if event is None:
+        return False
+    event.set()
+    return True
+
+
+def should_continue(state: AgentState, config: AgentConfig, response: ModelResponse) -> StopDecision:
+    """Decide whether the agent may continue, has completed, or must stop
+    due to a configured limit or invalid response.
+    """
+    if not response.tool_calls:
+        return StopDecision(STOP_COMPLETE)
+    if state.step >= config.max_steps:
+        return StopDecision(STOP_STOP, f"max_steps ({config.max_steps}) reached")
+    if state.tool_calls + len(response.tool_calls) > config.max_tool_calls:
+        return StopDecision(STOP_STOP, f"max_tool_calls ({config.max_tool_calls}) reached")
+    return StopDecision(STOP_CONTINUE)
+
+
+def _fail(call: ToolCall, message: str, code: str) -> ToolResult:
+    return ToolResult(
+        tool_call_id=call.id, name=call.name, content=message, ok=False, error_code=code
+    )
+
+
+def _preview_arguments(call: ToolCall) -> str:
+    try:
+        text = json.dumps(call.arguments, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        text = str(call.arguments)
+    return text[:160]
+
+
+def _effective_risk(call: ToolCall, registry: ToolRegistry) -> RiskLevel:
+    """Spec risk of the registered tool, raised by the deterministic
+    name-based classifier.  The model cannot lower either.
+    """
+    tool = registry.get(call.name)
+    spec_risk = tool.spec().risk if tool is not None else "high"
+    classified = classify_tool_action(call.name, call.arguments)
+    return spec_risk if _RISK_ORDER[spec_risk] >= _RISK_ORDER[classified] else classified
+
+
+def _policy_from_config(config: AgentConfig, registry: ToolRegistry) -> PermissionPolicy:
+    return PermissionPolicy(
+        approval_mode=config.approval_mode,
+        known_tools=frozenset(registry.names()),
+    )
+
+
+async def execute_tool_calls(
+    calls: Sequence[ToolCall],
+    registry: ToolRegistry,
+    policy: PermissionPolicy,
+    max_parallel: int = 1,
+    timeout_seconds: float | None = None,
+    context: ToolContext | None = None,
+    emit: EventCallback | None = None,
+) -> list[ToolResult]:
+    """Validate and execute a batch of model-requested calls.
+
+    Permission checks run before execution.  Default is sequential;
+    parallel execution is only used for tools explicitly marked
+    ``parallel_safe``.  Original call order is preserved.  Tool
+    exceptions become structured errors without stack traces.
+
+    ``timeout_seconds``, ``context``, and ``emit`` are documented
+    extensions to the spec §6.3 signature (the spec signature has no way
+    to pass per-run context or UI events).
+    """
+    if context is None:
+        context = ToolContext(session_id="", workspace=Path.cwd())
+    results: list[ToolResult | None] = [None] * len(calls)
+
+    # ---- prepare: lookup, validation, policy ----
+    executable: list[tuple[int, ToolCall, object, dict]] = []
+    for index, call in enumerate(calls):
+        tool = registry.get(call.name)
+        if tool is None:
+            record_audit_event(
+                ToolAction(tool_name=call.name, arguments=call.arguments, risk="high"),
+                PermissionDecision(DECISION_DENY, "unknown tool"),
+            )
+            results[index] = _fail(call, f"unknown tool: {call.name}", "unknown_tool")
+            if emit is not None:
+                emit(ToolActivity(call.id, call.name, _preview_arguments(call), "denied", error="unknown tool"))
+            continue
+        spec = tool.spec()
+        validated = validate_tool_arguments(spec, call.arguments)
+        if not validated.ok:
+            results[index] = _fail(
+                call, "invalid arguments: " + "; ".join(validated.errors), "invalid_arguments"
+            )
+            if emit is not None:
+                emit(
+                    ToolActivity(
+                        call.id, call.name, _preview_arguments(call), "denied", error="invalid arguments"
+                    )
+                )
+            continue
+        action = ToolAction(
+            tool_name=call.name,
+            arguments=call.arguments,
+            risk=_effective_risk(call, registry),
+        )
+        decision = evaluate_permission(action, policy)
+        if decision.decision == DECISION_DENY:
+            record_audit_event(action, decision)
+            results[index] = _fail(call, f"denied by policy: {decision.reason}", "denied")
+            if emit is not None:
+                emit(ToolActivity(call.id, call.name, _preview_arguments(call), "denied", error=decision.reason))
+            continue
+        if decision.decision == DECISION_ASK:
+            # Approval interaction lands in step 3; until then, actions
+            # requiring approval fail closed.
+            record_audit_event(action, decision)
+            results[index] = _fail(
+                call, "approval required; not granted in this mode", "approval_required"
+            )
+            if emit is not None:
+                emit(ToolActivity(call.id, call.name, _preview_arguments(call), "denied", error="approval required"))
+            continue
+        exec_args = dict(validated.arguments)
+        exec_args["_call_id"] = call.id
+        executable.append((index, call, tool, exec_args))
+
+    if not executable:
+        return [r for r in results if r is not None]
+
+    async def run_one(index: int, call: ToolCall, tool, exec_args: dict) -> None:
+        if emit is not None:
+            emit(ToolActivity(call.id, call.name, _preview_arguments(call), "running"))
+        started = time.monotonic()
+        result = await _execute_with_retry(
+            call, tool, exec_args, context, timeout_seconds
+        )
+        elapsed = time.monotonic() - started
+        result.tool_call_id = call.id
+        result.name = call.name
+        status = "ok" if result.ok else ("denied" if result.error_code == "denied" else "error")
+        if emit is not None:
+            emit(
+                ToolActivity(
+                    call.id,
+                    call.name,
+                    _preview_arguments(call),
+                    status,
+                    elapsed_seconds=elapsed,
+                    error=result.content[:200] if not result.ok else None,
+                )
+            )
+        record_audit_event(
+            ToolAction(tool_name=call.name, arguments=call.arguments, risk=_effective_risk(call, registry)),
+            PermissionDecision(DECISION_ALLOW, "allowed"),
+            result,
+        )
+        results[index] = result
+
+    use_parallel = (
+        len(executable) > 1
+        and max_parallel > 1
+        and all(tool.spec().parallel_safe for (_, _, tool, _) in executable)
+    )
+    if use_parallel:
+        semaphore = asyncio.Semaphore(max(1, max_parallel))
+
+        async def guarded(item) -> None:
+            async with semaphore:
+                await run_one(*item)
+
+        await asyncio.gather(*(guarded(item) for item in executable))
+    else:
+        for item in executable:
+            await run_one(*item)
+
+    return [r for r in results if r is not None]
+
+
+async def _execute_with_retry(call, tool, exec_args, context, timeout_seconds) -> ToolResult:
+    """Execute one tool call; retry transient read-only failures once."""
+    attempts = 2 if tool.spec().risk == "low" else 1
+    result: ToolResult | None = None
+    for attempt in range(attempts):
+        if context.cancel_event is not None and context.cancel_event.is_set():
+            return _fail(call, "cancelled", "cancelled")
+        try:
+            if timeout_seconds:
+                result = await asyncio.wait_for(
+                    tool.execute(exec_args, context), timeout=timeout_seconds
+                )
+            else:
+                result = await tool.execute(exec_args, context)
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            result = _fail(call, f"tool timed out after {timeout_seconds}s", "timeout")
+        except ModelProtocolError as exc:
+            result = _fail(call, f"protocol error: {exc.user_message}", "protocol_error")
+        except Exception:  # noqa: BLE001 — never leak stack traces to the model
+            result = _fail(call, "tool execution failed", "tool_error")
+        if result.ok or result.error_code not in _RETRYABLE_READ_CODES:
+            return result
+    return result
+
+
+def _assistant_metadata(response: ModelResponse) -> dict:
+    metadata: dict = {"thinking": response.reasoning}
+    if response.tool_calls:
+        metadata["tool_calls"] = [
+            {
+                "id": c.id,
+                "type": "function",
+                "function": {"name": c.name, "arguments": json.dumps(c.arguments, default=str)},
+            }
+            for c in response.tool_calls
+        ]
+    return metadata
+
+
+def _system_prompt_for(config: AgentConfig, session: Session, tool_names: Sequence[str]) -> str:
+    def _load(name: str) -> str:
+        try:
+            return load_prompt(PROMPTS_DIR / name)
+        except OSError:
+            return ""
+
+    safety = _load("safety.md")
+    tool_contract = _load("agent.md") if tool_names else ""
+    user_prompt = session.settings.get("system") or None
+    base = user_prompt if user_prompt else _load("default.md")
+    return compose_system_prompt(
+        base_prompt=base or "",
+        user_prompt=None,
+        skill_context=[],
+        safety_policy=safety,
+        tool_contract=tool_contract,
+    )
+
+
+async def run_agent(
+    session: Session,
+    user_input: str,
+    config: AgentConfig,
+    emit: EventCallback,
+    cancel_event: asyncio.Event,
+    policy: PermissionPolicy | None = None,
+    workspace: Path | None = None,
+) -> AgentResult:
+    """Run one agent turn from user input to final assistant response.
+
+    ``policy`` and ``workspace`` are documented extensions to the spec
+    §6.3 signature (permission knobs and the authorized root cannot be
+    derived from :class:`AgentConfig` alone).
+    """
+    state = AgentState.start(session.id)
+    _ACTIVE_RUNS[state.run_id] = cancel_event
+    try:
+        return await _run_turn(session, user_input, config, emit, cancel_event, state, policy, workspace)
+    finally:
+        _ACTIVE_RUNS.pop(state.run_id, None)
+
+
+async def _run_turn(
+    session: Session,
+    user_input: str,
+    config: AgentConfig,
+    emit: EventCallback,
+    cancel_event: asyncio.Event,
+    state: AgentState,
+    policy: PermissionPolicy | None,
+    workspace: Path | None,
+) -> AgentResult:
+    registry = default_registry()
+    if policy is None:
+        policy = _policy_from_config(config, registry)
+    workspace = Path(workspace) if workspace is not None else Path.cwd()
+    context = ToolContext(
+        session_id=session.id, workspace=workspace, cancel_event=cancel_event
+    )
+
+    # Ensure the user message is present exactly once (the UI may have
+    # appended and persisted it already).
+    last = session.messages[-1] if session.messages else None
+    if not (last is not None and last.role == "user" and last.content == user_input):
+        session.messages.append(ChatMessage.create("user", user_input))
+
+    tool_names = [name for name in config.enabled_tools if registry.has(name)]
+    specs = get_model_tool_specs(registry, set(tool_names)) or None
+    system_prompt = _system_prompt_for(config, session, tool_names)
+    temperature = session.settings.get("temp")
+    if not isinstance(temperature, (int, float)) or isinstance(temperature, bool):
+        temperature = None
+
+    aggregate_chars = 0
+    repeat_counts: dict[str, int] = {}
+
+    while True:
+        if cancel_event.is_set():
+            state.status = STATUS_CANCELLED
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_CANCELLED,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+                error="cancelled",
+            )
+
+        state.step += 1
+        state.status = STATUS_THINKING
+        if emit is not None:
+            emit(AgentStep(state.step, state.tool_calls))
+
+        model_messages = build_model_messages(session, system_prompt)
+        stream_events: list[ModelEvent] = []
+        usage: dict = {}
+        timings: dict = {}
+        error_text = ""
+        try:
+            async for event in stream_chat_completion(
+                model_messages,
+                model=session.model or "",
+                temperature=temperature,
+                tools=specs,
+                stop_event=cancel_event,
+            ):
+                if emit is not None:
+                    emit(event)
+                if event.kind == ModelEventKind.ERROR:
+                    error_text = event.error or "server error"
+                    break
+                stream_events.append(event)
+                if event.kind == ModelEventKind.USAGE:
+                    usage = event.usage or {}
+                elif event.kind == ModelEventKind.TIMING:
+                    timings = event.timing or {}
+        except asyncio.CancelledError:
+            state.status = STATUS_CANCELLED
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_CANCELLED,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+                error="cancelled",
+            )
+        except ModelUnavailable as exc:
+            state.status = STATUS_FAILED
+            state.last_error = exc.user_message
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_FAILED,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+                error=exc.user_message,
+            )
+        except ModelProtocolError as exc:
+            state.status = STATUS_FAILED
+            state.last_error = exc.user_message
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_FAILED,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+                error=exc.user_message,
+            )
+
+        if error_text:
+            state.status = STATUS_FAILED
+            state.last_error = error_text
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_FAILED,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+                error=error_text,
+            )
+
+        try:
+            response = assemble_response(stream_events)
+        except ModelProtocolError as exc:
+            state.status = STATUS_FAILED
+            state.last_error = exc.user_message
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_FAILED,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+                error=exc.user_message,
+            )
+
+        # Record the assistant turn (content, reasoning metadata, and any
+        # structured tool calls) so provider history stays coherent.
+        session.messages.append(
+            ChatMessage.create("assistant", response.content, metadata=_assistant_metadata(response))
+        )
+
+        decision = should_continue(state, config, response)
+        if decision.action == STOP_COMPLETE:
+            state.status = STATUS_COMPLETED
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_COMPLETED,
+                content=response.content,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+            )
+        if decision.action == STOP_STOP:
+            state.status = STATUS_FAILED
+            state.last_error = decision.reason
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_FAILED,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+                error=decision.reason,
+            )
+
+        # ---- execute allowed tool calls ----
+        state.status = STATUS_EXECUTING_TOOL
+        calls = response.tool_calls
+
+        stop_reason = ""
+        for call in calls:
+            key = call.name + "\x00" + json.dumps(call.arguments, sort_keys=True, default=str)
+            repeat_counts[key] = repeat_counts.get(key, 0) + 1
+            if repeat_counts[key] > config.max_repeated_identical_calls:
+                stop_reason = (
+                    f"repeated identical call to {call.name} exceeds the limit "
+                    f"({config.max_repeated_identical_calls})"
+                )
+                break
+        if stop_reason:
+            state.status = STATUS_FAILED
+            state.last_error = stop_reason
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_FAILED,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+                error=stop_reason,
+            )
+
+        results = await execute_tool_calls(
+            calls,
+            registry,
+            policy,
+            max_parallel=config.max_parallel_tools,
+            timeout_seconds=config.tool_timeout_seconds,
+            context=context,
+            emit=emit,
+        )
+        state.tool_calls += len(calls)
+
+        for result in results:
+            session.messages.append(
+                ChatMessage.create(
+                    "tool",
+                    result.content,
+                    tool_call_id=result.tool_call_id,
+                    metadata={"name": result.name, "ok": result.ok, "error_code": result.error_code},
+                )
+            )
+            aggregate_chars += len(result.content)
+
+        if aggregate_chars > config.max_aggregate_tool_output_chars:
+            state.status = STATUS_FAILED
+            state.last_error = "aggregate tool output limit reached"
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_FAILED,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+                error="aggregate tool output limit reached",
+            )

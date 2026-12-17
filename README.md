@@ -20,7 +20,7 @@ capability is enabled (spec §16, §17).
       streaming + cancellation (§6.2), SQLite sessions (§6.13), app
       lifecycle (§6.1), migrate `bchat.py` into `ui/` + `app/` preserving
       behavior.
-- [ ] **Step 2 — Tool protocol + read-only tools (Phase 2)**: registry +
+- [x] **Step 2 — Tool protocol + read-only tools (Phase 2)**: registry +
       strict validation (§6.5), `read_file`/`list_directory`/`search_files`
       (§6.6), agent loop skeleton (§6.3), Chat/Agent modes.
 - [ ] **Step 3 — Bubblewrap terminal (Phase 3)**: sandbox profiles/argv/
@@ -51,6 +51,14 @@ capability is enabled (spec §16, §17).
 - Spec §6.13 lists session-store free functions; they are implemented as
   methods on `SessionStore` (injected `Database`) to avoid global mutable
   state (spec §17).
+- Spec §6.3 signatures for `run_agent`/`execute_tool_calls` are extended
+  with optional keyword parameters (`emit`, `policy`, `workspace`,
+  `context`, `timeout_seconds`) so the loop can stream UI events, receive
+  the permission policy and authorized root, and bound tool execution;
+  positional spec parameters are unchanged.
+- The permission policy is enforced in the agent loop, but the interactive
+  approval prompt lands in Step 3: actions that require approval currently
+  fail closed with `approval_required` rather than blocking on a missing UI.
 
 ## Development
 

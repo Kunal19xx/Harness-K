@@ -59,3 +59,45 @@ async def test_live_stream(configured_base_url):
 
     content = "".join(content_parts).strip()
     assert content, "live model returned no content"
+
+
+@pytest.mark.anyio
+async def test_live_agent_tool_call(configured_base_url, tmp_path):
+    """Full agent turn: the model must call read_file and report the
+    marker stored in the workspace file."""
+    import asyncio
+    import time
+
+    from agent.loop import run_agent
+    from agent.state import AgentConfig
+    from model.client import list_models
+    from storage.sessions import Session
+
+    (tmp_path / "live-note.txt").write_text("The secret is: banana-42")
+    models = await list_models(timeout=5.0)
+    session = Session(
+        id="live-agent",
+        title=None,
+        created_at=time.time(),
+        updated_at=time.time(),
+        model=models[0].id,
+        system_prompt_id=None,
+        settings_json="{}",
+    )
+    config = AgentConfig(
+        max_steps=4,
+        max_tool_calls=6,
+        enabled_tools=["read_file", "list_directory", "search_files"],
+    )
+    result = await run_agent(
+        session,
+        "Use the read_file tool to read live-note.txt in the workspace, "
+        "then tell me the secret it contains.",
+        config,
+        lambda event: None,
+        asyncio.Event(),
+        workspace=tmp_path,
+    )
+    assert result.status == "completed", result.error
+    assert result.tool_calls >= 1, "model did not use the read_file tool"
+    assert "banana-42" in (result.content or "")

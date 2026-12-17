@@ -20,6 +20,8 @@ def format_status(
     temp: float | None = None,
     has_system: bool = False,
     autocollapse: bool = True,
+    mode: str | None = None,
+    agent_counters: tuple[int, int] | None = None,
 ) -> Text:
     dot = "●" if online else ("○" if online is False else "…")
     state = "online" if online else ("OFFLINE" if online is False else "connecting")
@@ -31,4 +33,9 @@ def format_status(
     if has_system:
         parts.append("system prompt on")
     parts.append("auto-fold on" if autocollapse else "auto-fold off")
+    if mode:
+        parts.append(f"mode: {mode}")
+    if agent_counters is not None:
+        step, tool_calls = agent_counters
+        parts.append(f"step {step} · tools {tool_calls}")
     return Text("  ·  ".join(parts))

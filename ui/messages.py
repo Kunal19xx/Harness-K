@@ -25,6 +25,45 @@ class SysMsg(Static):
         self.message_text = text
 
 
+class ToolActivityMsg(Static):
+    """Live status line for one tool call (spec §11: tool activity)."""
+
+    def __init__(self, name: str, preview: str):
+        super().__init__(classes="tool-activity")
+        self.message_text = ""
+        self.tool_name = name
+        self.preview = preview
+        self.status = "running"
+        self.elapsed: float | None = None
+        self.error: str | None = None
+        self._render_line()
+
+    def update_status(
+        self,
+        status: str,
+        elapsed: float | None = None,
+        error: str | None = None,
+    ) -> None:
+        self.status = status
+        if elapsed is not None:
+            self.elapsed = elapsed
+        if error is not None:
+            self.error = error
+        self._render_line()
+
+    def _render_line(self) -> None:
+        icon = {"running": "…", "ok": "✓", "error": "✗", "denied": "⛔"}.get(
+            self.status, "·"
+        )
+        line = f"{icon} {self.tool_name}({self.preview})"
+        if self.elapsed is not None:
+            line += f"  {self.elapsed:.1f}s"
+        if self.error:
+            line += f"  — {self.error}"
+        self.message_text = line
+        self.update(Text(line))
+
+
 class AssistantMsg(Vertical):
     def __init__(self, data: dict | None = None):
         super().__init__(classes="assistant")
