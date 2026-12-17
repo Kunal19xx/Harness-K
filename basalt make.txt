@@ -1,0 +1,4 @@
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp \
+  -DCMAKE_C_FLAGS="-march=znver4" -DCMAKE_CXX_FLAGS="-march=znver4" \
+  -DCMAKE_CUDA_FLAGS="-Xcompiler=-march=znver4"
+cmake --build build -j$(nproc)
