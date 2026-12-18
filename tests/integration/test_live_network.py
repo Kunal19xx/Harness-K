@@ -11,7 +11,9 @@ simply confirms a real public fetch streams and truncates correctly.
 from __future__ import annotations
 
 import os
+import socket
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 
@@ -26,11 +28,30 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _dns_resolves(url: str) -> bool:
+    """True when the destination host has working DNS resolution."""
+    host = urlparse(url).hostname
+    if not host:
+        return False
+    try:
+        socket.getaddrinfo(host, None)
+        return True
+    except OSError:
+        return False
+
+
+requires_dns = pytest.mark.skipif(
+    not _dns_resolves(LIVE_URL),
+    reason="live network tests need DNS resolution for the target host",
+)
+
+
 def _ctx() -> ToolContext:
     return ToolContext(session_id="live", workspace=Path.cwd(), cancel_event=None)
 
 
 @pytest.mark.anyio
+@requires_dns
 async def test_live_http_get_public_url():
     tool = HttpRequestTool()
     result = await tool.execute({"url": LIVE_URL, "_call_id": "c1"}, _ctx())
@@ -41,6 +62,7 @@ async def test_live_http_get_public_url():
 
 
 @pytest.mark.anyio
+@requires_dns
 async def test_live_http_truncation_respected():
     from tools.http import HttpLimits
 

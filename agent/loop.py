@@ -425,15 +425,17 @@ def _skill_contexts(
 
     Explicit ``config.enabled_skills`` wins.  When none are selected and
     ``auto_select`` is on, the top lexical matches for the user input are
-    used (bounded by ``_AUTO_SELECT_LIMIT``).  Skills that fail to load
-    degrade to logged diagnostics — they never fail the turn, and they
-    never add tools (suggestion lists are display metadata only).
+    used (bounded by ``_AUTO_SELECT_LIMIT``).  Disabled manifests are
+    filtered out before ranking so they cannot consume auto-select
+    slots.  Skills that fail to load degrade to logged diagnostics —
+    they never fail the turn, and they never add tools (suggestion lists
+    are display metadata only).
     """
     if not skill_roots:
         return []
     names = [n for n in config.enabled_skills if n.strip()]
     if not names and auto_select:
-        discovered = discover_skills(skill_roots)
+        discovered = [m for m in discover_skills(skill_roots) if m.enabled]
         names = [m.name for m in rank_skills(user_input, discovered, limit=_AUTO_SELECT_LIMIT)]
     if not names:
         return []

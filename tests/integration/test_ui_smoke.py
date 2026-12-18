@@ -646,3 +646,85 @@ async def test_rename_and_sessions_management(tmp_path, monkeypatch):
         await pilot.pause()
         assert app.session.id != open_id
         assert host.services.store.load_session(app.session.id) is not None
+
+
+@pytest.mark.anyio
+async def test_server_disconnect_rolls_back_and_restores_prompt(tmp_path, monkeypatch):
+    """Spec §15: a server disconnect before any answer must not lose the
+    user's prompt — the turn rolls back and the text returns to the box."""
+    from errors import ModelUnavailable
+
+    async def broken_stream(*args, **kwargs):
+        raise ModelUnavailable(debug_detail="peer closed connection")
+        yield  # pragma: no cover — makes this an async generator
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "stream_chat_completion", broken_stream)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        prompt.text = "important question"
+        prompt.post_message(Prompt.Submit())
+        await asyncio.sleep(0.05)  # let submit be processed
+        await pilot.pause()
+        for _ in range(200):  # wait for generation to settle
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        # Nothing arrived: rollback — prompt restored, nothing persisted.
+        assert app.query_one(Prompt).text == "important question"
+        assert not list(app.query(AssistantMsg))
+        session = host.services.store.load_session(
+            host.services.store.get_last_session_id()
+        )
+        assert session.messages == []
+
+
+@pytest.mark.anyio
+async def test_server_disconnect_after_partial_content_keeps_answer(tmp_path, monkeypatch):
+    """Spec §15: a disconnect *after* partial content keeps the partial
+    answer (with the error shown) instead of rolling the turn back."""
+    from errors import ModelUnavailable
+
+    async def half_broken_stream(*args, **kwargs):
+        yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="partial answer")
+        raise ModelUnavailable(debug_detail="peer closed connection")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "stream_chat_completion", half_broken_stream)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        prompt.text = "partial question"
+        prompt.post_message(Prompt.Submit())
+        await asyncio.sleep(0.05)  # let submit be processed
+        await pilot.pause()
+        for _ in range(200):  # wait for generation to settle
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        msgs = list(app.query(AssistantMsg))
+        assert len(msgs) == 1
+        assert msgs[0].answer.strip() == "partial answer"
+        assert msgs[0].err  # the disconnect is surfaced, not swallowed
+        # The turn stays persisted (user message + partial assistant).
+        session = host.services.store.load_session(
+            host.services.store.get_last_session_id()
+        )
+        assert [m.role for m in session.messages] == ["user", "assistant"]

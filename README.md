@@ -50,6 +50,11 @@ capability is enabled (spec §16, §17).
       the system prompt (§6.14), budget-aware context compaction (§8),
       session rename/list/delete + `/notes` UI commands, status-line note
       counter, and measured performance smoke tests (§15).
+- [x] **Acceptance pass (post-Phase 7)**: live-server verification
+      (§15 performance measured against a running Basalt), disconnect
+      recovery tests (§15 "recover from server disconnects"), disabled
+      skills filtered from auto-select, and a §17/§18 audit recorded in
+      HANDOVER.md §6g.
 
 ## Documented deviations from the spec layout
 

@@ -753,7 +753,7 @@ class TestStep4FileModification:
         assert (workspace / "code.py").read_text() == "x = 3\n"
 
 
-def make_skill_root(tmp_path, name="demo", instructions="SKILL-INSTRUCTIONS-XYZ", tools=()):
+def make_skill_root(tmp_path, name="demo", instructions="SKILL-INSTRUCTIONS-XYZ", tools=(), enabled=True):
     """Build a skill root directory with one valid skill."""
     root = tmp_path / "skillroot"
     d = root / name
@@ -766,6 +766,7 @@ def make_skill_root(tmp_path, name="demo", instructions="SKILL-INSTRUCTIONS-XYZ"
         'version = "1.0.0"\n'
         'description = "demo skill"\n'
         'entry_instruction = "instructions.md"\n'
+        f"enabled = {str(enabled).lower()}\n"
         f"{tools_toml}"
     )
     (d / "instructions.md").write_text(instructions)
@@ -874,6 +875,31 @@ class TestStep5Skills:
         )
         assert result.status == "completed"
         assert "REVIEW-INSTRUCTIONS" not in recorded["messages"][0].content
+
+    @pytest.mark.anyio
+    async def test_auto_select_skips_disabled_skill(self, monkeypatch, workspace, tmp_path):
+        """A disabled manifest never consumes an auto-select slot, even
+        when it is the top lexical match (spec §6.11, §18)."""
+        root = make_skill_root(
+            tmp_path,
+            name="code-review",
+            instructions="DISABLED-SKILL-INSTRUCTIONS",
+            enabled=False,
+        )
+        recorded = install_recording_stream(monkeypatch, [content_events("done")])
+        session = make_session()
+        result = await run_agent(
+            session,
+            "please review my code changes",
+            make_config(),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            skill_roots=[root],
+            skill_auto_select=True,
+        )
+        assert result.status == "completed"
+        assert "DISABLED-SKILL-INSTRUCTIONS" not in recorded["messages"][0].content
 
     @pytest.mark.anyio
     async def test_skills_never_add_tools(self, monkeypatch, workspace, tmp_path):

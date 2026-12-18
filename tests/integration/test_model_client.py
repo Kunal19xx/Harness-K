@@ -200,3 +200,31 @@ async def test_messages_to_provider_includes_tool_fields():
     out = messages_to_provider(msgs)
     assert out[1]["tool_calls"][0]["id"] == "c1"
     assert out[2]["tool_call_id"] == "c1"
+
+@pytest.mark.anyio
+async def test_stream_disconnect_midstream_raises_model_unavailable(mock_server):
+    """Spec §15: a server disconnect mid-stream surfaces as
+    ModelUnavailable *after* the partial content already streamed, so the
+    caller can preserve what arrived."""
+
+    async def broken():
+        yield sse_chunk('{"choices": [{"delta": {"content": "par"}}]}')
+        raise httpx.ReadError("peer closed connection")
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=broken(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    mock_server["handler"] = handler
+    events = []
+    with pytest.raises(ModelUnavailable):
+        async for ev in client_mod.stream_chat_completion(
+            [ChatMessage.create("user", "hi")], model="m"
+        ):
+            events.append(ev)
+    assert any(
+        e.kind == ModelEventKind.CONTENT_DELTA and e.text == "par" for e in events
+    ), "partial content before the disconnect was lost"
