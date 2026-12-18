@@ -121,3 +121,21 @@ class Tool(abc.ABC):
         preview.
         """
         return None
+
+    async def state_fingerprint(
+        self, arguments: Mapping[str, object], context: ToolContext
+    ) -> str | None:
+        """Optional hook (review #20, documented extension to the §5 protocol).
+
+        Return a short, stable fingerprint of the external state this call
+        would modify — e.g. a hash of the target file contents, or a fixed
+        marker for "does not exist".  The agent loop captures it when the
+        approval is presented (together with :meth:`preview_change`) and
+        re-checks it immediately before execution; if it changed, the
+        approved preview is stale and the call fails instead of writing.
+        This binds an approval to the file state, not just the arguments.
+
+        Must not mutate state or raise for expected failures (return
+        ``None`` to skip the check).  The default is no state binding.
+        """
+        return None

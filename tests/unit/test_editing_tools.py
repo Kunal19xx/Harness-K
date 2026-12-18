@@ -811,3 +811,74 @@ async def _run_editing(registry, calls, workspace, policy=None):
         policy,
         context=ToolContext(session_id="s1", workspace=workspace),
     )
+
+class TestStateFingerprint:
+    """Review #20: editing tools expose a state fingerprint so the agent
+    loop can detect file drift between approval preview and execution."""
+
+    @pytest.mark.anyio
+    async def test_write_file_fingerprint_tracks_content(self, workspace):
+        tool = WriteFileTool()
+        c = ctx(workspace)
+        fp_absent = await tool.state_fingerprint({"path": "fresh.txt"}, c)
+        assert fp_absent is not None and fp_absent.endswith("absent")
+        (workspace / "fresh.txt").write_text("v1\n")
+        fp_v1 = await tool.state_fingerprint({"path": "fresh.txt"}, c)
+        assert fp_v1 != fp_absent
+        (workspace / "fresh.txt").write_text("v2\n")
+        fp_v2 = await tool.state_fingerprint({"path": "fresh.txt"}, c)
+        assert fp_v2 != fp_v1
+        # Stable while nothing changes.
+        assert await tool.state_fingerprint({"path": "fresh.txt"}, c) == fp_v2
+
+    @pytest.mark.anyio
+    async def test_edit_file_fingerprint_changes_on_external_edit(self, workspace):
+        tool = EditFileTool()
+        c = ctx(workspace)
+        args = {"path": "src/main.py", "old_text": "a", "new_text": "b"}
+        fp1 = await tool.state_fingerprint(args, c)
+        assert fp1 is not None
+        (workspace / "src" / "main.py").write_text("print('changed')\n")
+        fp2 = await tool.state_fingerprint(args, c)
+        assert fp1 != fp2
+
+    @pytest.mark.anyio
+    async def test_apply_patch_fingerprint_covers_targets(self, workspace):
+        tool = ApplyPatchTool()
+        c = ctx(workspace)
+        patch = (
+            "--- a/src/main.py\n+++ b/src/main.py\n"
+            "@@ -1,2 +1,2 @@\n-print('hello')\n+print('hi')\n print('world')\n"
+        )
+        fp1 = await tool.state_fingerprint({"patch": patch}, c)
+        assert fp1 is not None
+        (workspace / "src" / "main.py").write_text("print('hello')\nprint('world')\nprint('extra')\n")
+        fp2 = await tool.state_fingerprint({"patch": patch}, c)
+        assert fp1 != fp2
+        # A malformed patch yields None (skips the check; execute reports it).
+        assert await tool.state_fingerprint({"patch": "garbage"}, c) is None
+
+    @pytest.mark.anyio
+    async def test_state_drift_during_approval_blocks_write(self, workspace):
+        """End to end (review #20): the file changes while the approval is
+        pending; the approved write must not overwrite the new content."""
+        registry = _registry_with_editing()
+        target = workspace / "drift.txt"
+
+        async def handler(request):
+            # External modification while the prompt is on screen.
+            target.write_text("user's new content\n")
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(handler)
+        try:
+            results = await _run_editing(
+                registry,
+                [ToolCall("w1", "write_file", {"path": "drift.txt", "content": "model overwrite"})],
+                workspace,
+            )
+        finally:
+            set_approval_handler(None)
+        assert not results[0].ok
+        assert results[0].error_code == "state_changed"
+        assert target.read_text() == "user's new content\n"

@@ -308,6 +308,16 @@ async def execute_tool_calls(
                 preview_text = await tool.preview_change(validated.arguments, context)
             except Exception:  # noqa: BLE001 — preview is best-effort
                 preview_text = None
+            # Review #20: bind the approval to the file state, not just the
+            # arguments.  Capture a fingerprint of the state the call would
+            # modify at preview time and re-check it right after approval;
+            # if it changed, the displayed diff is stale and the call fails
+            # instead of writing over the user's new content.
+            state_fp: str | None = None
+            try:
+                state_fp = await tool.state_fingerprint(validated.arguments, context)
+            except Exception:  # noqa: BLE001 — fingerprinting is best-effort
+                state_fp = None
             if emit is not None:
                 emit(
                     ToolActivity(
@@ -322,6 +332,33 @@ async def execute_tool_calls(
                 preview=preview_text,
             )
             if approval.approved:
+                if state_fp is not None:
+                    try:
+                        current_fp = await tool.state_fingerprint(validated.arguments, context)
+                    except Exception:  # noqa: BLE001 — best-effort
+                        current_fp = None
+                    if current_fp is not None and current_fp != state_fp:
+                        record_audit_event(
+                            action,
+                            PermissionDecision(DECISION_DENY, "file state changed after approval"),
+                        )
+                        results[index] = _fail(
+                            call,
+                            "the file changed since the approval preview; "
+                            "review the current state and retry",
+                            "state_changed",
+                        )
+                        if emit is not None:
+                            emit(
+                                ToolActivity(
+                                    call.id,
+                                    call.name,
+                                    _preview_arguments(call),
+                                    "denied",
+                                    error="file state changed since approval",
+                                )
+                            )
+                        continue
                 record_audit_event(action, PermissionDecision(DECISION_ALLOW, "approved by user"))
                 exec_args = dict(validated.arguments)
                 exec_args["_call_id"] = call.id

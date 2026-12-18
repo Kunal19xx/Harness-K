@@ -473,6 +473,60 @@ class TestApprovalFlow:
         assert not TestApprovalFlow.WriteTool.executed
 
     @pytest.mark.anyio
+    async def test_approval_state_drift_after_preview_fails_call(self, workspace):
+        """Review #20: when the tool's state fingerprint changes between the
+        approval preview and the post-approval re-check, the approved action
+        must NOT execute (the displayed diff is stale)."""
+        registry = ToolRegistry()
+        drift = {"n": 0}
+
+        class DriftTool(Tool):
+            executed = False
+
+            def spec(self):
+                return ToolSpec(
+                    name="write_file",
+                    description="Write a file.",
+                    parameters={
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                        "required": ["path", "content"],
+                    },
+                    risk="medium",
+                    group="filesystem",
+                )
+
+            async def state_fingerprint(self, arguments, context):
+                drift["n"] += 1
+                # First capture: pre-approval state; re-check: external drift.
+                return "fp-before" if drift["n"] == 1 else "fp-after"
+
+            async def execute(self, arguments, context):
+                DriftTool.executed = True
+                return ToolResult(tool_call_id="", name="write_file", content="written", ok=True)
+
+        register_tool(registry, DriftTool())
+        policy = PermissionPolicy(
+            approval_mode="ask", known_tools=frozenset(registry.names())
+        )
+
+        async def handler(request):
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(handler)
+        try:
+            result = await execute_tool_calls(
+                [ToolCall("c1", "write_file", {"path": "a.txt", "content": "x"})],
+                registry,
+                policy,
+            )
+        finally:
+            set_approval_handler(None)
+        assert not result[0].ok
+        assert result[0].error_code == "state_changed"
+        assert not DriftTool.executed
+
+    @pytest.mark.anyio
     async def test_approval_timeout_denies(self, workspace):
         registry, policy = self._setup()
 

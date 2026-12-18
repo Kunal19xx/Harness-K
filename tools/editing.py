@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import hashlib
 import os
 import re
 import stat
@@ -188,6 +189,26 @@ def _read_text_file(resolved: Path, path_raw: str, name: str, call_id: str) -> t
         return "", _error(call_id, name, f"{path_raw} is not valid UTF-8 text", "binary_file")
 
 
+def _state_fingerprint(resolved: Path | None) -> str:
+    """Stable fingerprint of one target's on-disk state (review #20).
+
+    Streaming SHA-256 (truncated) of the file bytes, or a fixed marker when
+    the file does not exist.  Unreadable files get a stable marker too, so
+    the fingerprint never changes spuriously between the pre-approval and
+    pre-execution checks.
+    """
+    if resolved is None or not resolved.exists():
+        return "absent"
+    digest = hashlib.sha256()
+    try:
+        with resolved.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65_536), b""):
+                digest.update(chunk)
+    except OSError:
+        return "unreadable"
+    return digest.hexdigest()[:16]
+
+
 def _resolve_for_write(context: ToolContext, path_raw: str, name: str, call_id: str) -> tuple[Path, ToolResult | None]:
     try:
         resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
@@ -297,6 +318,19 @@ class WriteFileTool(Tool):
             header = "new file" if not (resolved.exists()) else "overwrite"
             return _bound_preview(f"[write_file: {header}]\n{diff}")
         except Exception:  # noqa: BLE001 — preview is best-effort
+            return None
+
+    async def state_fingerprint(
+        self, arguments: Mapping[str, object], context: ToolContext
+    ) -> str | None:
+        """Fingerprint of the target's current content (review #20)."""
+        try:
+            path_raw = str(arguments.get("path", ""))
+            if not path_raw:
+                return None
+            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            return f"{path_raw}\x00{_state_fingerprint(resolved)}"
+        except Exception:  # noqa: BLE001 — best-effort; None skips the check
             return None
 
 
@@ -429,6 +463,19 @@ class EditFileTool(Tool):
             diff = render_diff(content, updated, fromfile=path_raw, tofile=path_raw)
             return _bound_preview(f"[edit_file: {count} match(es)]\n{diff}" if diff else f"[edit_file {path_raw}: no change]")
         except Exception:  # noqa: BLE001 — preview is best-effort
+            return None
+
+    async def state_fingerprint(
+        self, arguments: Mapping[str, object], context: ToolContext
+    ) -> str | None:
+        """Fingerprint of the target's current content (review #20)."""
+        try:
+            path_raw = str(arguments.get("path", ""))
+            if not path_raw:
+                return None
+            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            return f"{path_raw}\x00{_state_fingerprint(resolved)}"
+        except Exception:  # noqa: BLE001 — best-effort; None skips the check
             return None
 
 
@@ -830,6 +877,33 @@ class ApplyPatchTool(Tool):
         except PatchError as exc:
             return _bound_preview(f"[apply_patch would FAIL: {exc}]")
         except Exception:  # noqa: BLE001 — preview is best-effort
+            return None
+
+    async def state_fingerprint(
+        self, arguments: Mapping[str, object], context: ToolContext
+    ) -> str | None:
+        """Fingerprint of every patch target's current content (review #20)."""
+        try:
+            path_raw = str(arguments.get("path", ".") or ".")
+            patch = str(arguments.get("patch", ""))
+            if not patch.strip():
+                return None
+            base = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            files = _parse_patch(patch)
+            parts: list[str] = []
+            for pf in files:
+                raw = pf.new_path or pf.old_path
+                if not raw:
+                    continue
+                try:
+                    resolved = _validate_patch_target(base, raw, kind="fingerprint")
+                except PatchError:
+                    resolved = None
+                parts.append(f"{raw}\x00{_state_fingerprint(resolved)}")
+            if not parts:
+                return None
+            return hashlib.sha256("\x01".join(sorted(parts)).encode()).hexdigest()[:16]
+        except Exception:  # noqa: BLE001 — best-effort; None skips the check
             return None
 
 
