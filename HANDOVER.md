@@ -1,14 +1,14 @@
 # Handover — local-agent harness
 
-Snapshot at the end of **Step 4**. Read this first if you are picking the
+Snapshot at the end of **Step 5**. Read this first if you are picking the
 work up cold.
 
 - **Spec:** `local_agent_harness_spec.md` (repo root). This is the source
   of truth; section numbers below (`§n`) refer to it.
 - **Repo:** `https://github.com/Kunal19xx/Harness-K.git`, branch `master`.
-- **Last commit:** `bd08fdc` — "Step 4: write_file/edit_file/apply_patch,
-  atomic writes, diff approval".
-- **Test status:** `270 passed, 5 skipped` (skips are the opt-in live
+- **Last commit:** `c3f0abc` — "Step 5: skills — TOML manifests, discovery,
+  ranking, prompt composition".
+- **Test status:** `338 passed, 5 skipped` (skips are the opt-in live
   Basalt tests; see "Running tests" below).
 
 ---
@@ -26,8 +26,8 @@ Each step's tests must pass before the next capability is enabled.
 | 2 | Tool protocol + registry (§6.5), read-only FS tools (§6.6), agent loop (§6.3), Chat/Agent modes | Phase 2 | ✅ `730199f` |
 | 3 | Bubblewrap terminal: sandbox profiles (§6.8, §9), `run_command` (§6.7), approvals + audit (§6.12), adversarial isolation tests | Phase 3 | ✅ `de1aaa2` |
 | 4 | File modification: `write_file`/`edit_file`/`apply_patch`, atomic writes, diff approval | Phase 4 | ✅ `bd08fdc` |
-| **5** | **Skills + prompts: TOML manifests, ranking (§6.11), composition (§6.4/§10)** | **Phase 5** | **← next** |
-| 6 | Browser + HTTP (§6.9/§6.10), SSRF/redirect filtering | Phase 6 | ⬜ |
+| 5 | Skills + prompts: TOML manifests, ranking (§6.11), composition (§6.4/§10) | Phase 5 | ✅ `c3f0abc` |
+| **6** | **Browser + HTTP (§6.9/§6.10), SSRF/redirect filtering** | **Phase 6** | **← next** |
 | 7 | Memory + FTS (§6.14), context compaction, UI polish, profiling | Phase 7 | ⬜ |
 
 ---
@@ -82,12 +82,14 @@ sandbox/
   profiles.py            # SandboxProfile, get_sandbox_profile (§6.8/§9)
   bubblewrap.py          # build_bwrap_argv, validate_sandbox_environment,
                          # validate_workspace_path, supervise_process (§6.8)
-skills/                  # ← EMPTY: Step 5 target
+skills/                  # manifest.py / discovery.py / loader.py (§6.11)
+  code-review/             # example skill (SKILL.toml + instructions.md)
 memory/                  # ← EMPTY: Step 7 target
 workspaces/              # default workspace root placeholder (.gitkeep)
 tests/
   unit/                  # contracts, config, storage, streaming, model events,
-                         # registry, filesystem + terminal tools, permissions policy
+                         # registry, filesystem + editing + terminal tools,
+                         # permissions policy, skills, prompts
   sandbox/               # profiles, bubblewrap argv/supervision, adversarial isolation
   integration/           # model client, UI smoke, agent loop, Basalt live (opt-in)
 ```
@@ -141,6 +143,16 @@ These are deliberate; see the "Documented deviations" section of
 - **Audit log truncation (Step 4):** long string argument values (file
   content, patch text) are truncated at 2000 chars so records stay
   minimal (§6.12).  Secret-like keys are still redacted.
+- **Skills are metadata-only instruction bundles (Step 5):** strict
+  `SKILL.toml` schema (unknown fields, traversal in `entry_instruction`,
+  and malformed tool references rejected); discovery reads metadata only
+  and never loads instruction bodies; loading is size-bounded and
+  root-contained (symlink escapes rejected); nothing is ever executed.
+  A skill's `tools` list is advisory display metadata — loading never
+  enables tools or changes policy.  Root precedence: earlier
+  `[skills].roots` entries win on collisions (logged).  Auto-select is
+  capped at 3 lexical matches/turn; explicit `/skills` selection wins.
+  Selection is per app session (in-memory, not persisted).
 
 ---
 
@@ -342,38 +354,88 @@ Shipped in `bd08fdc`.  Spec refs: §6.6 (`tools/editing.py`), §6.12
 
 ---
 
-## 6c. Step 5 — what to build next (skills + prompts, Phase 5)
+## 6c. Step 5 — completed (skills + prompts, Phase 5)
 
-Spec refs: §6.11 (`skills/manifest.py`, `skills/loader.py`,
-`skills/discovery.py`), §6.4/§10 (composition), §16 Phase 5.
+Shipped in `c3f0abc`.  Spec refs: §6.11, §6.4/§10, §16 Phase 5.
 
-- **Manifests** (`SKILL.toml`): fields `name`, `version`, `description`,
-  `entry_instruction`, `tools: list[str]`, `tags: list[str]`, `enabled: bool`,
-  `max_instruction_chars`.  Strict validation: reject unknown fields, path
-  traversal in `entry_instruction`, invalid tool references.  Discovery
-  reads **metadata only** — never executes/imports anything, never loads
-  full instruction documents; invalid skills are ignored with a diagnostic.
-- **Loader** (`load_skill(name, roots, max_chars=20000) -> SkillContext`):
-  on-demand instruction loading with size limits; referenced files resolve
-  beneath the skill root only; **a skill never grants tool permissions**
-  (suggested tools still need the user/`[tools]` config to enable them).
-- **Ranking** (`rank_skills(query, skills, limit=5)`): lightweight lexical
-  matching over names/tags/descriptions — no embeddings/vector DB; stable
-  ranking output.
-- **Composition** (§6.4/§10): wire selected-skill context into
-  `agent/prompts.py::compose_system_prompt` (the `skill_context=[]`
-  parameter already exists) and per-session skill selection
-  (`AgentConfig.enabled_skills` exists but is unused); skills are lower
-  priority than system safety policy and cannot change approval/sandbox
-  rules.  Display selected skill names in the UI (`/skills`-style command
-  + status); support user/project/built-in roots with documented
-  precedence (`[skills].roots` config + validation already exist).
-- **Tests:** manifest validation (unknown fields, traversal, bad tool
-  refs), discovery ignores invalid skills, loader size limits + root
-  containment, ranking stability/precedence, composition ordering
-  (safety > skills), UI shows selected skills, and a no-execution check
-  (a skill shipping a script must never run it).
-- `skills/` is currently empty; keep the step test-gated like the others.
+### 6c.1 What was built
+
+- **`skills/manifest.py`** — `SkillManifest` + `validate_skill_manifest`:
+  strict TOML schema (unknown fields rejected), slug name, required
+  version/description, `entry_instruction` must be relative, traversal-free,
+  existing, and contained in the skill dir; tool references validated
+  against the §6.5 name pattern; `max_instruction_chars` bounded
+  (1..200 000, default 20 000).
+- **`skills/discovery.py`** — `discover_skills(roots)`: metadata-only,
+  deterministic (sorted dirs), documented precedence (earlier root wins;
+  shadowed copies logged), invalid skills skipped with diagnostics,
+  missing roots tolerated.  `rank_skills(query, skills, limit=5)`: lexical
+  scoring over name (6/3), tags (3/1.5), description (1/0.5); zero-score
+  dropped; stable tie-break on name; no embeddings.
+- **`skills/loader.py`** — `load_skill(name, roots, max_chars)`:
+  root-contained (symlink-escape rejected at validation), size-bounded
+  (call limit and manifest cap, smaller wins, truncation marker), never
+  executes; `load_selected_skills` returns `(contexts, diagnostics)` so a
+  broken selection degrades gracefully instead of failing the turn.
+- **Composition** — `SkillContext` (agent/prompts.py) gains advisory
+  metadata (`version`, `description`, `suggested_tools`, `path`);
+  `compose_system_prompt` already places skills last, labelled untrusted.
+  Loop: `run_agent(..., skill_roots=..., skill_auto_select=...)` (documented
+  §6.3 extensions); explicit `enabled_skills` win, auto-select picks
+  ≤3 matches; skills never appear in the tool specs.
+- **UI** — `/skills` (list with versions/tags/suggested tools; toggle by
+  name), status-line indicator (`skills: a, b`), `_agent_config()` wires
+  selection, HELP updated.  Example skill: `skills/code-review/`.
+
+### 6c.2 Verification
+
+- `tests/unit/test_skills.py` (53): schema strictness, traversal/symlink
+  rejection, precedence/shadowing, metadata-only discovery, ranking
+  stability/limits, truncation, diagnostics, no-tool-granting.
+- `tests/unit/test_prompts.py` (9, new file): composition order
+  (safety > contract > base > user > skills), untrusted labelling,
+  `load_prompt` bounds.
+- `tests/integration/test_agent_loop.py` (+5): skill text reaches the
+  system message; missing skill degrades; auto-select on/off; skills
+  never add tools.
+- `tests/integration/test_ui_smoke.py` (+1): `/skills` listing, toggle,
+  status indicator, unknown-skill report.
+- Offline suite: **338 passed, 5 skipped**.
+
+---
+
+## 6d. Step 6 — what to build next (browser + HTTP, Phase 6)
+
+Spec refs: §6.9 (`tools/browser.py`), §6.10 (`tools/http.py`), §16
+Phase 6.  Both are **off by default** (`[tools].browser`/`.http` = false);
+keep them that way until the step's tests pass.
+
+- **Restricted HTTP client** (`tools/http.py::http_request`): configured
+  method allow-list, HTTP/HTTPS only, destination policy (block
+  loopback/link-local/metadata ranges + non-public resolution results —
+  SSRF), redirect re-validation at every hop, header/body size limits,
+  timeout, bounded response truncation, **no host proxy credentials or
+  env secrets** unless explicitly configured.  Non-idempotent methods and
+  sensitive headers require approval (high/medium risk per policy).
+- **Lazy browser worker** (`tools/browser.py`): isolated context (never
+  the user's profile), init on first use; `browser_open` (bounded page
+  summary, no full DOM; reject file:/browser-internal schemes and unsafe
+  destinations), `browser_click`/`browser_type` (stable identifiers,
+  confirmation for form submits/irreversible actions), `browser_extract`
+  (bounded text, source URL + title, untrusted label), `browser_close`
+  (only the worker's own processes).
+- **Sandbox boundary:** browser/HTTP must not share the shell sandbox's
+  filesystem or credentials (§6.9); decide and document where they run
+  (likely: no bwrap for the browser worker initially, but strict network
+  destination policy + no host env).
+- **Tests first:** SSRF matrix (loopback, RFC1918, link-local/cloud
+  metadata, DNS-rebinding-style double resolution), redirect chains to
+  blocked targets, method/header limits, truncation, approval gating for
+  non-idempotent requests, browser scheme rejection, and a live-network
+  smoke test (opt-in like the Basalt ones).
+- Wire behind `[tools]` toggles + `_enabled_tool_names()`; risk levels:
+  `http_request` idempotent GET → low/medium, others medium/high;
+  browser actions medium with confirmation on submits.
 
 ---
 
