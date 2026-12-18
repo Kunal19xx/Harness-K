@@ -8,6 +8,72 @@ built to `local_agent_harness_spec.md` (in the parent directory).
 - **Isolation:** Bubblewrap (`bwrap`) for all shell execution; fails closed
 - **Storage:** SQLite + ordinary files under `~/.local/share/local-agent`
 
+## How to use
+
+### Requirements
+
+- Python 3.14+ and a reachable **Basalt** (OpenAI-compatible) streaming
+  server.  Default endpoint `http://127.0.0.1:800` (see
+  `config/settings.toml`); override with `LOCAL_AGENT_BASE_URL`.
+- **`bwrap`** (bubblewrap) on PATH for the `run_command` tool.  Without it
+  the terminal tool fails closed (`sandbox_unavailable`) — nothing runs on
+  the host.
+- Optional: **Playwright** (`uv pip install playwright && playwright
+  install chromium`) for the browser tools; otherwise they fail closed
+  (`browser_unavailable`).  `http`/`browser` are off by default anyway.
+
+### Quick start
+
+```sh
+uv venv .venv --system-site-packages          # offline: reuse system pkgs
+.venv/bin/python main.py                      # launch the chat TUI
+# — or —
+python -m venv .venv && .venv/bin/pip install -e ".[dev]"   # needs an index
+```
+
+### Chat mode vs Agent mode
+
+- **Chat** (default, `/chat`) streams the model's answer; no tools loaded.
+- **Agent** (`/agent`) lets the model call tools (read/write files, run
+  commands, …) in a bounded, permission-checked loop.
+
+### Commands
+
+`/help` lists them live in the prompt.  The main ones:
+
+| Command | Does |
+|---|---|
+| `/new`, `/load [n]` | new chat / load a saved session |
+| `/sessions [del N]` | list saved sessions; delete #N |
+| `/rename <title>` | retitle the open session |
+| `/export` | export the transcript to Markdown |
+| `/model <name>` | switch model |
+| `/chat`, `/agent` | switch mode |
+| `/tools` | list enabled tools (reflects `[tools]` gates) |
+| `/skills [name]` | list skills / toggle selection |
+| `/notes [add\|edit\|del\|search]` | user-managed memory notes (bare `/notes` lists) |
+| `/sandbox`, `/workspace`, `/permissions` | show sandbox / workspace / permission state |
+| `/system <text>`, `/temp <0-2\|off>` | runtime system prompt / temperature |
+| `/collapse` | collapse the thinking block |
+
+### Configuration & safety
+
+- Edit `config/settings.toml` (never put secrets there).  Key gates:
+  `[tools]` toggles each tool group (`browser`/`http` default **off**);
+  `[permissions].approval_mode` (`ask`/`auto`); `[sandbox].require_bwrap`.
+- High-risk actions (workspace writes, commands, browser/HTTP) show an
+  in-UI **Approve/Deny** prompt in `ask` mode; every decision is audited to
+  `<data_dir>/audit.log`.
+- Shell always runs **inside bubblewrap** and fails closed; network tools
+  only reach **public** destinations (SSRF-guarded).
+
+### Where things live
+
+- Config: `./config/settings.toml`, or the path passed as `main.py` argv.
+- Data (sessions, notes, audit log): `~/.local/share/local-agent`
+  (override: `LOCAL_AGENT_DATA_DIR`).
+- Workspace root: `~/Agents/workspace` (configurable under `[workspace]`).
+
 ## Build steps
 
 Implemented step by step; each step's tests must pass before the next
