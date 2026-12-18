@@ -67,7 +67,10 @@ def _get_client() -> httpx.AsyncClient:
         _client = _client_factory()
     else:
         _client = httpx.AsyncClient(
-            timeout=httpx.Timeout(_settings.request_timeout, connect=10.0)
+            timeout=httpx.Timeout(_settings.request_timeout, connect=10.0),
+            # Review optimization #11: bound the pool — one model stream at a
+            # time plus a little headroom; never an unbounded connection set.
+            limits=httpx.Limits(max_connections=2),
         )
     return _client
 
@@ -227,6 +230,14 @@ def assemble_response(events: Sequence[ModelEvent]) -> ModelResponse:
         try:
             arguments = json.loads(raw) if raw else {}
         except ValueError as exc:
+            if response.finish_reason == "length":
+                # Review #8: the stream hit the output-token limit, so the tool
+                # call arguments were cut off mid-JSON.  Report that explicitly
+                # instead of a bare "not valid JSON" protocol error.
+                raise ModelProtocolError(
+                    "output limit reached: the response was truncated, so the "
+                    "tool call arguments are incomplete"
+                ) from exc
             raise ModelProtocolError(
                 "tool call arguments were not valid JSON", debug_detail=str(exc)
             ) from exc
@@ -309,6 +320,9 @@ async def stream_chat_completion(
         "model": model,
         "messages": messages_to_provider(messages),
         "stream": True,
+        # Review optimization #10: ask the server to emit a usage chunk so
+        # token accounting arrives reliably (standard OpenAI field).
+        "stream_options": {"include_usage": True},
     }
     if temperature is not None:
         payload["temperature"] = temperature
@@ -320,16 +334,18 @@ async def stream_chat_completion(
     url = _settings.base_url.rstrip("/") + "/v1/chat/completions"
     client = _get_client()
     try:
-        async with client.stream("POST", url, json=payload) as response:
+        async with client.stream(
+            "POST", url, json=payload, headers={"Accept": "text/event-stream"}
+        ) as response:
             if response.status_code != 200:
                 await response.aread()
                 yield ModelEvent(
                     kind=ModelEventKind.ERROR, error=f"HTTP {response.status_code}"
                 )
                 return
-            async for event in iter_sse_payloads(response.aiter_lines()):
-                if stop_event is not None and stop_event.is_set():
-                    break
+            # iter_sse_payloads races the next-line fetch against stop_event,
+            # so a stalled stream stops promptly (review #7).
+            async for event in iter_sse_payloads(response.aiter_lines(), stop_event):
                 for normalized in normalize_model_events(event):
                     yield normalized
     except httpx.HTTPError as exc:

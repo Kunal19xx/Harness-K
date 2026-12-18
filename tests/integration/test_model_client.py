@@ -113,6 +113,67 @@ async def test_stop_event_breaks_stream_midway(mock_server):
 
 
 @pytest.mark.anyio
+async def test_stop_event_stops_a_stalled_stream_promptly(mock_server):
+    # Review #7: waiting for the next line is raced against stop_event, so a
+    # stalled stream stops promptly instead of blocking until the next line.
+    stop = asyncio.Event()
+
+    async def gen():
+        yield sse_chunk('{"choices": [{"delta": {"content": "0"}}]}')
+        await asyncio.sleep(5)  # stall: no further lines for a long time
+        yield sse_chunk('{"choices": [{"delta": {"content": "1"}}]}')
+
+    def handler(request):
+        return httpx.Response(200, content=gen())
+
+    mock_server["handler"] = handler
+
+    async def cancel_soon():
+        await asyncio.sleep(0.1)  # let the first chunk stream, then cancel
+        stop.set()
+
+    cancel_task = asyncio.create_task(cancel_soon())
+
+    async def collect():
+        return [
+            e
+            async for e in client_mod.stream_chat_completion(
+                [ChatMessage.create("user", "hi")], model="m", stop_event=stop
+            )
+        ]
+
+    # If the race did not work this would block for the full 5s stall; the
+    # wait_for turns that into a fast failure instead of a hang.
+    events = await asyncio.wait_for(collect(), timeout=2)
+    await cancel_task
+    content = "".join(e.text for e in events if e.kind == ModelEventKind.CONTENT_DELTA)
+    assert content == "0"
+
+
+def test_finish_length_truncated_tool_call_reports_output_limit():
+    # Review #8: a tool call cut off by the output-token limit must surface a
+    # clear "output limit reached" error, not a bare JSON parse failure.
+    from model.client import assemble_response
+    from model.schemas import ModelEvent, ToolCallDelta
+
+    events = [
+        ModelEvent(
+            kind=ModelEventKind.TOOL_CALL_DELTA,
+            delta=ToolCallDelta(
+                index=0,
+                call_id="c1",
+                name="read_file",
+                arguments_fragment='{"path": "/tm',  # cut off mid-JSON
+            ),
+        ),
+        ModelEvent(kind=ModelEventKind.FINISH, finish_reason="length"),
+    ]
+    with pytest.raises(ModelProtocolError) as exc_info:
+        assemble_response(events)
+    assert "output limit reached" in str(exc_info.value)
+
+
+@pytest.mark.anyio
 async def test_http_error_becomes_error_event(mock_server):
     def handler(request):
         return httpx.Response(500, text="boom")
