@@ -13,7 +13,7 @@ from pathlib import Path
 
 from errors import StorageError
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _MIGRATIONS: list[tuple[int, str]] = [
     (
@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS notes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes (updated_at DESC);
+""",
+    ),
+    (
+        3,
+        """
+ALTER TABLE messages ADD COLUMN tool_call_id TEXT;
 """,
     ),
 ]

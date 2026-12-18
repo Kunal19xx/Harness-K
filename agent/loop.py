@@ -415,6 +415,54 @@ def _assistant_metadata(response: ModelResponse) -> dict:
     return metadata
 
 
+def _close_open_tool_calls(session: Session, reason: str) -> None:
+    """Give every trailing assistant ``tool_calls`` a matching tool result.
+
+    A turn that stops (step/tool limits, repeat guard) *after* the assistant
+    message was appended but *before* tool results would otherwise leave an
+    assistant message with unanswered ``tool_calls``.  Providers reject that
+    shape on the next request, poisoning the session.  This appends a
+    synthetic, explicitly-cancelled tool result for every call that lacks
+    one, so the persisted history stays coherent.  No-op when every trailing
+    call is already answered (e.g. the aggregate-output stop, which runs
+    after results were appended).
+    """
+    messages = session.messages
+    if not messages or messages[-1].role not in ("assistant", "tool"):
+        return  # a user/system message ends any open group
+    idx = len(messages) - 1
+    while idx >= 0 and messages[idx].role == "tool":
+        idx -= 1
+    if idx < 0 or messages[idx].role != "assistant":
+        return
+    calls = messages[idx].metadata.get("tool_calls") if messages[idx].metadata else None
+    if not calls:
+        return
+    answered = {
+        m.tool_call_id for m in messages[idx + 1 :] if m.role == "tool" and m.tool_call_id
+    }
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        call_id = call.get("id")
+        if not call_id or call_id in answered:
+            continue
+        function = call.get("function") if isinstance(call.get("function"), dict) else {}
+        session.messages.append(
+            ChatMessage.create(
+                "tool",
+                f"[no result: the turn stopped before this call ran ({reason})]",
+                tool_call_id=call_id,
+                metadata={
+                    "name": function.get("name", "?"),
+                    "ok": False,
+                    "error_code": "cancelled",
+                    "synthetic": True,
+                },
+            )
+        )
+
+
 def _skill_contexts(
     config: AgentConfig,
     user_input: str,
@@ -745,6 +793,7 @@ async def _run_turn(
                 tool_calls=state.tool_calls,
             )
         if decision.action == STOP_STOP:
+            _close_open_tool_calls(session, decision.reason)
             state.status = STATUS_FAILED
             state.last_error = decision.reason
             return AgentResult(
@@ -771,6 +820,7 @@ async def _run_turn(
                 )
                 break
         if stop_reason:
+            _close_open_tool_calls(session, stop_reason)
             state.status = STATUS_FAILED
             state.last_error = stop_reason
             return AgentResult(

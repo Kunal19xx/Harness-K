@@ -110,7 +110,7 @@ class SessionStore:
                     role=m["role"],
                     content=m["content"],
                     created_at=float(m["created_at"]),
-                    tool_call_id=None,
+                    tool_call_id=m["tool_call_id"],
                     metadata=metadata,
                 )
             )
@@ -178,8 +178,9 @@ class SessionStore:
         try:
             with self._db.conn:  # transaction: message + session bookkeeping
                 self._db.conn.execute(
-                    "INSERT INTO messages (id, session_id, sequence, role, content, metadata_json, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO messages (id, session_id, sequence, role, content, metadata_json,"
+                    " tool_call_id, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         message.id,
                         session_id,
@@ -187,6 +188,7 @@ class SessionStore:
                         message.role,
                         message.content,
                         json.dumps(message.metadata),
+                        message.tool_call_id,
                         message.created_at,
                     ),
                 )

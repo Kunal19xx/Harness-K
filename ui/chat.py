@@ -266,6 +266,11 @@ class ChatApp(App):
             if m.role == "user":
                 widgets.append(UserMsg(m.content))
             elif m.role == "assistant":
+                # A tool-call-only assistant message is not an answer; the
+                # tool activity below shows what happened.  Rendering it
+                # would produce a blank bubble.
+                if not m.content.strip() and m.metadata.get("tool_calls"):
+                    continue
                 widgets.append(
                     AssistantMsg(
                         {
@@ -276,6 +281,15 @@ class ChatApp(App):
                         }
                     )
                 )
+            elif m.role == "tool":
+                # Replay tool activity for reloaded sessions (live turns get
+                # the same widget via AgentActivityEvent).
+                name = str(m.metadata.get("name", "tool"))
+                ok = bool(m.metadata.get("ok", True))
+                error = str(m.metadata.get("error_code", "") or "")
+                activity = ToolActivityMsg(name, "")
+                activity.update_status("ok" if ok else "error", error=error or None)
+                widgets.append(activity)
         if widgets:
             await chat.mount_all(widgets)
         self.call_after_refresh(chat.scroll_end, animate=False)
@@ -1108,14 +1122,21 @@ class ChatApp(App):
             or self.session.messages[-1].role != "assistant"
         ):
             return
-        last = self.session.messages.pop()
-        try:
-            self.store.delete_message(last.id)
-        except StorageError:
-            pass
-        msgs = list(self.query_one("#chat").query(AssistantMsg))
-        if msgs:
-            await msgs[-1].remove()
+        # Review #35: remove the *entire* last turn — every message after the
+        # last user message — not just the final assistant bubble.  Popping
+        # only the answer orphans the tool activity (and any intermediate
+        # assistant tool-call message) in both the persisted history and the
+        # on-screen transcript.  The user message itself is kept so the model
+        # regenerates an answer to the same prompt.
+        while self.session.messages and self.session.messages[-1].role != "user":
+            stale = self.session.messages.pop()
+            try:
+                self.store.delete_message(stale.id)
+            except StorageError:
+                pass
+        # Re-render so the transcript matches the cleaned history (this also
+        # drops the stale tool-activity widgets).
+        await self._render_session()
         await self.begin_generation()
 
     async def action_new(self) -> None:

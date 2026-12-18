@@ -22,7 +22,7 @@ from agent.loop import (
     should_continue,
 )
 from agent.state import AgentConfig, AgentState
-from model.schemas import ModelEvent, ModelEventKind, ModelResponse, ToolCallDelta
+from model.schemas import ChatMessage, ModelEvent, ModelEventKind, ModelResponse, ToolCallDelta
 from permissions.approval import ApprovalResult, set_approval_handler
 from permissions.policy import PermissionPolicy
 from storage.sessions import Session
@@ -271,6 +271,41 @@ class TestRunAgent:
         assert result.status == "failed"
         assert "repeated identical call" in (result.error or "")
         assert result.tool_calls == 2  # two allowed, third refused
+
+    @pytest.mark.anyio
+    async def test_stop_after_tool_call_closes_orphan_group(self, monkeypatch, workspace):
+        """Review #9/#10: stopping after the assistant requested a tool call
+        but before results were appended must not leave an unanswered
+        ``tool_calls`` group in the session (providers reject that shape on
+        the next request).  A synthetic, explicitly-cancelled result closes it.
+        """
+        install_fake_stream(
+            monkeypatch,
+            [tool_call_events("read_file", {"path": "README.md"}, call_id="c-orphan")],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(max_steps=1),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "failed"
+        assert result.tool_calls == 0  # the call never executed
+        last = session.messages[-1]
+        assert last.role == "tool"
+        assert last.tool_call_id == "c-orphan"
+        assert last.metadata.get("synthetic") is True
+        assert last.metadata.get("ok") is False
+        # History is provider-coherent: every assistant tool_call is answered.
+        for i, m in enumerate(session.messages):
+            if m.role == "assistant" and m.metadata.get("tool_calls"):
+                answered = {
+                    x.tool_call_id for x in session.messages[i + 1 :] if x.role == "tool"
+                }
+                assert all(c["id"] in answered for c in m.metadata["tool_calls"])
 
     @pytest.mark.anyio
     async def test_cancel_before_start(self, monkeypatch, workspace):
@@ -1313,3 +1348,64 @@ class TestStep7Memory:
         # the canonical session is never truncated
         assert len(session.messages) == before + 1  # + the turn's assistant reply
         assert session.messages[-2].content == "final question"
+
+
+class TestCloseOpenToolCalls:
+    """Unit tests for the orphan-closing helper (review #9/#10)."""
+
+    @staticmethod
+    def _assistant_with_calls(*call_ids: str) -> ChatMessage:
+        return ChatMessage.create(
+            "assistant",
+            "",
+            metadata={
+                "tool_calls": [
+                    {
+                        "id": cid,
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                    }
+                    for cid in call_ids
+                ]
+            },
+        )
+
+    def test_fills_missing_results(self):
+        session = make_session()
+        session.messages.append(self._assistant_with_calls("c1", "c2"))
+        loop_mod._close_open_tool_calls(session, "max_tool_calls (1) reached")
+        tool_msgs = [m for m in session.messages if m.role == "tool"]
+        assert [m.tool_call_id for m in tool_msgs] == ["c1", "c2"]
+        assert all(m.metadata["synthetic"] for m in tool_msgs)
+        assert all(m.metadata["ok"] is False for m in tool_msgs)
+        assert all("max_tool_calls" in m.content for m in tool_msgs)
+
+    def test_noop_when_all_answered(self):
+        session = make_session()
+        session.messages.append(self._assistant_with_calls("c1"))
+        session.messages.append(ChatMessage.create("tool", "r", tool_call_id="c1"))
+        before = len(session.messages)
+        loop_mod._close_open_tool_calls(session, "x")
+        assert len(session.messages) == before
+
+    def test_fills_only_missing(self):
+        session = make_session()
+        session.messages.append(self._assistant_with_calls("c1", "c2"))
+        session.messages.append(ChatMessage.create("tool", "r1", tool_call_id="c1"))
+        loop_mod._close_open_tool_calls(session, "x")
+        synth = [m for m in session.messages if m.metadata.get("synthetic")]
+        assert [m.tool_call_id for m in synth] == ["c2"]
+
+    def test_noop_when_last_is_user(self):
+        session = make_session()
+        session.messages.append(ChatMessage.create("user", "hi"))
+        before = len(session.messages)
+        loop_mod._close_open_tool_calls(session, "x")
+        assert len(session.messages) == before
+
+    def test_noop_when_assistant_has_no_tool_calls(self):
+        session = make_session()
+        session.messages.append(ChatMessage.create("assistant", "final answer"))
+        before = len(session.messages)
+        loop_mod._close_open_tool_calls(session, "x")
+        assert len(session.messages) == before

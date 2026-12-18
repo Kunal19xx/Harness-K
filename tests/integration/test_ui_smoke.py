@@ -728,3 +728,130 @@ async def test_server_disconnect_after_partial_content_keeps_answer(tmp_path, mo
             host.services.store.get_last_session_id()
         )
         assert [m.role for m in session.messages] == ["user", "assistant"]
+
+
+@pytest.mark.anyio
+async def test_reload_replays_tool_activity_and_skips_blank_bubble(tmp_path):
+    """Review #3: reloading a session must replay tool activity as widgets
+    and must not render a blank assistant bubble for a tool-call-only
+    message (the tool activity below already shows what happened)."""
+    host = make_host(tmp_path)
+    store = host.services.store
+    session = store.create_session(title="tool replay")
+    store.save_message(session.id, ChatMessage.create("user", "read the file"))
+    store.save_message(
+        session.id,
+        ChatMessage.create(
+            "assistant",
+            "",
+            metadata={
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                    }
+                ]
+            },
+        ),
+    )
+    store.save_message(
+        session.id,
+        ChatMessage.create(
+            "tool",
+            "file body",
+            tool_call_id="c1",
+            metadata={"name": "read_file", "ok": True},
+        ),
+    )
+    store.save_message(session.id, ChatMessage.create("assistant", "Here is the file."))
+
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()  # on_mount restores + renders the last session
+        await pilot.pause()
+
+        # The tool message replays as a tool-activity widget.
+        activities = list(app.query(ToolActivityMsg))
+        assert len(activities) == 1
+        # The blank tool-call-only assistant message is skipped; only the
+        # final answer renders as an assistant bubble.
+        assistants = list(app.query(AssistantMsg))
+        assert len(assistants) == 1
+        assert assistants[0].answer.strip() == "Here is the file."
+        # The user message renders too.
+        assert len(list(app.query(UserMsg))) == 1
+
+
+@pytest.mark.anyio
+async def test_regen_removes_whole_tool_turn(tmp_path, monkeypatch):
+    """Review #35: regenerating must remove the *entire* last turn (tool
+    activity included), not just the final assistant bubble, so no tool
+    message is orphaned in the persisted history or the transcript."""
+
+    async def fake_stream(*args, **kwargs):
+        yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="regenerated answer")
+        yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "stream_chat_completion", fake_stream)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    store = host.services.store
+    session = store.create_session(title="regen tool turn")
+    store.save_message(session.id, ChatMessage.create("user", "do a thing"))
+    store.save_message(
+        session.id,
+        ChatMessage.create(
+            "assistant",
+            "",
+            metadata={
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                    }
+                ]
+            },
+        ),
+    )
+    store.save_message(
+        session.id,
+        ChatMessage.create(
+            "tool", "file body", tool_call_id="c1",
+            metadata={"name": "read_file", "ok": True},
+        ),
+    )
+    store.save_message(session.id, ChatMessage.create("assistant", "old answer"))
+
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        # Sanity: the session loaded with the full tool turn.
+        assert [m.role for m in app.session.messages] == [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+        ]
+
+        await app.action_regen()
+        for _ in range(200):  # wait for the regenerated answer to settle
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        await pilot.pause()
+
+        # The whole turn (assistant tool-call + tool result + old answer) is
+        # gone; a fresh assistant answer to the same user prompt remains.
+        assert [m.role for m in app.session.messages] == ["user", "assistant"]
+        assert app.session.messages[-1].content == "regenerated answer"
+        # And the persisted history matches — no orphaned tool message.
+        persisted = store.load_session(app.session.id)
+        assert [m.role for m in persisted.messages] == ["user", "assistant"]

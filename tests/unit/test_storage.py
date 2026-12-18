@@ -117,3 +117,50 @@ def test_corrupt_database_is_recoverable_error(tmp_path):
     p.write_bytes(b"this is definitely not a sqlite database" * 100)
     with pytest.raises(StorageError):
         initialize_database(p)
+
+
+def test_tool_call_id_roundtrips(store):
+    """Review #2: tool messages must keep their ``tool_call_id`` across
+    persistence, and assistant ``tool_calls`` must survive in metadata, so a
+    reloaded agent session can re-send coherent tool history to the provider.
+    """
+    from model.client import messages_to_provider
+
+    s = store.create_session()
+    assistant = ChatMessage.create(
+        "assistant",
+        "",
+        metadata={
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ]
+        },
+    )
+    tool = ChatMessage.create(
+        "tool", "file body", tool_call_id="call-1", metadata={"name": "read_file", "ok": True}
+    )
+    store.save_message(s.id, assistant)
+    store.save_message(s.id, tool)
+
+    loaded = store.load_session(s.id)
+    assert loaded.messages[0].metadata["tool_calls"][0]["id"] == "call-1"
+    assert loaded.messages[1].tool_call_id == "call-1"
+
+    # The reloaded history must serialize to a coherent provider request:
+    # the assistant carries tool_calls and the tool message its tool_call_id.
+    payload = messages_to_provider(loaded.messages)
+    assert payload[0].get("tool_calls", [{}])[0]["id"] == "call-1"
+    assert payload[1]["role"] == "tool"
+    assert payload[1]["tool_call_id"] == "call-1"
+
+
+def test_tool_call_id_null_for_plain_messages(store):
+    """Messages without a tool_call_id persist and reload as None (no crash)."""
+    s = store.create_session()
+    store.save_message(s.id, ChatMessage.create("user", "hi"))
+    loaded = store.load_session(s.id)
+    assert loaded.messages[0].tool_call_id is None
