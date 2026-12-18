@@ -227,6 +227,9 @@ def _finalize_tool_results(results: list[ToolResult], context: ToolContext) -> l
     """
     max_chars = int(context.extra.get("max_output_chars") or 0)
     for result in results:
+        # High-precision credential shapes only (keyvalue=False): the broad
+        # key/value heuristic corrupts code the model may copy back into a
+        # file.  Audit records apply that shape separately.
         result.content = scrub_secrets(result.content)
         if max_chars > 0 and len(result.content) > max_chars:
             result.content = (

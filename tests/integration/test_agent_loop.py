@@ -943,6 +943,44 @@ class TestExecuteToolCalls:
         assert "AKIAIOSFODNN7EXAMPLE" not in content
         assert content.count("<redacted>") == 3
 
+    @pytest.mark.anyio
+    async def test_ordinary_code_round_trips_unchanged(self, workspace):
+        # Review regression: tool output that is ordinary source code must
+        # round-trip unchanged.  The broad key/value redaction used to turn
+        # `token = next(it)` into `token = <redacted>`, which the model then
+        # copied into edit_file/write_file and corrupted the user's file.
+        class CodeRead(Tool):
+            def spec(self):
+                return ToolSpec(
+                    name="code_read",
+                    description="Returns source code.",
+                    parameters={"type": "object", "properties": {}},
+                    risk="low",
+                    group="filesystem",
+                    parallel_safe=True,
+                )
+
+            async def execute(self, arguments, context):
+                return ToolResult(
+                    tool_call_id="",
+                    name="code_read",
+                    content="token = next(it)\npassword: str\ntokens = []\n",
+                    ok=True,
+                )
+
+        registry = self._registry()
+        register_tool(registry, CodeRead())
+        policy = PermissionPolicy(known_tools=frozenset(registry.names()))
+        context = ToolContext(session_id="s", workspace=workspace)
+        results = await execute_tool_calls(
+            [ToolCall("c1", "code_read", {})],
+            registry,
+            policy,
+            context=context,
+        )
+        assert results[0].content == "token = next(it)\npassword: str\ntokens = []\n"
+        assert "<redacted>" not in results[0].content
+
 
 class TestStep4FileModification:
     """Spec §6.6/§16 Phase 4: full turns that modify files through the

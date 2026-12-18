@@ -16,6 +16,7 @@ from permissions.policy import (
     configure_audit_log,
     evaluate_permission,
     record_audit_event,
+    scrub_secrets,
 )
 
 KNOWN = frozenset({"read_file", "write_file", "run_command", "browser_navigate", "http_fetch"})
@@ -250,5 +251,67 @@ class TestAuditLog:
                 )
             assert (tmp_path / "audit.jsonl.1").exists()  # rotated at least once
             assert log.exists()  # current log still being written
+        finally:
+            configure_audit_log(None)
+
+
+class TestScrubSecrets:
+    """Review regression: redaction must not corrupt ordinary source code.
+
+    The broad key/value shape (``token = ...``) matched real code, so the
+    model read ``<redacted>`` in place of source and copied it back into
+    edit_file/write_file.  Tool output now scrubs only high-precision token
+    shapes; the key/value shape is audit-only.
+    """
+
+    def test_ordinary_code_round_trips_unchanged(self):
+        code = (
+            "def consume(it):\n"
+            "    token = next(it)\n"
+            "    password: str\n"
+            "    tokens = []\n"
+            "    secret = compute()\n"
+            "    api_key = lookup()\n"
+        )
+        # tool-output mode (default): the key/value shape must not fire
+        assert scrub_secrets(code) == code
+
+    def test_high_precision_shapes_still_scrubbed(self):
+        out = scrub_secrets("key sk-abcdefghijklmnopqrstuvwx here")
+        assert "sk-abcdefghijklmnopqrstuvwx" not in out
+        assert "<redacted>" in out
+
+    def test_private_key_block_scrubbed(self):
+        text = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "MIIEowIBAAKCAQEA" + "A" * 40 + "\n"
+            "-----END RSA PRIVATE KEY-----"
+        )
+        assert scrub_secrets(text) == "<redacted>"
+
+    def test_keyvalue_shape_is_audit_only(self):
+        text = "export API_KEY=abc123SECRET"
+        # tool output: key/value shape does NOT fire
+        assert scrub_secrets(text) == text
+        # audit: key/value shape fires, keeping key + operator
+        assert scrub_secrets(text, keyvalue=True) == "export API_KEY=<redacted>"
+
+    def test_audit_record_keeps_keyvalue(self, tmp_path):
+        # The audit record (not tool output) still redacts embedded
+        # key=value credentials.
+        log = tmp_path / "audit.jsonl"
+        configure_audit_log(log)
+        try:
+            record_audit_event(
+                ToolAction(
+                    "run_command",
+                    {"command": "sh -c 'export TOKEN=hunter2secret && ls'"},
+                    "high",
+                ),
+                PermissionDecision(DECISION_ASK, "needs approval"),
+            )
+            line = log.read_text()
+            assert "hunter2secret" not in line
+            assert "<redacted>" in line
         finally:
             configure_audit_log(None)
