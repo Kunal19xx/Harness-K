@@ -28,6 +28,15 @@ WORKSPACE_MOUNT_POINT = "/workspace"
 # limit is not applied (documented as unavailable).
 _LIMIT_SENTINEL = None
 
+# Default cap on a sandboxed command's virtual address space (bytes), applied
+# via ``prlimit --as`` (RAM-first: a runaway allocation must never be able to
+# exhaust host RAM).  Generous enough for ordinary builds/scripts, low enough
+# to bound a single misbehaving process.  ``None`` disables the cap.  Note:
+# RLIMIT_AS bounds the whole address space, so programs that merely *reserve*
+# large virtual memory (some JVMs/Go binaries) count against it; raise or clear
+# this value in the profile if a legitimate workload trips it.
+DEFAULT_RLIMIT_AS_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
+
 
 @dataclass(frozen=True, slots=True)
 class SandboxProfile:
@@ -49,6 +58,7 @@ class SandboxProfile:
     rlimit_nproc: int | None = 1024
     rlimit_fsize: int | None = None
     rlimit_nofile: int | None = 4096
+    rlimit_as: int | None = DEFAULT_RLIMIT_AS_BYTES
     description: str = ""
 
     def __post_init__(self) -> None:
@@ -60,6 +70,8 @@ class SandboxProfile:
             raise ValueError("max_output_bytes must be positive")
         if self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
+        if self.rlimit_as is not None and self.rlimit_as <= 0:
+            raise ValueError("rlimit_as must be positive (or None to disable)")
 
 
 def _workspace_profile() -> SandboxProfile:

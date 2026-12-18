@@ -258,3 +258,60 @@ class TestLifecycle:
         assert [t.spec().name for t in tools] == list(BROWSER_TOOL_NAMES)
         assert all(t.spec().risk == "high" for t in tools)
         assert all(not t.spec().parallel_safe for t in tools)
+
+
+class _FakeRequest:
+    def __init__(self, url: str, resource_type: str = "document"):
+        self.url = url
+        self.resource_type = resource_type
+
+
+class _FakeRoute:
+    """Stands in for a Playwright Route; records abort/continue decisions.
+
+    The Playwright engine is not installed offline, so the guard's decision
+    logic is exercised here with a fake route (the real ``page.route`` wiring
+    is verified only when an engine is present).
+    """
+
+    def __init__(self, url: str, resource_type: str = "document"):
+        self.request = _FakeRequest(url, resource_type)
+        self.aborted = False
+        self.continued = False
+
+    async def abort(self, **kwargs):
+        self.aborted = True
+
+    async def continue_(self, **kwargs):
+        self.continued = True
+
+
+class TestNavigationGuard:
+    """#14: document navigations are re-validated against netpolicy, so a
+    link click / form submit / redirect cannot reach a non-public address."""
+
+    @pytest.mark.anyio
+    async def test_blocked_navigation_is_aborted(self):
+        worker = browser_mod.PlaywrightWorker()
+        route = _FakeRoute("http://127.0.0.1:8080/latest/meta-data")
+        await worker._guard_route(route)
+        assert route.aborted
+        assert not route.continued
+
+    @pytest.mark.anyio
+    async def test_allowed_navigation_is_continued(self):
+        worker = browser_mod.PlaywrightWorker()
+        route = _FakeRoute("https://example.com/page")
+        await worker._guard_route(route)
+        assert route.continued
+        assert not route.aborted
+
+    @pytest.mark.anyio
+    async def test_subresource_is_not_revalidated(self):
+        # Sub-resources pass through even on a non-public host; re-resolving
+        # every asset URL would be slow and is not the navigational vector.
+        worker = browser_mod.PlaywrightWorker()
+        route = _FakeRoute("http://127.0.0.1/asset.js", resource_type="script")
+        await worker._guard_route(route)
+        assert route.continued
+        assert not route.aborted

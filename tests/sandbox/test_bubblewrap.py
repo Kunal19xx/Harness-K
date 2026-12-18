@@ -22,7 +22,13 @@ from sandbox.bubblewrap import (
     validate_sandbox_environment,
     validate_workspace_path,
 )
-from sandbox.profiles import WORKSPACE_MOUNT_POINT, get_sandbox_profile
+from sandbox.profiles import (
+    DEFAULT_RLIMIT_AS_BYTES,
+    WORKSPACE_MOUNT_POINT,
+    SandboxProfile,
+    all_profile_names,
+    get_sandbox_profile,
+)
 
 BWRAP_ON_PATH = shutil.which("bwrap") is not None
 
@@ -177,6 +183,44 @@ class TestBuildBwrapArgv:
             build_bwrap_argv(
                 profile, tmp_path / "missing", tmp_path, ["/usr/bin/true"], {}
             )
+
+    # -- RAM-first memory limit (#18) -------------------------------------
+
+    def test_workspace_profile_declares_memory_limit(self):
+        # RAM-first: the default profile bounds virtual address space so a
+        # runaway allocation cannot exhaust host RAM.
+        profile = get_sandbox_profile("workspace")
+        assert profile.rlimit_as == DEFAULT_RLIMIT_AS_BYTES
+        assert profile.rlimit_as > 0
+
+    def test_all_profiles_declare_memory_limit(self):
+        for name in all_profile_names():
+            profile = get_sandbox_profile(name)
+            assert profile.rlimit_as is not None and profile.rlimit_as > 0
+
+    def test_memory_limit_is_passed_to_prlimit(self, workspace):
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        if shutil.which("prlimit") is None:
+            pytest.skip("prlimit not on PATH; rlimits documented as not applied")
+        sep = argv.index("--")
+        command_part = argv[sep + 1 :]
+        # prlimit wraps the command and carries the --as virtual-memory cap.
+        assert command_part[0].endswith("prlimit")
+        assert f"--as={DEFAULT_RLIMIT_AS_BYTES}" in command_part
+
+    def test_memory_limit_disabled_when_none(self, workspace):
+        profile = SandboxProfile(name="nomem-test", rlimit_as=None)
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        assert not any(t.startswith("--as=") for t in argv)
+
+    def test_nonpositive_memory_limit_rejected(self):
+        with pytest.raises(ValueError):
+            SandboxProfile(name="bad-mem", rlimit_as=0)
 
 
 # ---------------------------------------------------------------------------

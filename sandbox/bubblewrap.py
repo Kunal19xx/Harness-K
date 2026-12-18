@@ -159,6 +159,10 @@ def _with_prlimit(profile: SandboxProfile, command: Sequence[str]) -> list[str]:
         flags.append(f"--fsize={profile.rlimit_fsize}")
     if profile.rlimit_nofile is not None:
         flags.append(f"--nofile={profile.rlimit_nofile}")
+    if profile.rlimit_as is not None:
+        # RAM-first: bound the address space so a runaway allocation cannot
+        # exhaust host memory.  --as is virtual memory (RLIMIT_AS).
+        flags.append(f"--as={profile.rlimit_as}")
     command = list(command)
     if not flags:
         return command

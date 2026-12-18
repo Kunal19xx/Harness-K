@@ -12,6 +12,11 @@ RAM/safety design:
   ``run_command``/sandbox precedent).
 - Destinations go through :mod:`tools.netpolicy`: http/https only, no
   file:/data:/browser-internal schemes, public addresses only.
+- Every document navigation is re-checked by a request-route guard (not just
+  the initial ``browser_open`` URL), so link clicks, form submits, and
+  top-level redirects cannot reach non-public addresses (SSRF).  Sub-resources
+  are passed through; re-resolving every image/script URL would be slow and is
+  not the vector guarded here.
 - Extracted page text is bounded and labelled untrusted; page content is
   never executed or interpreted as instructions.
 """
@@ -88,7 +93,30 @@ class PlaywrightWorker(BrowserWorker):
     async def _ensure_page(self):
         if self._page is None:
             self._page = await self._context.new_page()
+            # SSRF guard: re-validate every navigation against the shared
+            # netpolicy before it reaches the network.  See _guard_route.
+            await self._page.route("**/*", self._guard_route)
         return self._page
+
+    async def _guard_route(self, route) -> None:
+        """Abort navigations to non-public destinations before they are made.
+
+        Only ``document`` requests (real page navigations — link clicks, form
+        submissions, top-level redirects) are re-validated; sub-resources are
+        passed through.  A blocked navigation is aborted before any network
+        connection is made.  NOTE: the Playwright wiring (``page.route``,
+        ``route.continue_``/``abort``, ``request.resource_type``) is not
+        exercised offline because no browser engine is installed; the guard's
+        decision logic is unit-tested with a fake route.
+        """
+        request = route.request
+        if getattr(request, "resource_type", None) == "document":
+            try:
+                await check_destination(request.url)
+            except BlockedDestinationError:
+                await route.abort()
+                return
+        await route.continue_()
 
     async def open(self, url: str, wait_until: str) -> str:
         page = await self._ensure_page()
