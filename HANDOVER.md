@@ -1,14 +1,14 @@
 # Handover — local-agent harness
 
-Snapshot after the **acceptance pass** (post-Step 7).  All §16 phases
-are built; read this first if you are picking the work up cold.
+Snapshot after the **acceptance pass** and the post-acceptance **docs +
+review artifacts** (`830587e`).  All §16 phases are built; read this first
+if you are picking the work up cold.
 
 - **Spec:** `local_agent_harness_spec.md` (repo root). This is the source
   of truth; section numbers below (`§n`) refer to it.
 - **Repo:** `https://github.com/Kunal19xx/Harness-K.git`, branch `master`.
-- **Last commit:** `be32a51` — "Acceptance pass: live-server
-  verification, disconnect-recovery tests, disabled skills filtered from
-  auto-select".
+- **Last commit:** `830587e` — "Docs: README how-to-use section +
+  all-in-one review copy of the source" (see §6h).
 - **Test status:** offline `491 passed, 10 skipped`; against a running
   Basalt server `8 passed, 2 skipped` (the 2 skips need outbound DNS,
   which this sandbox lacks; see "Running tests" below).
@@ -714,6 +714,41 @@ test (canary fail-closed, SSRF unit suite, approval binding, skill
 isolation); nothing is claimed on the strength of code review alone.
 
 ---
+
+## 6h. Review artifacts + usage docs (post-acceptance, `830587e`)
+
+Two documentation artifacts were added after the acceptance pass.  No
+runtime behaviour changed; the offline suite is still **491 passed,
+10 skipped**.
+
+### 6h.1 README "How to use"
+
+`README.md` gained a `## How to use` section (placed after the overview,
+before "Build steps"): requirements (Python 3.14, a Basalt server, `bwrap`,
+optional Playwright), quick start, chat vs agent mode, a slash-command
+table, configuration & safety gates (`[tools]`, `[permissions]`,
+`[sandbox]`), and where config/data/workspace live.  The build-step
+checklist and deviations sections are unchanged.
+
+### 6h.2 All-in-one review copy (`local_agent_all_in_one.py`)
+
+A single-file copy of the source for review, produced by **simple raw
+concatenation** — every project `.py` file appended verbatim under a
+`# FILE: <path>` banner, in a plain path-walk order (root files and each
+package folder alphabetically).  What a reviewer should know:
+
+- **Read-only; not runnable by design.**  77 files / ~16,700 lines.
+  Internal `from <package> import ...` lines and repeated
+  `from __future__ import annotations` statements are concatenation
+  artifacts.  Nothing imports it and pytest does not collect it.
+- **The modular package tree is canonical.**  Edit the modules, never this
+  file.  It includes the tests (at the end) and the legacy `bchat.py`
+  (dead code) for completeness; the generated header explains the folder
+  structure and how the pieces fit.
+- **Regeneration is trivial** (concatenate `sorted(rglob("*.py"))` with
+  banners, skipping `.venv`/`__pycache__`/the output itself); the
+  throwaway generator was deliberately not committed.  If the file goes
+  stale, regenerate it from the tree rather than hand-editing it.
 
 ## 7. Conventions to keep
 
