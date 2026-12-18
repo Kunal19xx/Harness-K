@@ -1,15 +1,15 @@
 # Handover — local-agent harness
 
-Snapshot at the end of **Step 5**. Read this first if you are picking the
+Snapshot at the end of **Step 6**. Read this first if you are picking the
 work up cold.
 
 - **Spec:** `local_agent_harness_spec.md` (repo root). This is the source
   of truth; section numbers below (`§n`) refer to it.
 - **Repo:** `https://github.com/Kunal19xx/Harness-K.git`, branch `master`.
-- **Last commit:** `c3f0abc` — "Step 5: skills — TOML manifests, discovery,
-  ranking, prompt composition".
-- **Test status:** `338 passed, 5 skipped` (skips are the opt-in live
-  Basalt tests; see "Running tests" below).
+- **Last commit:** `ab1d447` — "Step 6: browser + HTTP — restricted
+  http_request, SSRF/redirect filtering, lazy browser worker".
+- **Test status:** `448 passed, 8 skipped` (skips are the opt-in live
+  Basalt + live network tests; see "Running tests" below).
 
 ---
 
@@ -27,8 +27,8 @@ Each step's tests must pass before the next capability is enabled.
 | 3 | Bubblewrap terminal: sandbox profiles (§6.8, §9), `run_command` (§6.7), approvals + audit (§6.12), adversarial isolation tests | Phase 3 | ✅ `de1aaa2` |
 | 4 | File modification: `write_file`/`edit_file`/`apply_patch`, atomic writes, diff approval | Phase 4 | ✅ `bd08fdc` |
 | 5 | Skills + prompts: TOML manifests, ranking (§6.11), composition (§6.4/§10) | Phase 5 | ✅ `c3f0abc` |
-| **6** | **Browser + HTTP (§6.9/§6.10), SSRF/redirect filtering** | **Phase 6** | **← next** |
-| 7 | Memory + FTS (§6.14), context compaction, UI polish, profiling | Phase 7 | ⬜ |
+| 6 | Browser + HTTP (§6.9/§6.10), SSRF/redirect filtering | Phase 6 | ✅ `ab1d447` |
+| **7** | **Memory + FTS (§6.14), context compaction, UI polish, profiling** | **Phase 7** | **← next** |
 
 ---
 
@@ -68,6 +68,9 @@ tools/
   editing.py             # write_file, edit_file, apply_patch + atomic writes
                          #   + unified-diff parser/applier (§6.6, step 4)
   terminal.py            # run_command + (disabled-by-default) command sessions (§6.7)
+  netpolicy.py           # shared network destination policy / SSRF guard (§6.9/§6.10, step 6)
+  http.py                # http_request: streaming, RAM-bounded client (§6.10, step 6)
+  browser.py             # lazy isolated browser worker + browser_* tools (§6.9, step 6)
 permissions/
   policy.py              # classify_tool_action, evaluate_permission, audit log (§6.12)
   approval.py            # request_approval broker; fails closed (§6.12)
@@ -89,9 +92,11 @@ workspaces/              # default workspace root placeholder (.gitkeep)
 tests/
   unit/                  # contracts, config, storage, streaming, model events,
                          # registry, filesystem + editing + terminal tools,
-                         # permissions policy, skills, prompts
+                         # permissions policy, skills, prompts, netpolicy +
+                         # http + browser tools (step 6)
   sandbox/               # profiles, bubblewrap argv/supervision, adversarial isolation
-  integration/           # model client, UI smoke, agent loop, Basalt live (opt-in)
+  integration/           # model client, UI smoke, agent loop, Basalt live +
+                         # live network (opt-in)
 ```
 
 ---
@@ -153,6 +158,37 @@ These are deliberate; see the "Documented deviations" section of
   `[skills].roots` entries win on collisions (logged).  Auto-select is
   capped at 3 lexical matches/turn; explicit `/skills` selection wins.
   Selection is per app session (in-memory, not persisted).
+- **Network tools are RAM-first and fail closed (Step 6):** `http_request`
+  streams responses in 16 KiB chunks and stops at a hard 256 KiB byte cap
+  (the body is never fully buffered; one extra chunk proves truncation);
+  redirects are manual and bounded, re-validating the destination on every
+  hop; only GET/HEAD/POST; sensitive request headers rejected; body/timeout
+  caps.  The browser worker launches lazily on first use in a turn, uses a
+  fresh headless context (never the user's profile), and fails closed with
+  `browser_unavailable` when Playwright is absent — no host fallback.
+  A shared bounded-pool `httpx.AsyncClient` (key `http_client`) and the
+  worker (key `browser_worker`) live on the per-turn `ToolContext` and are
+  released by `run_agent`'s `finally` (`_release_turn_resources`) — no
+  pools or browser processes survive a turn.
+- **SSRF policy (§6.9/§6.10, §17 rule 12):** http/https only, no userinfo,
+  public unicast destinations only (loopback/private/link-local incl. the
+  cloud-metadata range/CGNAT/multicast/reserved blocked; every resolved
+  record must be public — no mixed A/AAAA bypass).  `_check_ip` blocks by
+  explicit category rather than `is_global` alone because Python 3.14
+  reports multicast as global.  DNS runs via `asyncio.to_thread`.  DNS
+  rebinding at connect time is documented residual risk (per-hop
+  revalidation shrinks the window; pinning is future work).
+- **`run_agent` gains `tools_config`** (documented §6.3 extension): the
+  `[tools]` group toggles gate registration in `default_registry`
+  (http/browser off by default) and the UI's `_enabled_tool_names()`.
+  All browser tools are classified **high** by the name-based policy rule
+  (stricter than the §7 catalog's per-tool gradings, which are
+  approximations anyway); `http_request` is medium → approval in `ask`
+  mode for *any* method (spec §6.10 asks only for non-idempotent ones —
+  documented stricter deviation).
+- **No download path exists (Step 6):** nothing in the HTTP or browser
+  tools writes files to disk, so the spec's "download quarantine" has no
+  surface to act on in v1; revisit if downloads are ever added.
 
 ---
 
@@ -162,6 +198,18 @@ These are deliberate; see the "Documented deviations" section of
   `uv venv .venv --system-site-packages` (reuses system textual/rich/
   httpx/pytest/anyio). **No network/PyPI access** (DNS fails) — do not
   try to `pip install`; everything needed is already on the system.
+  Consequence for tests: unit tests that would normally resolve a
+  hostname must use literal public IPs (e.g. `https://93.184.216.34/`)
+  or monkeypatch the resolver — the `no_dns` autouse fixtures in
+  `tests/unit/test_http_tool.py` / `test_browser_tools.py` show the
+  pattern; full DNS behaviour is tested with faked `getaddrinfo` in
+  `tests/unit/test_netpolicy.py`.
+- **Playwright is NOT installed** and no chromium/chrome binary exists on
+  this box.  The browser tools therefore fail closed (`browser_unavailable`)
+  in every environment check; the `PlaywrightWorker` adapter in
+  `tools/browser.py` is best-effort and only exercised if the engine is
+  installed later.  `httpx` 0.29.0 is available (system site-packages) and
+  is what the HTTP tool and model client use.
 - **No editable install.** pytest uses `pythonpath=["."]` from
   `pyproject.toml`. Run tests from the repo root.
 - **Basalt (the model server)** is an OpenAI-compatible streaming
@@ -203,6 +251,9 @@ These are deliberate; see the "Documented deviations" section of
 # live Basalt tests (opt-in; skipped by default)
 LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:8080 \
     .venv/bin/python -m pytest tests/integration/test_basalt_live.py
+
+# live network smoke for http_request (opt-in; needs public outbound HTTPS)
+LOCAL_AGENT_LIVE=1 .venv/bin/python -m pytest tests/integration/test_live_network.py
 ```
 
 Env overrides: `LOCAL_AGENT_BASE_URL` (legacy `BCHAT_URL`),
@@ -404,38 +455,105 @@ Shipped in `c3f0abc`.  Spec refs: §6.11, §6.4/§10, §16 Phase 5.
 
 ---
 
-## 6d. Step 6 — what to build next (browser + HTTP, Phase 6)
+## 6d. Step 6 — completed (browser + HTTP, Phase 6)
 
-Spec refs: §6.9 (`tools/browser.py`), §6.10 (`tools/http.py`), §16
-Phase 6.  Both are **off by default** (`[tools].browser`/`.http` = false);
-keep them that way until the step's tests pass.
+Shipped in `ab1d447`.  Spec refs: §6.9, §6.10, §16 Phase 6.
 
-- **Restricted HTTP client** (`tools/http.py::http_request`): configured
-  method allow-list, HTTP/HTTPS only, destination policy (block
-  loopback/link-local/metadata ranges + non-public resolution results —
-  SSRF), redirect re-validation at every hop, header/body size limits,
-  timeout, bounded response truncation, **no host proxy credentials or
-  env secrets** unless explicitly configured.  Non-idempotent methods and
-  sensitive headers require approval (high/medium risk per policy).
-- **Lazy browser worker** (`tools/browser.py`): isolated context (never
-  the user's profile), init on first use; `browser_open` (bounded page
-  summary, no full DOM; reject file:/browser-internal schemes and unsafe
-  destinations), `browser_click`/`browser_type` (stable identifiers,
-  confirmation for form submits/irreversible actions), `browser_extract`
-  (bounded text, source URL + title, untrusted label), `browser_close`
-  (only the worker's own processes).
-- **Sandbox boundary:** browser/HTTP must not share the shell sandbox's
-  filesystem or credentials (§6.9); decide and document where they run
-  (likely: no bwrap for the browser worker initially, but strict network
-  destination policy + no host env).
-- **Tests first:** SSRF matrix (loopback, RFC1918, link-local/cloud
-  metadata, DNS-rebinding-style double resolution), redirect chains to
-  blocked targets, method/header limits, truncation, approval gating for
-  non-idempotent requests, browser scheme rejection, and a live-network
-  smoke test (opt-in like the Basalt ones).
-- Wire behind `[tools]` toggles + `_enabled_tool_names()`; risk levels:
-  `http_request` idempotent GET → low/medium, others medium/high;
-  browser actions medium with confirmation on submits.
+### 6d.1 What was built
+
+- **`tools/netpolicy.py`** — shared destination policy: http/https only,
+  no userinfo, public unicast only (explicit category checks — not
+  `is_global` alone, because Python 3.14 reports multicast as global);
+  hostnames must resolve to **all-public** records (no mixed A/AAAA
+  bypass); `getaddrinfo` via `asyncio.to_thread`; DNS failure fails
+  closed.  DNS-rebinding-at-connect-time documented as residual risk.
+- **`tools/http.py`** — `http_request` (medium): GET/HEAD/POST only;
+  streaming bounded read (16 KiB chunks, 256 KiB cap, one extra chunk
+  proves truncation, cancellation honored between chunks); manual
+  bounded redirects with per-hop re-validation; sensitive request headers
+  rejected; body/header/timeout caps; binary responses summarized not
+  decoded; shared per-turn `httpx.AsyncClient` (bounded pool) cached on
+  `ToolContext.extra["http_client"]`; error codes `blocked_destination`,
+  `invalid_arguments`, `io_error`, `http_error`.
+- **`tools/browser.py`** — lazy isolated worker (`browser_open`/`click`/
+  `type`/`extract`/`close`, all high): `engine_available()` probes
+  Playwright via `find_spec` (no side effects); without an engine every
+  action fails closed with `browser_unavailable` (run_command precedent);
+  `PlaywrightWorker` adapter (one headless Chromium/context/page, lazy
+  import, best-effort teardown); worker cached on
+  `ToolContext.extra["browser_worker"]`; extraction bounded + labelled
+  untrusted with source URL; close releases only this run's worker.
+- **Wiring** — `default_registry(tools_config)` gates http/browser
+  registration (stock `ToolsConfig()` = off); `run_agent`/`_run_turn`
+  gain `tools_config` (documented §6.3 extension) plus a `turn_resources`
+  holder; `_release_turn_resources` closes the client and worker in
+  `run_agent`'s `finally` (nothing survives a turn — RAM discipline).
+  UI: `_enabled_tool_names()` lists network tools per `[tools]` gate;
+  `tools_config=config.tools` passed to `run_agent`.  Policy: medium-risk
+  approval message made tool-neutral (HTTP is not a workspace write).
+
+### 6d.2 Verification
+
+- `tests/unit/test_netpolicy.py` (41): scheme/userinfo/port rejection,
+  literal-IP block matrix (loopback/RFC1918/link-local/metadata/CGNAT/
+  multicast/reserved/IPv6), mixed-record rejection, DNS failure, and a
+  threaded-resolution test proving the event loop stays responsive.
+- `tests/unit/test_http_tool.py` (40, offline via `httpx.MockTransport`):
+  method allow-list, body rules, sensitive-header rejection, SSRF
+  (client never created for blocked targets), redirect following /
+  blocked-hop / loop-limit, stream + char truncation, binary summary,
+  HEAD/204/304 handling, timeout surfacing, per-turn client reuse,
+  cancellation.
+- `tests/unit/test_browser_tools.py` (20): fail-closed without engine,
+  URL/scheme blocking before worker start, wait_until validation, worker
+  reuse, error mapping, action validation, close lifecycle.
+- `tests/integration/test_agent_loop.py` `TestStep6Network` (8): registry
+  gating (hidden even when `enabled_tools` asks for it), blocked
+  destination through a full turn, success + approval paths, browser
+  fail-closed, `_release_turn_resources` closes both resources.
+- `tests/integration/test_ui_smoke.py` (+1): `/tools` listing per gate.
+- `tests/integration/test_live_network.py` (3, opt-in): live public GET,
+  truncation, loopback block.
+- Offline suite: **448 passed, 8 skipped**.
+
+---
+
+## 6e. Step 7 — what to build next (memory + polish, Phase 7)
+
+Spec refs: §6.14 (`memory/manager.py`, `memory/retrieval.py`), §16
+Phase 7 (context budgeting/compaction, session management, exports,
+status indicators, performance profiling).  `memory/` is empty; this is
+the last capability step.
+
+- **Notes + FTS retrieval** — `save_note` / `search_notes` / 
+  `build_memory_context` per §6.14: user-created only (no autonomous
+  profiling, no inferred sensitive data), editable/deletable; SQLite FTS5
+  when available with a lexical fallback; snippets + ids only (never load
+  all notes into the prompt); token-budgeted retrieval whose results are
+  **not** system policy.  Notes live in the existing SQLite db
+  (`storage/database.py` migrations) or a bounded sibling store — decide
+  and document.  `[tools].memory` already exists (default true) but no
+  memory tools are registered yet; decide whether notes are tools,
+  UI commands (`/note`), or both — spec §6.14 reads as app-level API,
+  not necessarily model tools.
+- **Context budgeting + compaction** — bound history sent to the model
+  (`agent/context.py` already estimates tokens): summarize/evict oldest
+  turns past a budget, keep system prompt + recent turns intact; expose
+  the budget in config with §8-style defaults; test that compaction never
+  drops tool-result/assistant pairing.
+- **Session management + exports** — list/rename/delete sessions in the
+  UI (store already supports it), export transcript (Markdown/JSON),
+  status indicators for memory/compaction state.
+- **Performance profiling (§15)** — measure idle RSS, agent-mode delta,
+  tool-call latency, UI responsiveness during streaming; record numbers
+  in HANDOVER (spec: "do not claim unmeasured targets").  Chat-only mode
+  must have no browser process/worker; agent mode must not load unused
+  tools (registry gating from step 6 helps here).
+- **Tests first:** note CRUD + FTS/lexical fallback + snippet bounding,
+  retrieval respects budget and never leaks into policy position,
+  compaction keeps message pairing and bounds tokens, export round-trip,
+  profiling smoke (assert no browser worker exists in chat-only mode).
+- Keep the suite offline; anything needing the live Basalt stays opt-in.
 
 ---
 
