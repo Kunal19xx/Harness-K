@@ -1,14 +1,14 @@
 # Handover — local-agent harness
 
-Snapshot at the end of **Step 3**. Read this first if you are picking the
+Snapshot at the end of **Step 4**. Read this first if you are picking the
 work up cold.
 
 - **Spec:** `local_agent_harness_spec.md` (repo root). This is the source
   of truth; section numbers below (`§n`) refer to it.
 - **Repo:** `https://github.com/Kunal19xx/Harness-K.git`, branch `master`.
-- **Last commit:** `de1aaa2` — "Step 3: Bubblewrap sandbox, run_command,
-  approvals + audit".
-- **Test status:** `206 passed, 4 skipped` (skips are the opt-in live
+- **Last commit:** `bd08fdc` — "Step 4: write_file/edit_file/apply_patch,
+  atomic writes, diff approval".
+- **Test status:** `270 passed, 5 skipped` (skips are the opt-in live
   Basalt tests; see "Running tests" below).
 
 ---
@@ -25,8 +25,8 @@ Each step's tests must pass before the next capability is enabled.
 | 1 | Stabilize chat: SSE client (§6.2), SQLite sessions (§6.13), lifecycle (§6.1), migrate `bchat.py` → `ui/`+`app/` | Phase 1 | ✅ `177167d` |
 | 2 | Tool protocol + registry (§6.5), read-only FS tools (§6.6), agent loop (§6.3), Chat/Agent modes | Phase 2 | ✅ `730199f` |
 | 3 | Bubblewrap terminal: sandbox profiles (§6.8, §9), `run_command` (§6.7), approvals + audit (§6.12), adversarial isolation tests | Phase 3 | ✅ `de1aaa2` |
-| **4** | **File modification: `write_file`/`edit_file`/`apply_patch`, atomic writes, diff approval** | **Phase 4** | **← next** |
-| 5 | Skills + prompts: TOML manifests, ranking (§6.11), composition (§6.4/§10) | Phase 5 | ⬜ |
+| 4 | File modification: `write_file`/`edit_file`/`apply_patch`, atomic writes, diff approval | Phase 4 | ✅ `bd08fdc` |
+| **5** | **Skills + prompts: TOML manifests, ranking (§6.11), composition (§6.4/§10)** | **Phase 5** | **← next** |
 | 6 | Browser + HTTP (§6.9/§6.10), SSRF/redirect filtering | Phase 6 | ⬜ |
 | 7 | Memory + FTS (§6.14), context compaction, UI polish, profiling | Phase 7 | ⬜ |
 
@@ -62,8 +62,11 @@ agent/
   context.py             # build_model_messages, estimate_message_tokens
 tools/
   protocol.py            # ToolSpec, ToolCall, ToolResult, ToolContext, Tool base (§5)
+                         #   + optional preview_change() hook (step 4 extension)
   registry.py            # ToolRegistry, register_tool, validate_tool_arguments (§6.5)
   filesystem.py          # read_file, list_directory, search_files (§6.6)
+  editing.py             # write_file, edit_file, apply_patch + atomic writes
+                         #   + unified-diff parser/applier (§6.6, step 4)
   terminal.py            # run_command + (disabled-by-default) command sessions (§6.7)
 permissions/
   policy.py              # classify_tool_action, evaluate_permission, audit log (§6.12)
@@ -122,6 +125,22 @@ These are deliberate; see the "Documented deviations" section of
   when the capability probe fails — there is no host-execution fallback.
 - **One shared pooled `httpx.AsyncClient`** in `model/client.py`;
   `set_http_client_factory()` lets tests inject transports.
+- **Diff approval (Step 4):** `Tool` gained an **optional**
+  `preview_change()` hook (documented §5 extension; default returns no
+  preview).  In `ask` mode the loop attaches the tool's bounded preview
+  (a unified diff for the editing tools) to `ApprovalRequest.preview`;
+  the UI renders it verbatim (`markup=False`, scrollable).  A failed or
+  missing preview never blocks approval, and approval still binds only to
+  the displayed action + exact arguments.
+- **`apply_patch` is deliberately narrow:** LF text only (CRLF rejected),
+  creation (`--- /dev/null`) and modification; renames, deletions,
+  absolute/traversal/symlink-escape targets rejected; the whole patch is
+  validated and applied in memory before anything is written
+  (all-or-nothing).  Context that misses its stated position is searched
+  for a unique alternative (git-style offset); ambiguity fails.
+- **Audit log truncation (Step 4):** long string argument values (file
+  content, patch text) are truncated at 2000 chars so records stay
+  minimal (§6.12).  Secret-like keys are still redacted.
 
 ---
 
@@ -257,23 +276,104 @@ tests).  The live `run_command` end-to-end test (model → sandbox → output,
 
 ---
 
-## 6b. Step 4 — what to build next (file modification, Phase 4)
+## 6b. Step 4 — completed (file modification, Phase 4)
 
-Spec refs: §6.6 (`write_file`/`edit_file`/`apply_patch`), §16 Phase 4.
+Shipped in `bd08fdc`.  Spec refs: §6.6 (`tools/editing.py`), §6.12
+(diff approval), §16 Phase 4.
 
-- Add the editing tools (extend `tools/filesystem.py` or a new
-  `tools/editing.py`): `write_file`, `edit_file` (exact-match replace),
-  `apply_patch` (diff/patch).  **Atomic writes** (tmp file + `os.replace`),
-  path authorization via `resolve_authorized_path`, bounded `ToolResult`s.
-- Risk: writes are **medium** — `permissions/policy.py::classify_tool_action`
-  already maps `write/edit/patch/delete/remove` → medium.  In `ask` mode
-  these must surface the approval prompt showing a **diff** for review
-  before executing.
-- Wire into `default_registry()` + `_enabled_tool_names()` behind
-  `[tools].filesystem` (already enabled), but gate on the diff-approval UI
-  landing first.
-- Tests: atomic-write crash safety, traversal/authorization denial, diff
-  rendering, medium-risk approval flow, agent-loop integration.
+### 6b.1 What was built
+
+- **`tools/editing.py`** — three **medium**-risk tools, all sharing
+  `resolve_authorized_path` from `tools/filesystem.py` (single
+  authorization implementation):
+  - `write_file(path, content, create_parents=False)` — atomic create/
+    overwrite; preserves the existing file's mode bits, new files get
+    0o644 (never executable); enforces a 2 MiB content cap; optional
+    parent-directory creation; result reports created vs overwritten.
+  - `edit_file(path, old_text, new_text, replace_all=False)` — exact-match
+    replace; **exactly one match required** unless `replace_all`; `no_match`
+    and `ambiguous_match` failures leave the file untouched; result carries
+    a concise bounded diff summary (`@@` hunks, +/− counts).
+  - `apply_patch(path, patch)` — unified-diff applier: parses
+    `---`/`+++`/`@@` sections (git `diff --git`/`index`/mode metadata
+    ignored), validates **every** target (relative, traversal-free,
+    inside the workspace, no symlink escapes; absolute targets, CRLF
+    files, renames, and deletions rejected), applies all hunks in memory
+    with git-style offset recovery (unique alternative context only;
+    ambiguity fails), then writes all files — **all-or-nothing**.
+  - `atomic_write_text()` — mkstemp in the target directory + fsync +
+    mode copy + `os.replace` + best-effort directory fsync; on failure
+    the original is untouched and the temp file is removed.
+  - `render_diff()` — bounded unified diff (60-line default, 6000-char
+    preview cap) used by previews and summaries.
+- **Diff approval plumbing** — `Tool.preview_change()` (optional hook,
+  default `None`) on `tools/protocol.py`; `agent/loop.py` calls it in the
+  `DECISION_ASK` branch and passes the result to
+  `request_approval(..., preview=...)`; `ApprovalRequest.preview` is
+  display-only and rendered by `ui/chat.py::ApprovalPrompt` as a
+  scrollable, markup-off `#approval-preview` block.  Preview failure
+  never blocks approval.  All three tools implement previews (including
+  "would FAIL" reports for invalid patches).
+- **Wiring** — `default_registry()` registers the editing tools;
+  `ui/chat.py::_enabled_tool_names()` lists them under `[tools].filesystem`;
+  `permissions/policy.py` classifies them medium (unchanged) and truncates
+  long audit argument values at 2000 chars.
+- **Error codes added:** `no_match`, `ambiguous_match`, `file_too_large`,
+  `patch_error` (plus existing `invalid_path`/`path_denied`/`io_error`/
+  `cancelled`/`invalid_arguments`).
+
+### 6b.2 Verification
+
+- `tests/unit/test_editing_tools.py` (58 tests): atomicity incl. simulated
+  `os.replace` failure (original intact, no temp leftovers), mode
+  preservation, traversal/symlink/directory/size denials, edit match-count
+  rules, patch parsing (pure-insertion anchoring verified against
+  `diff -U0`, offsets, ambiguity, all-or-nothing, CRLF, renames,
+  deletions), previews, and the full ask/auto approval flow through
+  `execute_tool_calls` with real tools.
+- `tests/integration/test_agent_loop.py` (+4): full turns — approval
+  carries the diff preview, denial leaves the workspace untouched, auto
+  mode writes without prompting.
+- `tests/integration/test_ui_smoke.py` (+1): the approval prompt renders
+  the diff; approving writes the file.
+- Live end-to-end (`test_live_agent_write_file`, opt-in): model →
+  `write_file` → file on disk, passes against Basalt `:8080`.
+- Offline suite: **270 passed, 5 skipped** (skips = opt-in live tests).
+
+---
+
+## 6c. Step 5 — what to build next (skills + prompts, Phase 5)
+
+Spec refs: §6.11 (`skills/manifest.py`, `skills/loader.py`,
+`skills/discovery.py`), §6.4/§10 (composition), §16 Phase 5.
+
+- **Manifests** (`SKILL.toml`): fields `name`, `version`, `description`,
+  `entry_instruction`, `tools: list[str]`, `tags: list[str]`, `enabled: bool`,
+  `max_instruction_chars`.  Strict validation: reject unknown fields, path
+  traversal in `entry_instruction`, invalid tool references.  Discovery
+  reads **metadata only** — never executes/imports anything, never loads
+  full instruction documents; invalid skills are ignored with a diagnostic.
+- **Loader** (`load_skill(name, roots, max_chars=20000) -> SkillContext`):
+  on-demand instruction loading with size limits; referenced files resolve
+  beneath the skill root only; **a skill never grants tool permissions**
+  (suggested tools still need the user/`[tools]` config to enable them).
+- **Ranking** (`rank_skills(query, skills, limit=5)`): lightweight lexical
+  matching over names/tags/descriptions — no embeddings/vector DB; stable
+  ranking output.
+- **Composition** (§6.4/§10): wire selected-skill context into
+  `agent/prompts.py::compose_system_prompt` (the `skill_context=[]`
+  parameter already exists) and per-session skill selection
+  (`AgentConfig.enabled_skills` exists but is unused); skills are lower
+  priority than system safety policy and cannot change approval/sandbox
+  rules.  Display selected skill names in the UI (`/skills`-style command
+  + status); support user/project/built-in roots with documented
+  precedence (`[skills].roots` config + validation already exist).
+- **Tests:** manifest validation (unknown fields, traversal, bad tool
+  refs), discovery ignores invalid skills, loader size limits + root
+  containment, ranking stability/precedence, composition ordering
+  (safety > skills), UI shows selected skills, and a no-execution check
+  (a skill shipping a script must never run it).
+- `skills/` is currently empty; keep the step test-gated like the others.
 
 ---
 
