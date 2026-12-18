@@ -556,6 +556,9 @@ def _finalize_tool_results(results: list[ToolResult], context: ToolContext) -> l
     """
     max_chars = int(context.extra.get("max_output_chars") or 0)
     for result in results:
+        # High-precision credential shapes only (keyvalue=False): the broad
+        # key/value heuristic corrupts code the model may copy back into a
+        # file.  Audit records apply that shape separately.
         result.content = scrub_secrets(result.content)
         if max_chars > 0 and len(result.content) > max_chars:
             result.content = (
@@ -4021,34 +4024,50 @@ _SECRET_KEY_MARKERS = ("token", "password", "cookie", "authorization", "secret",
 # Review #22: key-based redaction misses credentials embedded inside command
 # strings or file content, so string values are also scrubbed for common
 # credential shapes before truncation (fail-safe: over-redaction is fine).
-_SECRET_VALUE_PATTERNS = (
+#
+# Two shapes are tracked separately (review: the broad key/value shape
+# corrupted ordinary source code such as ``token = next(it)``):
+#   * ``_SECRET_TOKEN_PATTERNS`` — high-precision credential shapes that
+#     never collide with ordinary code; safe to apply to tool output.
+#   * ``_SECRET_KEYVALUE_PATTERN`` — the broad ``key = value`` heuristic.
+#     It matches code (``password: str``, ``tokens = []``), so it runs ONLY
+#     on audit records, never on tool output the model reads back.
+_SECRET_TOKEN_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"),  # OpenAI-style keys
     re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),  # GitHub PATs
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key ids
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),  # Slack tokens
     re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{16,}=*"),
-    # key=value / key: value shapes for secret-like keys.
-    re.compile(
-        r"(?i)\b(api[_-]?key|secret|token|password|passwd|credential)s?"
-        r"(\s*[=:]\s*)(\S+)"
+    re.compile(  # PEM private-key blocks
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
+        r"-----END [A-Z ]*PRIVATE KEY-----"
     ),
+)
+_SECRET_KEYVALUE_PATTERN = re.compile(
+    r"(?i)\b(api[_-]?key|secret|token|password|passwd|credential)s?"
+    r"(\s*[=:]\s*)(\S+)"
 )
 
 
-def scrub_secrets(text: str) -> str:
-    """Replace common credential shapes in ``text`` with ``<redacted>``.
+def scrub_secrets(text: str, *, keyvalue: bool = False) -> str:
+    """Replace credential shapes in ``text`` with ``<redacted>``.
 
-    Public so the agent loop can apply the same redaction at the tool-output
-    boundary (spec §14: secrets are removed before persistence and before
-    tool results enter model context), not only in audit normalization.
+    High-precision token shapes (``sk-``, ``ghp_``, ``AKIA``, ``xox*``,
+    ``Bearer``, private-key blocks) are always applied: they never collide
+    with ordinary source code.  The broad ``key = value`` shape is applied
+    only when ``keyvalue`` is set — audit records want it; tool output does
+    not, because the model reads tool output back and may copy it into
+    ``edit_file``/``write_file`` (redacting ``token = next(it)`` there would
+    corrupt the user's file).
     """
-    for pattern in _SECRET_VALUE_PATTERNS:
-        if pattern.groups == 3:
-            # key=value shape: keep the key and operator, redact the value.
-            text = pattern.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", text)
-        else:
-            text = pattern.sub("<redacted>", text)
+    for pattern in _SECRET_TOKEN_PATTERNS:
+        text = pattern.sub("<redacted>", text)
+    if keyvalue:
+        # key=value shape: keep the key and operator, redact the value.
+        text = _SECRET_KEYVALUE_PATTERN.sub(
+            lambda m: f"{m.group(1)}{m.group(2)}<redacted>", text
+        )
     return text
 # Long argument values (file content, patch text) are truncated so audit
 # records stay minimal (spec §6.12).
@@ -4111,8 +4130,10 @@ def _normalize_arguments(arguments: Mapping[str, object]) -> dict:
             out[key] = "<redacted>"
         elif isinstance(value, str):
             # Review #22: scrub credential shapes embedded in the value
-            # (command strings, file content), then truncate.
-            value = scrub_secrets(value)
+            # (command strings, file content), then truncate.  Audit records
+            # keep the broad key/value shape (it cannot corrupt code the
+            # model reads back).
+            value = scrub_secrets(value, keyvalue=True)
             if len(value) > _AUDIT_MAX_VALUE_CHARS:
                 out[key] = value[:_AUDIT_MAX_VALUE_CHARS] + f"... [truncated; {len(value)} chars total]"
             else:
@@ -6697,6 +6718,44 @@ class TestExecuteToolCalls:
         assert "ghp_abcdefghijklmnopqrstuvwxyz" not in content
         assert "AKIAIOSFODNN7EXAMPLE" not in content
         assert content.count("<redacted>") == 3
+
+    @pytest.mark.anyio
+    async def test_ordinary_code_round_trips_unchanged(self, workspace):
+        # Review regression: tool output that is ordinary source code must
+        # round-trip unchanged.  The broad key/value redaction used to turn
+        # `token = next(it)` into `token = <redacted>`, which the model then
+        # copied into edit_file/write_file and corrupted the user's file.
+        class CodeRead(Tool):
+            def spec(self):
+                return ToolSpec(
+                    name="code_read",
+                    description="Returns source code.",
+                    parameters={"type": "object", "properties": {}},
+                    risk="low",
+                    group="filesystem",
+                    parallel_safe=True,
+                )
+
+            async def execute(self, arguments, context):
+                return ToolResult(
+                    tool_call_id="",
+                    name="code_read",
+                    content="token = next(it)\npassword: str\ntokens = []\n",
+                    ok=True,
+                )
+
+        registry = self._registry()
+        register_tool(registry, CodeRead())
+        policy = PermissionPolicy(known_tools=frozenset(registry.names()))
+        context = ToolContext(session_id="s", workspace=workspace)
+        results = await execute_tool_calls(
+            [ToolCall("c1", "code_read", {})],
+            registry,
+            policy,
+            context=context,
+        )
+        assert results[0].content == "token = next(it)\npassword: str\ntokens = []\n"
+        assert "<redacted>" not in results[0].content
 
 
 class TestStep4FileModification:
@@ -13516,6 +13575,7 @@ from permissions.policy import (
     configure_audit_log,
     evaluate_permission,
     record_audit_event,
+    scrub_secrets,
 )
 
 KNOWN = frozenset({"read_file", "write_file", "run_command", "browser_navigate", "http_fetch"})
@@ -13750,6 +13810,68 @@ class TestAuditLog:
                 )
             assert (tmp_path / "audit.jsonl.1").exists()  # rotated at least once
             assert log.exists()  # current log still being written
+        finally:
+            configure_audit_log(None)
+
+
+class TestScrubSecrets:
+    """Review regression: redaction must not corrupt ordinary source code.
+
+    The broad key/value shape (``token = ...``) matched real code, so the
+    model read ``<redacted>`` in place of source and copied it back into
+    edit_file/write_file.  Tool output now scrubs only high-precision token
+    shapes; the key/value shape is audit-only.
+    """
+
+    def test_ordinary_code_round_trips_unchanged(self):
+        code = (
+            "def consume(it):\n"
+            "    token = next(it)\n"
+            "    password: str\n"
+            "    tokens = []\n"
+            "    secret = compute()\n"
+            "    api_key = lookup()\n"
+        )
+        # tool-output mode (default): the key/value shape must not fire
+        assert scrub_secrets(code) == code
+
+    def test_high_precision_shapes_still_scrubbed(self):
+        out = scrub_secrets("key sk-abcdefghijklmnopqrstuvwx here")
+        assert "sk-abcdefghijklmnopqrstuvwx" not in out
+        assert "<redacted>" in out
+
+    def test_private_key_block_scrubbed(self):
+        text = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "MIIEowIBAAKCAQEA" + "A" * 40 + "\n"
+            "-----END RSA PRIVATE KEY-----"
+        )
+        assert scrub_secrets(text) == "<redacted>"
+
+    def test_keyvalue_shape_is_audit_only(self):
+        text = "export API_KEY=abc123SECRET"
+        # tool output: key/value shape does NOT fire
+        assert scrub_secrets(text) == text
+        # audit: key/value shape fires, keeping key + operator
+        assert scrub_secrets(text, keyvalue=True) == "export API_KEY=<redacted>"
+
+    def test_audit_record_keeps_keyvalue(self, tmp_path):
+        # The audit record (not tool output) still redacts embedded
+        # key=value credentials.
+        log = tmp_path / "audit.jsonl"
+        configure_audit_log(log)
+        try:
+            record_audit_event(
+                ToolAction(
+                    "run_command",
+                    {"command": "sh -c 'export TOKEN=hunter2secret && ls'"},
+                    "high",
+                ),
+                PermissionDecision(DECISION_ASK, "needs approval"),
+            )
+            line = log.read_text()
+            assert "hunter2secret" not in line
+            assert "<redacted>" in line
         finally:
             configure_audit_log(None)
 
