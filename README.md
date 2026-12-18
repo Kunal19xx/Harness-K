@@ -1,47 +1,305 @@
 # local-agent
 
-Local general-purpose agent harness around a Textual chat UI, built to
-`local_agent_harness_spec.md` (the single-file prototype it migrated from
-lives in `legacy/bchat.py`).
+A local, general-purpose **agent harness**: a Textual chat TUI in front of an
+OpenAI-compatible (Basalt) streaming model server, with a sandboxed shell,
+permission-checked file tools, skills, and user-managed memory notes. It is
+built to [`local_agent_harness_spec.md`](local_agent_harness_spec.md) (the
+single-file prototype it migrated from lives in [`legacy/bchat.py`](legacy/bchat.py)).
 
-- **Runtime:** Python 3.14, asyncio, Textual TUI
-- **Model:** Basalt (OpenAI-compatible streaming), `http://127.0.0.1:800`
-- **Isolation:** Bubblewrap (`bwrap`) for all shell execution; fails closed
-- **Storage:** SQLite + ordinary files under `~/.local/share/local-agent`
+Everything runs locally: your model server, your files, your shell sandbox.
+Nothing is sent anywhere except to the model endpoint and (optionally) the
+public web via the gated `http`/`browser` tools.
 
-## How to use
+## Contents
 
-### Requirements
+- [Features](#features)
+- [Requirements](#requirements)
+- [Setup](#setup)
+- [Pointing at a model server](#pointing-at-a-model-server)
+- [Configuration](#configuration)
+  - [How configuration works](#how-configuration-works)
+  - [Annotated `settings.toml`](#annotated-settingstoml)
+  - [Section reference](#section-reference)
+  - [Environment overrides](#environment-overrides)
+- [Sandbox (bubblewrap)](#sandbox-bubblewrap)
+- [Running the app](#running-the-app)
+  - [Chat mode vs Agent mode](#chat-mode-vs-agent-mode)
+  - [Slash commands](#slash-commands)
+  - [Keybindings](#keybindings)
+- [Permissions & approvals](#permissions--approvals)
+- [Skills](#skills)
+- [Notes (memory)](#notes-memory)
+- [Where things live](#where-things-live)
+- [Troubleshooting](#troubleshooting)
+- [Development & tests](#development--tests)
+- [Security model](#security-model)
 
-- Python 3.14+ and a reachable **Basalt** (OpenAI-compatible) streaming
-  server.  Default endpoint `http://127.0.0.1:800` (see
-  `config/settings.toml`); override with `LOCAL_AGENT_BASE_URL` (and
-  `LOCAL_AGENT_WORKSPACE` for the workspace root).
-- **`bwrap`** (bubblewrap) on PATH for the `run_command` tool.  Without it
-  the terminal tool fails closed (`sandbox_unavailable`) — nothing runs on
-  the host.
-- Optional: **Playwright** (`uv pip install playwright && playwright
-  install chromium`) for the browser tools; otherwise they fail closed
-  (`browser_unavailable`).  `http`/`browser` are off by default anyway.
+## Features
 
-### Quick start
+- **Two modes** — streaming **Chat** (no tools) and **Agent** (bounded,
+  permission-checked tool loop) in one TUI.
+- **Sandboxed shell** — `run_command` always runs inside [bubblewrap](https://github.com/containers/bubblewrap)
+  and **fails closed**: if the sandbox is unavailable the tool is disabled,
+  never falling back to the host.
+- **File tools** — `read_file`, `list_directory`, `search_files`,
+  `write_file`, `edit_file`, `apply_patch`; atomic writes, strict workspace
+  authorization, all-or-nothing patch application, diff previews in approvals.
+- **Permissions & audit** — risk-classified actions, an in-UI Approve/Deny
+  prompt, and a redacted audit log of every decision.
+- **Skills** — declarative instruction bundles (`SKILL.toml`) composed into
+  the system prompt; they never enable tools or change policy.
+- **Network tools (opt-in)** — `http_request` and an isolated browser, both
+  off by default, SSRF-guarded to public destinations, RAM-bounded.
+- **Memory notes** — user-managed, FTS5-searchable snippets retrieved as
+  labelled-untrusted context (never as policy).
+- **Context compaction** — budget-aware history projection for the model
+  request; the stored session is never truncated.
+
+## Requirements
+
+| Component | Needed for | Notes |
+|---|---|---|
+| **Python 3.14+** | everything | `requires-python = ">=3.14"` |
+| **Model server** | chat & agent | Any OpenAI-compatible **streaming** server. Default `http://127.0.0.1:800`. |
+| **`bwrap`** (bubblewrap) | `run_command` | Without it the terminal tool fails closed (`sandbox_unavailable`). |
+| **Playwright + Chromium** | `browser` tools | Optional; both groups are off by default. |
+
+Runtime dependencies (`textual`, `rich`, `httpx`) are installed from
+`pyproject.toml`. There are no other required services — sessions, notes and
+the audit log live in a local SQLite database and files.
+
+## Setup
 
 ```sh
-uv venv .venv --system-site-packages          # offline: reuse system pkgs
-.venv/bin/python main.py                      # launch the chat TUI
-# — or —
-python -m venv .venv && .venv/bin/pip install -e ".[dev]"   # needs an index
+# 1. Get the code
+git clone https://github.com/Kunal19xx/Harness-K.git
+cd Harness-K
+
+# 2. Create a virtual environment and install
+python -m venv .venv
+.venv/bin/pip install -e ".[dev]"          # needs a package index
+# — or, offline, reusing system packages —
+# uv venv .venv --system-site-packages
+
+# 3. (Optional but recommended) install the sandbox
+#    Debian/Ubuntu:  sudo apt install bubblewrap
+#    Fedora:         sudo dnf install bubblewrap
+#    Arch:           sudo pacman -S bubblewrap
+#    Alpine:         sudo apk add bubblewrap
+
+# 4. (Optional) browser tools
+.venv/bin/pip install playwright && .venv/bin/playwright install chromium
+
+# 5. Launch
+.venv/bin/python main.py
+```
+
+On first launch the app creates its data directory
+(`~/.local/share/local-agent` by default) and opens a new session. If the
+sandbox or a skill root is missing you'll see a startup warning; the affected
+capability simply degrades (see [Troubleshooting](#troubleshooting)).
+
+## Pointing at a model server
+
+The harness speaks the OpenAI chat-completions **streaming** protocol. Point
+`[model].base_url` at any compatible server and set `[model].model` to the id
+it serves.
+
+```toml
+[model]
+base_url = "http://127.0.0.1:800"     # your server
+model   = "qwen4-35b-a3b"             # the model id it serves
+```
+
+The bundled default assumes a **Basalt** server on `127.0.0.1:800`. Override
+the endpoint without editing the file with `LOCAL_AGENT_BASE_URL` (see
+[Environment overrides](#environment-overrides)). You can also switch models
+at runtime with `/model <name>`.
+
+## Configuration
+
+### How configuration works
+
+- The file is **`config/settings.toml`** (pass a different path as
+  `main.py`'s first argument). It is pure TOML data — no Python, no
+  expressions are evaluated.
+- **Precedence:** documented defaults < `config/settings.toml` < environment
+  overrides. Delete a key to fall back to its default.
+- **Never put secrets in the config file.** There is no secret substitution;
+  credentials belong in your environment or model server.
+- Values are validated at startup. Structural problems (bad TOML, wrong
+  types) are fatal; semantic/range problems are reported as actionable
+  warnings/errors so one bad value never hides the rest.
+
+### Annotated `settings.toml`
+
+```toml
+# ── Model ──────────────────────────────────────────────────────────────
+[model]
+base_url = "http://127.0.0.1:800"   # OpenAI-compatible streaming endpoint
+model = "qwen4-35b-a3b"             # model id served by the endpoint
+temperature = 0.2                   # 0.0–2.0, or null for the server default
+request_timeout = 900               # seconds; must be > 0
+
+# ── Application ────────────────────────────────────────────────────────
+[app]
+data_dir = "~/.local/share/local-agent"  # sessions DB, audit log, skills
+default_mode = "chat"                    # "chat" | "agent"
+max_context_tokens = 100000              # history budget; > 0
+
+# ── Agent loop limits ──────────────────────────────────────────────────
+[agent]
+max_steps = 20                       # max reasoning steps per turn
+max_tool_calls = 30                  # max tool calls per turn
+max_parallel_tools = 2               # concurrent tool calls; >= 1
+tool_timeout_seconds = 30            # per-tool bound; > 0
+max_tool_output_chars = 20000        # per-result cap; > 0
+max_aggregate_tool_output_chars = 60000  # per-turn cap; >= per-result cap
+max_repeated_identical_calls = 2     # loop breaker for identical calls
+approval_timeout_seconds = 120       # how long an approval prompt waits
+# max_memory_context_tokens = 1000   # retrieval budget for notes (default 1000)
+# max_context_tokens = ...           # overrides [app].max_context_tokens for the loop
+
+# ── Workspace (file-tool authorization) ────────────────────────────────
+[workspace]
+default_root = "~/Agents/workspace"
+allowed_roots = ["~/Agents/workspace"]   # >= 1 root; file tools are confined here
+
+# ── Sandbox (shell isolation) ──────────────────────────────────────────
+[sandbox]
+enabled = true                 # master switch; false disables run_command (no host fallback)
+default_profile = "workspace"  # "workspace" | "workspace-network" | "browser"
+network = false                # true also permits the workspace-network profile
+require_bwrap = true           # true: missing bwrap is an error; false: a warning
+                               # (either way the terminal tool fails closed per call)
+
+# ── Permissions ────────────────────────────────────────────────────────
+[permissions]
+approval_mode = "ask"                  # "ask" | "auto" (authoritative for the loop)
+allow_workspace_reads = true           # low-risk reads inside the workspace
+ask_before_workspace_writes = true     # prompt before medium-risk writes
+ask_before_commands = true             # prompt before high-risk commands
+deny_privilege_escalation = true       # hard-deny sudo/su/etc.
+
+# ── Skills ─────────────────────────────────────────────────────────────
+[skills]
+enabled = true
+roots = ["~/.local/share/local-agent/skills", "./skills"]  # earlier roots win
+auto_select = false                    # auto-pick <= 3 lexical matches per turn
+
+# ── Tool gates ─────────────────────────────────────────────────────────
+[tools]
+filesystem = true    # read_file / list_directory / search_files / write / edit / patch
+terminal = true      # run_command (requires the sandbox)
+browser = false      # isolated browser (opt-in; needs Playwright)
+http = false         # http_request (opt-in; SSRF-guarded)
+memory = true        # retrieve user notes into context
+```
+
+### Section reference
+
+**`[model]`**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `base_url` | `http://127.0.0.1:800` | OpenAI-compatible streaming endpoint (http/https). |
+| `model` | `qwen4-35b-a3b` | Model id sent with each request. |
+| `temperature` | `0.2` | Sampling temperature, `0.0`–`2.0`, or `null` for server default. |
+| `request_timeout` | `900` | Per-request timeout in seconds. |
+
+**`[app]`**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `data_dir` | `~/.local/share/local-agent` | Where the SQLite DB, audit log and skills live. |
+| `default_mode` | `chat` | Startup mode: `chat` or `agent`. |
+| `max_context_tokens` | `100000` | History token budget for compaction. |
+
+**`[agent]`** — loop bounds. All must be positive unless noted. See the
+annotated file above for each key; `approval_mode` is owned by `[permissions]`
+and synced into the agent at load time.
+
+**`[workspace]`**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `default_root` | `~/Agents/workspace` | Root the file tools operate in. |
+| `allowed_roots` | `["~/Agents/workspace"]` | Authorized roots; at least one required. Paths outside are denied. |
+
+**`[sandbox]`**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Master switch. `false` disables `run_command` (fail closed). |
+| `default_profile` | `workspace` | Which profile new shells use. |
+| `network` | `false` | Also permit the `workspace-network` profile. |
+| `require_bwrap` | `true` | Severity when `bwrap` is missing (error vs warning). |
+
+**`[permissions]`**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `approval_mode` | `ask` | `ask` prompts for risky actions; `auto` allows them. |
+| `allow_workspace_reads` | `true` | Allow low-risk reads inside the workspace. |
+| `ask_before_workspace_writes` | `true` | Prompt before medium-risk writes. |
+| `ask_before_commands` | `true` | Prompt before high-risk commands. |
+| `deny_privilege_escalation` | `true` | Hard-deny escalation attempts (`sudo`, `su`, …). |
+
+**`[skills]`**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Enable skill discovery/composition. |
+| `roots` | data-dir `skills/`, `./skills` | Search roots; earlier entries win on name collisions. |
+| `auto_select` | `false` | Auto-pick up to 3 lexical skill matches per turn. |
+
+**`[tools]`** — per-group gates. `browser` and `http` are **off by default**.
+A disabled group's tools are not offered to the model.
+
+### Environment overrides
+
+Environment variables win over every file layer:
+
+| Variable | Overrides | Notes |
+|---|---|---|
+| `LOCAL_AGENT_BASE_URL` | `[model].base_url` | Legacy alias: `BCHAT_URL`. |
+| `LOCAL_AGENT_WORKSPACE` | `[workspace].default_root` | Workspace root. |
+| `LOCAL_AGENT_DATA_DIR` | `[app].data_dir` | Data directory. |
+
+(`LOCAL_AGENT_MODEL` is read only by the opt-in live tests.)
+
+## Sandbox (bubblewrap)
+
+Shell commands run inside a bubblewrap container and **fail closed**. Profiles
+declare policy only (network, writable roots, env allowlist):
+
+| Profile | Network | Workspace | Use |
+|---|---|---|---|
+| `workspace` (default) | isolated (`--unshare-net`) | writable | everyday shell |
+| `workspace-network` | host-visible | writable | explicit opt-in via `[sandbox].network = true` |
+| `browser` | enabled | none | browser worker |
+
+A network namespace is **not** egress filtering — prefer an explicit
+destination policy for anything sensitive. The sandbox capability is probed
+once at startup; `/sandbox` reports the result. There is no host fallback: if
+`bwrap` is missing or `[sandbox].enabled = false`, `run_command` is denied.
+
+## Running the app
+
+```sh
+.venv/bin/python main.py                    # uses config/settings.toml
+.venv/bin/python main.py path/to/other.toml # explicit config file
 ```
 
 ### Chat mode vs Agent mode
 
-- **Chat** (default, `/chat`) streams the model's answer; no tools loaded.
+- **Chat** (default, `/chat`) streams the model's answer; no tools are loaded.
 - **Agent** (`/agent`) lets the model call tools (read/write files, run
   commands, …) in a bounded, permission-checked loop.
 
-### Commands
+### Slash commands
 
-`/help` lists them live in the prompt.  The main ones:
+`/help` lists them live in the prompt. The main ones:
 
 | Command | Does |
 |---|---|
@@ -58,196 +316,134 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"   # needs an index
 | `/system <text>`, `/temp <0-2\|off>` | runtime system prompt / temperature |
 | `/collapse` | collapse the thinking block |
 
-### Configuration & safety
+### Keybindings
 
-- Edit `config/settings.toml` (never put secrets there).  Key gates:
-  `[tools]` toggles each tool group (`browser`/`http` default **off**);
-  `[permissions].approval_mode` (`ask`/`auto`); `[sandbox].require_bwrap`.
-- High-risk actions (workspace writes, commands, browser/HTTP) show an
-  in-UI **Approve/Deny** prompt in `ask` mode; every decision is audited to
-  `<data_dir>/audit.log`.
-- Shell always runs **inside bubblewrap** and fails closed; network tools
-  only reach **public** destinations (SSRF-guarded).
+| Key | Action |
+|---|---|
+| `Esc` | stop the current generation |
+| `Ctrl+T` | fold/unfold the thinking block |
+| `Ctrl+R` | regenerate the last answer |
+| `Ctrl+Y` | copy the reply |
+| `Ctrl+K` | copy the last code block |
+| `Ctrl+N` | new chat |
+| `PageUp` / `PageDown` | scroll |
 
-### Where things live
+## Permissions & approvals
 
-- Config: `./config/settings.toml`, or the path passed as `main.py` argv.
-- Data (sessions, notes, audit log): `~/.local/share/local-agent`
-  (override: `LOCAL_AGENT_DATA_DIR`).
-- Workspace root: `~/Agents/workspace` (configurable under `[workspace]`,
-  or override with `LOCAL_AGENT_WORKSPACE`).
+Every tool action is classified **low / medium / high** risk and checked
+against `[permissions]`:
 
-## Build steps
+- **low** (reads in the workspace) — allowed when `allow_workspace_reads`.
+- **medium** (workspace writes) — allowed in `auto` mode, else prompted when
+  `ask_before_workspace_writes`.
+- **high** (commands, browser/HTTP) — escalation is hard-denied; otherwise
+  gated by `ask_before_commands`.
 
-Implemented step by step; each step's tests must pass before the next
-capability is enabled (spec §16, §17).
+In `ask` mode a risky action surfaces an **Approve/Deny** prompt in the UI with
+a diff preview where relevant. Approval binds to the exact displayed action
+*and* the file state at preview time — if the file changes after you approve,
+the call fails instead of writing over your new content. Every decision is
+audited to `<data_dir>/audit.log` (redacted, owner-only, rotated).
 
-- [x] **Step 0 — Scaffold**: repo layout, typed contracts (§5), typed errors
-      (§13), config loader + validation (§6.15/§12), example config/prompts,
-      unit tests.
-- [x] **Step 1 — Stabilize chat (Phase 1)**: async model client with SSE
-      streaming + cancellation (§6.2), SQLite sessions (§6.13), app
-      lifecycle (§6.1), migrate `bchat.py` into `ui/` + `app/` preserving
-      behavior.
-- [x] **Step 2 — Tool protocol + read-only tools (Phase 2)**: registry +
-      strict validation (§6.5), `read_file`/`list_directory`/`search_files`
-      (§6.6), agent loop skeleton (§6.3), Chat/Agent modes.
-- [x] **Step 3 — Bubblewrap terminal (Phase 3)**: sandbox profiles/argv/
-      supervision (§6.8, §9), `run_command` (§6.7), approvals + audit
-      (§6.12), adversarial isolation tests before enabling.  Shell runs only
-      inside `bwrap` (private tmpfs, no network, cleared env, rlimits);
-      high-risk actions surface an in-UI Approve/Deny prompt; capability is
-      probed once at startup and reported via `/sandbox`.
-- [x] **Step 4 — File modification (Phase 4)**: `write_file`/`edit_file`/
-      `apply_patch` (§6.6), atomic writes (temp file + `os.replace`, mode
-      preserved), strict workspace path authorization, all-or-nothing
-      unified-diff application, and diff previews in the approval prompt
-      (medium risk → Approve/Deny in ask mode).
-- [x] **Step 5 — Skills + prompts (Phase 5)**: TOML skill manifests
-      (`SKILL.toml`, strict schema), metadata-only discovery with root
-      precedence, lexical ranking (§6.11), on-demand bounded loading, and
-      composition of selected-skill instructions into the system prompt
-      (§6.4/§10); `/skills` command + status-line indicator.  Skills never
-      enable tools or change policy.
-- [x] **Step 6 — Browser + HTTP (Phase 6)**: restricted `http_request`
-      (§6.10) with a streaming, RAM-bounded client and SSRF/redirect
-      destination filtering, plus a lazy isolated browser worker
-      (§6.9) that fails closed without an engine.  Both groups are gated
-      by `[tools].http`/`[tools].browser` (off by default).
-- [x] **Step 7 — Memory + polish (Phase 7)**: user-managed notes with
-      SQLite FTS5 (lexical fallback) and bounded, untrusted retrieval into
-      the system prompt (§6.14), budget-aware context compaction (§8),
-      session rename/list/delete + `/notes` UI commands, status-line note
-      counter, and measured performance smoke tests (§15).
-- [x] **Acceptance pass (post-Phase 7)**: live-server verification
-      (§15 performance measured against a running Basalt), disconnect
-      recovery tests (§15 "recover from server disconnects"), disabled
-      skills filtered from auto-select, and a §17/§18 audit recorded in
-      HANDOVER.md §6g.
+## Skills
 
-## Documented deviations from the spec layout
+A skill is a declarative instruction bundle, never executable code. Each lives
+in `<root>/<name>/SKILL.toml`:
 
-- `errors.py` at the project root holds the shared typed-error hierarchy
-  (§13); the spec lists no module for them.
-- Spec §5 contracts live in area modules: `ChatMessage`/model events in
-  `model/schemas.py`, `ToolCall`/`ToolResult`/`ToolSpec` in
-  `tools/protocol.py`, `AgentConfig`/`AgentState` in `agent/state.py`
-  ("small modules may be consolidated", §3).
-- `AgentConfig` gains optional fields with spec §8 defaults
-  (`max_aggregate_tool_output_chars`, `max_repeated_identical_calls`,
-  `approval_timeout_seconds`) plus `max_memory_context_tokens` (step 7,
-  §6.14 retrieval budget, default 1000); §5 field order and semantics are
-  unchanged.
-- `[permissions].approval_mode` is authoritative and synced into
-  `AgentConfig.approval_mode` at load time.
-- Spec §6.13 lists session-store free functions; they are implemented as
-  methods on `SessionStore` (injected `Database`) to avoid global mutable
-  state (spec §17).
-- Spec §6.3 signatures for `run_agent`/`execute_tool_calls` are extended
-  with optional keyword parameters (`emit`, `policy`, `workspace`,
-  `context`, `timeout_seconds`, `sandbox_config`, `skill_roots`,
-  `skill_auto_select`, `tools_config`, `memory_store`) so the loop can stream UI events,
-  receive the permission policy and authorized root, bound tool execution,
-  resolve skills, gate network tools, and retrieve user notes; positional
-  spec parameters are unchanged.
-- The permission policy and the interactive approval prompt are implemented
-  (Step 3): high-risk actions show an in-UI Approve/Deny prompt, every
-  decision is audited, and approval binds to the exact displayed action +
-  arguments.  With no handler wired (e.g. headless runs) approval fails
-  closed with `approval_denied` rather than executing.
-- `ToolActivityMsg.status` gains an `awaiting_approval` value (spec §6.3
-  lists `tool_call/running/completed/failed`) so a pending approval renders
-  distinctly in the chat.
-- The permission audit log is configured at startup to
-  `<data_dir>/audit.log` (spec §6.12, redacted).  Interactive command
-  sessions exist but are disabled by default and not exposed as model tools.
-  Long argument values (file content, patch text) are truncated so records
-  stay minimal.
-- `Tool` gains an **optional** `preview_change()` hook (step 4; a documented
-  extension to the §5 protocol whose default returns no preview).  The
-  agent loop uses it to attach a bounded, display-only diff to the approval
-  request (`ApprovalRequest.preview`); a failed preview never blocks
-  approval, and approval still binds to the exact arguments.
-- `apply_patch` support is deliberately narrow: LF text only (CRLF is
-  rejected), file creation (`--- /dev/null`) and modification; renames and
-  deletions are rejected, absolute/traversal/symlink-escape targets are
-  rejected, and the whole patch is validated and applied in memory before
-  anything is written (all-or-nothing).
-- Skills (step 5) are instruction bundles, never executable plugins:
-  `SKILL.toml` uses a strict schema (unknown fields, traversal in
-  `entry_instruction`, and malformed tool references are rejected);
-  discovery reads metadata only; instruction loading is size-bounded and
-  root-contained (symlink escapes rejected).  A skill's `tools` list is
-  advisory display metadata — loading a skill never enables tools or
-  changes permission policy.  Root precedence: earlier `[skills].roots`
-  entries win on name collisions.  `[skills].auto_select` picks at most 3
-  lexical matches per turn; explicit `/skills` selection always wins.
-  Selection is per app session (in-memory).
-- Network tools (step 6) are RAM-first and fail closed.  `http_request`
-  streams responses in fixed chunks and stops at a hard byte cap (the full
-  body is never buffered), follows at most a bounded number of redirects,
-  and re-validates the destination on **every** hop.  Only `GET`/`HEAD`/
-  `POST` are allowed; sensitive request headers (`Authorization`, `Cookie`,
-  …) are rejected.  A shared, bounded-pool `httpx.AsyncClient` and the
-  browser worker are cached on the per-turn `ToolContext` and released at
-  turn end, so no connection pool or browser process lingers between turns.
-- SSRF policy (§6.9/§6.10, §17 rule 12) allows `http`/`https` to **public**
-  destinations only: loopback, private (RFC1918/ULA), link-local (incl. the
-  cloud-metadata range), CGNAT, multicast, and reserved ranges are blocked;
-  hostnames with any non-public resolved record are rejected outright.
-  DNS-rebinding at connect time is a documented residual risk (per-hop
-  revalidation shrinks the window; full pinning is future work).
-- The browser worker (step 6) is lazy and isolated: it launches only when a
-  browser tool is first used in a turn, uses a fresh headless context (never
-  the user's profile or unrelated processes), and fails closed with
-  `browser_unavailable` when no engine (Playwright) is installed — nothing
-  falls back to the host.  Browser actions are high risk and route through
-  the approval prompt in `ask` mode.
-- Memory notes (step 7) are **app-level, user-managed** state: they are
-  created/edited/deleted through `/notes` (never by the model), stored in
-  the application SQLite database (migration 2), and retrieved per agent
-  turn only when `[tools].memory` is on.  Retrieved snippets are bounded
-  by `max_memory_context_tokens` and composed into the system prompt as
-  labelled-untrusted user content — never as policy.  Spec §6.14 lists
-  free functions; they are methods on `MemoryStore` (injected `Database`)
-  plus `memory/retrieval.py` helpers, for the same no-global-state reason
-  as `SessionStore`.
-- Search uses **FTS5 external-content tables** with sync triggers when the
-  SQLite build supports FTS5, and a bounded lexical `LIKE` fallback
-  otherwise; FTS query terms are quoted (no syntax injection) and
-  OR-joined with bm25 ranking.  An empty query retrieves nothing — memory
-  is never dumped wholesale into a prompt.
-- Context compaction (step 7) projects the session history through
-  `compact_history` **for the model request only**: the canonical session
-  in the store is never truncated.  Drops happen from the front in whole
-  groups (an assistant tool-call message is never separated from its tool
-  results), the trailing 8-message window is always kept, and a marker
-  system message records how much was omitted.  Compaction is opt-in via
-  `AgentConfig.max_context_tokens` (default `None` = off).
-- Performance targets are **measured, not claimed** (§15): startup RSS,
-  tool latency, and per-turn resource release are asserted with generous
-  ceilings in `tests/integration/test_performance.py`; the measured
-  numbers are recorded in HANDOVER.md.
-
-## Development
-
-```sh
-uv venv .venv --system-site-packages   # offline: reuses system textual/rich/httpx/pytest
-.venv/bin/python main.py               # run the chat TUI
-.venv/bin/python -m pytest             # run tests (offline; no server needed)
+```toml
+name = "code-review"
+version = "1.0.0"
+description = "Review code changes for bugs, clarity, and security issues."
+entry_instruction = "instructions.md"   # relative path inside the skill dir
+tools = ["read_file", "search_files"]   # advisory metadata only
+tags = ["code", "review", "quality"]
+enabled = true
 ```
 
-Async tests use the already-installed `anyio` pytest plugin (no network
-needed for `pytest-asyncio`).  A regular `uv pip install -e ".[dev]"`
-works once a PyPI mirror is reachable.
+- Discovery reads metadata only; instruction loading is size-bounded and
+  root-contained (symlink/traversal escapes rejected).
+- A skill's `tools` list is **suggestions** — loading a skill never enables
+  tools or changes policy.
+- Manage selection with `/skills`; with `[skills].auto_select` on, up to 3
+  lexical matches are chosen per turn (explicit `/skills` selection wins).
+- Keep skill roots **outside** every workspace root, or workspace writes could
+  plant/alter skills (the loader warns if a root is inside a workspace).
 
-Live-server tests (opt-in, skipped by default):
+A sample skill ships in `./skills/code-review`.
+
+## Notes (memory)
+
+Notes are **user-managed** memory snippets, created/edited/deleted via
+`/notes` (never by the model), stored in the app SQLite database (FTS5, with a
+bounded lexical fallback). When `[tools].memory` is on, relevant notes are
+retrieved per agent turn, bounded by `max_memory_context_tokens`, and injected
+as **labelled-untrusted user content** — never as system policy, and never
+able to override the safety policy. An empty query retrieves nothing.
+
+## Where things live
+
+| Path | Contents |
+|---|---|
+| `./config/settings.toml` | configuration |
+| `~/.local/share/local-agent/local-agent.db` | sessions, notes (SQLite) |
+| `~/.local/share/local-agent/audit.log` | redacted permission audit (rotated) |
+| `~/.local/share/local-agent/skills/` | default skill root |
+| `~/Agents/workspace/` | default workspace root |
+
+Override the data directory with `LOCAL_AGENT_DATA_DIR`.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `Sandbox unavailable: terminal commands are disabled` | `bwrap` missing or `[sandbox].enabled = false`. Install bubblewrap or re-enable. The tool fails closed — nothing runs on the host. |
+| `browser_unavailable` | Playwright/Chromium not installed. `browser` is off by default anyway. |
+| `http`/`browser` tools missing | `[tools].http` / `[tools].browser` are `false`. Set them to `true`. |
+| Startup warning about a skill root | The root doesn't exist yet; skills just won't be discovered there. |
+| Warning: skill root inside workspace | Move the root outside `[workspace].allowed_roots` (skill-injection risk). |
+| Warning: `default root is not listed in allowed_roots` | Add `default_root` to `allowed_roots`. |
+| Config error on launch | Fix the reported TOML/type problem; structural issues are fatal, range issues are listed together. |
+| Model connection errors | Check `[model].base_url` points at a running OpenAI-compatible server. |
+
+## Development & tests
+
+```sh
+.venv/bin/python main.py               # run the TUI
+.venv/bin/python -m pytest             # offline suite (no server needed)
+```
+
+Async tests use the installed `anyio` pytest plugin. A regular
+`pip install -e ".[dev]"` works once a package index is reachable.
+
+Live-server tests are opt-in and skipped by default:
 
 ```sh
 LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:800 \
     .venv/bin/python -m pytest tests/integration/test_basalt_live.py
 ```
 
-Environment overrides: `LOCAL_AGENT_BASE_URL` (legacy `BCHAT_URL`),
-`LOCAL_AGENT_WORKSPACE` (workspace root), `LOCAL_AGENT_DATA_DIR`.
-(`LOCAL_AGENT_MODEL` is only read by the opt-in live tests.)
+`local_agent_all_in_one.py` is a generated, concatenated review copy of the
+tree (not importable); regenerate it with the project's generator if you need
+it in sync.
+
+## Security model
+
+- **Fail closed everywhere** — missing sandbox, disabled tool group, or an
+  unwired approval handler disables the capability; it never falls back to the
+  host or to silent execution.
+- **Workspace confinement** — file tools resolve paths against
+  `[workspace].allowed_roots`; traversal, symlink escape and absolute-target
+  patches are rejected. Writes are atomic (temp file + `os.replace`).
+- **SSRF-guarded network** — `http`/`browser` reach **public** destinations
+  only; loopback, private, link-local (incl. cloud metadata), CGNAT,
+  multicast and reserved ranges are blocked, and the destination is
+  re-validated on every redirect hop.
+- **Untrusted content is delimited** — tool output, skills and notes are
+  wrapped in defanged markers so the model treats them as data, not policy.
+- **Secrets are scrubbed** — high-precision credential shapes are redacted
+  from tool output and audit records before persistence or model context.
+- **Approval binds to state** — a risky call is bound to the file fingerprint
+  shown at preview time; drift after approval fails the call.
+
+See [`HANDOVER.md`](HANDOVER.md) for the build log, measured performance
+numbers, and the recorded deviations from the spec.
