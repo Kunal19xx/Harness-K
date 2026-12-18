@@ -273,6 +273,26 @@ class TestRunAgent:
         assert result.tool_calls == 2  # two allowed, third refused
 
     @pytest.mark.anyio
+    async def test_aggregate_limit_reports_concrete_numbers(self, monkeypatch, workspace):
+        # Review #11: hitting the aggregate tool-output budget reports the
+        # concrete counts instead of a bare message.
+        install_fake_stream(
+            monkeypatch, [tool_call_events("read_file", {"path": "README.md"})]
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(max_steps=10, max_aggregate_tool_output_chars=1),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "failed"
+        assert "aggregate tool output limit reached" in (result.error or "")
+        assert ">" in (result.error or "")  # reports "N > limit characters"
+
+    @pytest.mark.anyio
     async def test_stop_after_tool_call_closes_orphan_group(self, monkeypatch, workspace):
         """Review #9/#10: stopping after the assistant requested a tool call
         but before results were appended must not leave an unanswered
@@ -630,6 +650,40 @@ class TestExecuteToolCalls:
         assert not results[0].ok
         assert results[0].error_code == "tool_error"
         assert "secret internal detail" not in results[0].content
+
+    @pytest.mark.anyio
+    async def test_central_output_cap_bounds_tool_results(self, workspace):
+        # Review #30: max_output_chars is enforced centrally in
+        # execute_tool_calls, so even a tool without its own cap is bounded.
+        class Big(Tool):
+            def spec(self):
+                return ToolSpec(
+                    name="big_read",
+                    description="Returns a lot of text.",
+                    parameters={"type": "object", "properties": {}},
+                    risk="low",
+                    group="filesystem",
+                    parallel_safe=True,
+                )
+
+            async def execute(self, arguments, context):
+                return ToolResult(tool_call_id="", name="big_read", content="x" * 5000, ok=True)
+
+        registry = self._registry()
+        register_tool(registry, Big())
+        policy = PermissionPolicy(known_tools=frozenset(registry.names()))
+        context = ToolContext(session_id="s", workspace=workspace)
+        context.extra["max_output_chars"] = 100
+        results = await execute_tool_calls(
+            [ToolCall("c1", "big_read", {})],
+            registry,
+            policy,
+            context=context,
+        )
+        assert len(results) == 1
+        assert results[0].content.startswith("x" * 100)
+        assert "[truncated: tool output exceeded 100 characters]" in results[0].content
+        assert len(results[0].content) < 5000
 
 class TestStep4FileModification:
     """Spec §6.6/§16 Phase 4: full turns that modify files through the

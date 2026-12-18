@@ -212,6 +212,26 @@ def _policy_from_config(config: AgentConfig, registry: ToolRegistry) -> Permissi
     )
 
 
+def _cap_tool_results(results: list[ToolResult], context: ToolContext) -> list[ToolResult]:
+    """Apply the central per-result output cap (review #30).
+
+    ``max_tool_output_chars`` is only honoured by the terminal and http
+    tools today; this bounds every tool result here so read_file/list/search
+    and any future tool are limited too.  Results a tool already truncated
+    below the cap are left untouched.
+    """
+    max_chars = int(context.extra.get("max_output_chars") or 0)
+    if max_chars <= 0:
+        return results
+    for result in results:
+        if len(result.content) > max_chars:
+            result.content = (
+                result.content[:max_chars]
+                + f"\n\n[truncated: tool output exceeded {max_chars} characters]"
+            )
+    return results
+
+
 async def execute_tool_calls(
     calls: Sequence[ToolCall],
     registry: ToolRegistry,
@@ -323,7 +343,7 @@ async def execute_tool_calls(
         executable.append((index, call, tool, exec_args))
 
     if not executable:
-        return [r for r in results if r is not None]
+        return _cap_tool_results([r for r in results if r is not None], context)
 
     async def run_one(index: int, call: ToolCall, tool, exec_args: dict) -> None:
         if emit is not None:
@@ -371,7 +391,7 @@ async def execute_tool_calls(
         for item in executable:
             await run_one(*item)
 
-    return [r for r in results if r is not None]
+    return _cap_tool_results([r for r in results if r is not None], context)
 
 
 async def _execute_with_retry(call, tool, exec_args, context, timeout_seconds) -> ToolResult:
@@ -856,13 +876,18 @@ async def _run_turn(
             aggregate_chars += len(result.content)
 
         if aggregate_chars > config.max_aggregate_tool_output_chars:
+            # Review #11: report the concrete numbers so the user knows the
+            # budget that was hit.  The turn's tool results stay in the
+            # session; a summarize-then-answer retry is a larger follow-up.
+            limit = config.max_aggregate_tool_output_chars
+            detail = f"aggregate tool output limit reached ({aggregate_chars} > {limit} characters)"
             state.status = STATUS_FAILED
-            state.last_error = "aggregate tool output limit reached"
+            state.last_error = detail
             return AgentResult(
                 run_id=state.run_id,
                 session_id=session.id,
                 status=STATUS_FAILED,
                 steps=state.step,
                 tool_calls=state.tool_calls,
-                error="aggregate tool output limit reached",
+                error=detail,
             )
