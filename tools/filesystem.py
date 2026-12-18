@@ -2,7 +2,8 @@
 
 All paths resolve within the authorized workspace root handed to the tool
 via :class:`~tools.protocol.ToolContext`.  Symlink escapes and traversal
-are rejected.  Write/edit/patch tools land in step 4.
+are rejected.  The write/edit/patch tools live in :mod:`tools.editing`
+(step 4) and share :func:`resolve_authorized_path` below.
 
 Output is bounded and treated as untrusted: the agent loop delimits it as
 tool output in later model messages.

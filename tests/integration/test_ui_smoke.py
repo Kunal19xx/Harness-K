@@ -322,3 +322,77 @@ async def test_agent_command_requires_approval_and_deny_blocks(tmp_path, monkeyp
         )
         tool_msgs = [m for m in session.messages if m.role == "tool"]
         assert tool_msgs and "approval denied" in tool_msgs[0].content
+
+@pytest.mark.anyio
+async def test_write_file_approval_shows_diff_and_approve_writes(tmp_path, monkeypatch):
+    """Step 4: a write_file approval must render the diff preview in the
+    prompt; approving writes the file (spec §6.6/§6.12, Phase 4)."""
+    import agent.loop as loop_mod
+    from ui.chat import ApprovalPrompt
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    calls = {"n": 0}
+
+    async def fake(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            yield ModelEvent(
+                kind=ModelEventKind.TOOL_CALL_DELTA,
+                delta=ToolCallDelta(
+                    index=0,
+                    call_id="c1",
+                    name="write_file",
+                    arguments_fragment='{"path": "out.txt", "content": "hello from agent\\n"}',
+                ),
+            )
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="tool_calls")
+        else:
+            yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="written")
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    host.services.config.workspace.default_root = ws
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+
+        prompt.text = "/agent"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert "write_file" in app._enabled_tool_names()
+
+        prompt.text = "write out.txt"
+        prompt.post_message(Prompt.Submit())
+        approval_widget = None
+        for _ in range(200):
+            widgets = list(app.query(ApprovalPrompt))
+            if widgets:
+                approval_widget = widgets[0]
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        assert approval_widget is not None, "approval prompt was not shown"
+        # The diff preview renders in the prompt, derived from the exact args.
+        preview = app.query_one("#approval-preview")
+        assert "+hello from agent" in str(preview.render())
+        assert "write_file" in approval_widget.request.describe()
+
+        await pilot.click("#approval-approve")
+        for _ in range(400):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        assert (ws / "out.txt").read_text() == "hello from agent\n"
+        assistants = list(app.query(AssistantMsg))
+        assert assistants and assistants[-1].answer == "written"

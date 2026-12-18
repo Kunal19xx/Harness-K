@@ -29,8 +29,11 @@ capability is enabled (spec §16, §17).
       inside `bwrap` (private tmpfs, no network, cleared env, rlimits);
       high-risk actions surface an in-UI Approve/Deny prompt; capability is
       probed once at startup and reported via `/sandbox`.
-- [ ] **Step 4 — File modification (Phase 4)**: `write_file`/`edit_file`/
-      `apply_patch`, atomic writes, diff approval.
+- [x] **Step 4 — File modification (Phase 4)**: `write_file`/`edit_file`/
+      `apply_patch` (§6.6), atomic writes (temp file + `os.replace`, mode
+      preserved), strict workspace path authorization, all-or-nothing
+      unified-diff application, and diff previews in the approval prompt
+      (medium risk → Approve/Deny in ask mode).
 - [ ] **Step 5 — Skills + prompts (Phase 5)**: TOML manifests, on-demand
       loading, ranking (§6.11), prompt composition (§6.4/§10).
 - [ ] **Step 6 — Browser + HTTP (Phase 6)**: lazy browser worker, SSRF/
@@ -70,6 +73,18 @@ capability is enabled (spec §16, §17).
 - The permission audit log is configured at startup to
   `<data_dir>/audit.log` (spec §6.12, redacted).  Interactive command
   sessions exist but are disabled by default and not exposed as model tools.
+  Long argument values (file content, patch text) are truncated so records
+  stay minimal.
+- `Tool` gains an **optional** `preview_change()` hook (step 4; a documented
+  extension to the §5 protocol whose default returns no preview).  The
+  agent loop uses it to attach a bounded, display-only diff to the approval
+  request (`ApprovalRequest.preview`); a failed preview never blocks
+  approval, and approval still binds to the exact arguments.
+- `apply_patch` support is deliberately narrow: LF text only (CRLF is
+  rejected), file creation (`--- /dev/null`) and modification; renames and
+  deletions are rejected, absolute/traversal/symlink-escape targets are
+  rejected, and the whole patch is validated and applied in memory before
+  anything is written (all-or-nothing).
 
 ## Development
 

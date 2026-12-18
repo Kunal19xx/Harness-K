@@ -144,3 +144,21 @@ class TestAuditLog:
         configure_audit_log(None)
         record_audit_event(ToolAction("read_file", {}, "low"), PermissionDecision(DECISION_ALLOW, "x"))
         assert list(tmp_path.iterdir()) == []
+
+    def test_long_values_truncated(self, tmp_path):
+        """Step 4: write/patch arguments carry full file content; audit
+        records stay minimal by truncating long string values."""
+        log = tmp_path / "audit.jsonl"
+        configure_audit_log(log)
+        try:
+            big = "x" * 5000
+            record_audit_event(
+                ToolAction("write_file", {"path": "a.txt", "content": big}, "medium"),
+                PermissionDecision(DECISION_ASK, "needs approval"),
+            )
+            record = json.loads(log.read_text().strip())
+            recorded = record["arguments"]["content"]
+            assert "truncated" in recorded
+            assert len(recorded) < 5000
+        finally:
+            configure_audit_log(None)

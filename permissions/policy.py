@@ -24,6 +24,9 @@ DECISION_DENY = "deny"
 
 # Keys whose values are redacted in audit records.
 _SECRET_KEY_MARKERS = ("token", "password", "cookie", "authorization", "secret", "api_key", "apikey")
+# Long argument values (file content, patch text) are truncated so audit
+# records stay minimal (spec §6.12).
+_AUDIT_MAX_VALUE_CHARS = 2_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,12 +72,14 @@ class PermissionPolicy:
 
 
 def _normalize_arguments(arguments: Mapping[str, object]) -> dict:
-    """Redact secret-like values for auditing."""
+    """Redact secret-like values and truncate long values for auditing."""
     out: dict = {}
     for key, value in arguments.items():
         lowered = str(key).lower()
         if any(marker in lowered for marker in _SECRET_KEY_MARKERS):
             out[key] = "<redacted>"
+        elif isinstance(value, str) and len(value) > _AUDIT_MAX_VALUE_CHARS:
+            out[key] = value[:_AUDIT_MAX_VALUE_CHARS] + f"... [truncated; {len(value)} chars total]"
         else:
             out[key] = value
     return out

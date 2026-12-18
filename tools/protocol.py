@@ -107,3 +107,17 @@ class Tool(abc.ABC):
     @abc.abstractmethod
     async def execute(self, arguments: Mapping[str, object], context: ToolContext) -> ToolResult:
         """Validate arguments and execute, returning a bounded result."""
+
+    async def preview_change(
+        self, arguments: Mapping[str, object], context: ToolContext
+    ) -> str | None:
+        """Optional hook (step 4, documented extension to the §5 protocol).
+
+        Return a bounded, human-readable preview of what this call would
+        change (e.g. a unified diff) for the approval prompt.  Must not
+        mutate state, execute anything, or raise for expected failures;
+        the agent loop treats a missing or failed preview as "show the raw
+        arguments" and never blocks approval on it.  The default is no
+        preview.
+        """
+        return None

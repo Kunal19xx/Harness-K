@@ -31,13 +31,20 @@ ApprovalHandler = Callable[["ApprovalRequest"], Awaitable["ApprovalResult"]]
 
 @dataclass(slots=True)
 class ApprovalRequest:
-    """One action presented for approval, with its exact arguments."""
+    """One action presented for approval, with its exact arguments.
+
+    ``preview`` (step 4) optionally carries a bounded, human-readable
+    rendering of the expected change — e.g. the unified diff for a file
+    modification — derived from the exact arguments.  It is display-only;
+    the approval still binds to ``arguments``.
+    """
 
     request_id: str
     tool_name: str
     arguments: dict
     reason: str
     risk: str
+    preview: str | None = None
     created_at: float = field(default_factory=time.time)
 
     def describe(self) -> str:
@@ -80,13 +87,15 @@ async def request_approval(
     reason: str,
     timeout_seconds: float = 120.0,
     cancel_event: asyncio.Event | None = None,
+    preview: str | None = None,
 ) -> ApprovalResult:
     """Present ``action`` for approval and await an explicit decision.
 
     ``cancel_event`` is a documented extension to the spec §6.12 signature:
     if the surrounding agent run is cancelled while approval is pending, the
     request is denied rather than blocking until the timeout.  Timeout means
-    denial; a missing handler fails closed.
+    denial; a missing handler fails closed.  ``preview`` (step 4) is an
+    optional display-only rendering of the expected change (e.g. a diff).
     """
     handler = _handler
     if handler is None:
@@ -100,6 +109,7 @@ async def request_approval(
         arguments=dict(action.arguments),
         reason=reason,
         risk=action.risk,
+        preview=preview,
     )
 
     async def _call() -> ApprovalResult:

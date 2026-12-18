@@ -595,3 +595,159 @@ class TestExecuteToolCalls:
         assert not results[0].ok
         assert results[0].error_code == "tool_error"
         assert "secret internal detail" not in results[0].content
+
+class TestStep4FileModification:
+    """Spec §6.6/§16 Phase 4: full turns that modify files through the
+    approval flow — the prompt carries a diff preview, approval writes,
+    denial leaves the workspace untouched."""
+
+    EDIT_TOOLS = ["read_file", "list_directory", "search_files", "write_file", "edit_file", "apply_patch"]
+
+    @pytest.mark.anyio
+    async def test_write_file_approval_with_diff_preview(self, monkeypatch, workspace):
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events(
+                    "write_file",
+                    {"path": "notes.txt", "content": "created by the agent\n"},
+                ),
+                content_events("done"),
+            ],
+        )
+        session = make_session()
+        emitted = []
+        captured = {}
+
+        async def handler(request):
+            captured["request"] = request
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(handler)
+        try:
+            result = await run_agent(
+                session,
+                "write notes",
+                make_config(enabled_tools=self.EDIT_TOOLS),
+                emitted.append,
+                asyncio.Event(),
+                workspace=workspace,
+            )
+        finally:
+            set_approval_handler(None)
+        assert result.status == "completed"
+        assert (workspace / "notes.txt").read_text() == "created by the agent\n"
+        # The approval request carried the exact action and a diff preview.
+        request = captured["request"]
+        assert request.tool_name == "write_file"
+        assert request.arguments["path"] == "notes.txt"
+        assert request.preview is not None
+        assert "+created by the agent" in request.preview
+        # The UI saw the pending-approval status before execution.
+        activities = [e for e in emitted if isinstance(e, ToolActivity)]
+        assert any(a.status == "awaiting_approval" for a in activities)
+        # The tool result message reports success.
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is True
+
+    @pytest.mark.anyio
+    async def test_denied_write_leaves_workspace_untouched(self, monkeypatch, workspace):
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events(
+                    "write_file", {"path": "denied.txt", "content": "nope"}
+                ),
+                content_events("understood"),
+            ],
+        )
+        session = make_session()
+
+        async def handler(request):
+            return ApprovalResult(approved=False, reason="denied by user")
+
+        set_approval_handler(handler)
+        try:
+            result = await run_agent(
+                session,
+                "write",
+                make_config(enabled_tools=self.EDIT_TOOLS),
+                lambda e: None,
+                asyncio.Event(),
+                workspace=workspace,
+            )
+        finally:
+            set_approval_handler(None)
+        assert result.status == "completed"
+        assert not (workspace / "denied.txt").exists()
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is False
+        assert tool_msg.metadata["error_code"] == "approval_denied"
+
+    @pytest.mark.anyio
+    async def test_edit_file_turn(self, monkeypatch, workspace):
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events(
+                    "edit_file",
+                    {"path": "code.py", "old_text": "x = 1", "new_text": "x = 2"},
+                ),
+                content_events("edited"),
+            ],
+        )
+        session = make_session()
+        captured = {}
+
+        async def handler(request):
+            captured["request"] = request
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(handler)
+        try:
+            result = await run_agent(
+                session,
+                "bump",
+                make_config(enabled_tools=self.EDIT_TOOLS),
+                lambda e: None,
+                asyncio.Event(),
+                workspace=workspace,
+            )
+        finally:
+            set_approval_handler(None)
+        assert result.status == "completed"
+        assert (workspace / "code.py").read_text() == "x = 2\n"
+        assert captured["request"].preview is not None
+        assert "-x = 1" in captured["request"].preview
+
+    @pytest.mark.anyio
+    async def test_auto_mode_edit_without_prompt(self, monkeypatch, workspace):
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events(
+                    "edit_file",
+                    {"path": "code.py", "old_text": "x = 1", "new_text": "x = 3"},
+                ),
+                content_events("edited"),
+            ],
+        )
+        session = make_session()
+
+        async def handler(request):  # pragma: no cover - must not be called
+            raise AssertionError("auto mode must not prompt")
+
+        set_approval_handler(handler)
+        try:
+            result = await run_agent(
+                session,
+                "bump",
+                make_config(enabled_tools=self.EDIT_TOOLS, approval_mode="auto"),
+                lambda e: None,
+                asyncio.Event(),
+                workspace=workspace,
+            )
+        finally:
+            set_approval_handler(None)
+        assert result.status == "completed"
+        assert (workspace / "code.py").read_text() == "x = 3\n"

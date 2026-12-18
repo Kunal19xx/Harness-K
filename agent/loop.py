@@ -59,6 +59,7 @@ from permissions.policy import (
     record_audit_event,
 )
 from storage.sessions import Session
+from tools.editing import default_editing_tools
 from tools.filesystem import default_filesystem_tools
 from tools.protocol import ToolCall, ToolContext, ToolResult
 from tools.registry import (
@@ -102,18 +103,23 @@ class AgentStep:
 
 
 def default_registry() -> ToolRegistry:
-    """Registry with the read-only filesystem tools (step 2) and the
-    sandboxed terminal tool (step 3).
+    """Registry with the read-only filesystem tools (step 2), the
+    sandboxed terminal tool (step 3), and the file modification tools
+    (step 4).
 
     Registering a tool makes it *available*; whether the model actually sees
     it is decided by ``config.enabled_tools`` (derived from the ``[tools]``
     config in the UI).  ``run_command`` fails closed when the sandbox is
-    unavailable, so registering it is safe.
+    unavailable, so registering it is safe.  The editing tools are medium
+    risk: the permission policy routes them through approval in ``ask``
+    mode, and each exposes a diff ``preview_change`` for the prompt.
     """
     registry = ToolRegistry()
     for tool in default_filesystem_tools():
         register_tool(registry, tool)
     for tool in default_terminal_tools():
+        register_tool(registry, tool)
+    for tool in default_editing_tools():
         register_tool(registry, tool)
     return registry
 
@@ -243,6 +249,14 @@ async def execute_tool_calls(
             # decision (spec §6.12).  Timeout or denial fails the call; only
             # an explicit approval proceeds.  Approval is per-action and is
             # never inferred from unrelated previous actions.
+            # Step 4: tools may supply a bounded diff preview (display-only,
+            # derived from the exact arguments); a failed preview never
+            # blocks the approval.
+            preview_text: str | None = None
+            try:
+                preview_text = await tool.preview_change(validated.arguments, context)
+            except Exception:  # noqa: BLE001 — preview is best-effort
+                preview_text = None
             if emit is not None:
                 emit(
                     ToolActivity(
@@ -254,6 +268,7 @@ async def execute_tool_calls(
                 decision.reason,
                 approval_timeout_seconds,
                 cancel_event=context.cancel_event,
+                preview=preview_text,
             )
             if approval.approved:
                 record_audit_event(action, PermissionDecision(DECISION_ALLOW, "approved by user"))

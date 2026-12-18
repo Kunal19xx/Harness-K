@@ -155,3 +155,47 @@ async def test_live_agent_run_command(configured_base_url, tmp_path):
     assert result.status == "completed", result.error
     assert result.tool_calls >= 1, "model did not use the run_command tool"
     assert "sandbox-marker-777" in (result.content or "")
+
+@pytest.mark.anyio
+async def test_live_agent_write_file(configured_base_url, tmp_path):
+    """Full agent turn with file modification: the model writes a file via
+    ``write_file`` (approval_mode='auto' for the headless run) and the
+    content lands atomically in the workspace (spec §6.6, Phase 4)."""
+    import asyncio
+    import time
+
+    from agent.loop import run_agent
+    from agent.state import AgentConfig
+    from model.client import list_models
+    from storage.sessions import Session
+
+    models = await list_models(timeout=5.0)
+    session = Session(
+        id="live-write",
+        title=None,
+        created_at=time.time(),
+        updated_at=time.time(),
+        model=models[0].id,
+        system_prompt_id=None,
+        settings_json="{}",
+    )
+    config = AgentConfig(
+        max_steps=4,
+        max_tool_calls=6,
+        approval_mode="auto",
+        enabled_tools=["read_file", "list_directory", "search_files", "write_file"],
+    )
+    result = await run_agent(
+        session,
+        "Use the write_file tool to create a file named live-out.txt in the "
+        "workspace containing exactly the line: write-marker-999",
+        config,
+        lambda event: None,
+        asyncio.Event(),
+        workspace=tmp_path,
+    )
+    assert result.status == "completed", result.error
+    assert result.tool_calls >= 1, "model did not use the write_file tool"
+    out = tmp_path / "live-out.txt"
+    assert out.exists(), "write_file did not create the file"
+    assert "write-marker-999" in out.read_text()

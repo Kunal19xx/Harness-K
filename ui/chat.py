@@ -70,6 +70,11 @@ class ApprovalPrompt(Static):
         )
         if self.request.reason:
             yield Static(self.request.reason, id="approval-reason")
+        if self.request.preview:
+            # Step 4: display-only rendering of the expected change (e.g.
+            # the unified diff for a file modification).  Markup is off so
+            # diff text is shown verbatim.
+            yield Static(self.request.preview, id="approval-preview", markup=False)
         with Horizontal(id="approval-buttons"):
             yield Button("Approve", id="approval-approve", variant="success")
             yield Button("Deny", id="approval-deny", variant="error")
@@ -146,6 +151,7 @@ class ChatApp(App):
     ApprovalPrompt { margin: 1 0 0 2; padding: 1 2; height: auto; border: thick $warning; background: $boost; }
     ApprovalPrompt #approval-title { height: auto; }
     ApprovalPrompt #approval-reason { height: auto; color: $text-muted; }
+    ApprovalPrompt #approval-preview { height: auto; max-height: 16; overflow-y: auto; margin-top: 1; padding: 0 1; background: $panel; color: $text; }
     ApprovalPrompt #approval-buttons { height: auto; margin-top: 1; }
     ApprovalPrompt Button { margin-right: 2; }
     #status { height: 1; padding: 0 2; color: $text-muted; }
@@ -513,12 +519,21 @@ class ChatApp(App):
         """Tool names enabled for agent mode, from the [tools] config.
 
         The terminal tool is only listed when ``[tools].terminal`` is on and
-        the sandbox is available; otherwise it fails closed.  Browser/http/
-        memory groups register in later steps.
+        the sandbox is available; otherwise it fails closed.  The step-4
+        editing tools share the ``filesystem`` switch and route through the
+        approval prompt (diff shown) in ask mode.  Browser/http/memory
+        groups register in later steps.
         """
         names: list[str] = []
         if self.tools_cfg.filesystem:
-            names += ["read_file", "list_directory", "search_files"]
+            names += [
+                "read_file",
+                "list_directory",
+                "search_files",
+                "write_file",
+                "edit_file",
+                "apply_patch",
+            ]
         if self.tools_cfg.terminal:
             names.append("run_command")
         return names
