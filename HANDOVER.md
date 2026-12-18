@@ -1,16 +1,17 @@
 # Handover — local-agent harness
 
 Snapshot after the **acceptance pass**, the post-acceptance **docs + review
-artifacts** (`830587e`), and the in-progress **code-review backlog**
-(`CODE_REVIEW.md`; quick-win security fixes landed).  All §16 phases are
-built; read this first if you are picking the work up cold.
+artifacts** (`830587e`), and the **code-review backlog** (`CODE_REVIEW.md`;
+all suggested-order steps plus every no-design-discussion fix landed through
+`33fa6fd`).  All §16 phases are built; read this first if you are picking the
+work up cold.
 
 - **Spec:** `local_agent_harness_spec.md` (repo root). This is the source
   of truth; section numbers below (`§n`) refer to it.
 - **Repo:** `https://github.com/Kunal19xx/Harness-K.git`, branch `master`.
-- **Last commit:** `bf63a87` — "CODE_REVIEW: record security quick wins +
-  add Arguments & decisions section" (see §6i).
-- **Test status:** offline `515 passed, 10 skipped`; against a running
+- **Last commit:** `33fa6fd` — "Review fixes: test gaps (anyio pin, fuzz,
+  /load+/sessions, turn bounds)" (see §6i).
+- **Test status:** offline `664 passed, 10 skipped`; against a running
   Basalt server `8 passed, 2 skipped` (the 2 skips need outbound DNS,
   which this sandbox lacks; see "Running tests" below).
 
@@ -751,7 +752,7 @@ package folder alphabetically).  What a reviewer should know:
   throwaway generator was deliberately not committed.  If the file goes
   stale, regenerate it from the tree rather than hand-editing it.
 
-## 6i. Code-review backlog — progress (`8c4095c` … `bf63a87`)
+## 6i. Code-review backlog — progress (`8c4095c` … `33fa6fd`)
 
 The user-submitted review is captured verbatim in **`CODE_REVIEW.md`** (commit
 `be1f73c`), which is now the **backlog source of truth**: a status header
@@ -762,6 +763,24 @@ the **Optimizations** list restarts numbering at `#1`, so "Optimization #8"
 
 Commits landing review work (newest first):
 
+- `33fa6fd` — test gaps: `anyio_backend` pinned to asyncio, seeded fuzz for
+  `_parse_patch` + `validate_tool_arguments`, UI `/load`+`/sessions` with tool
+  messages, cross-turn structural bounds test.
+- `5b4c14b` — cancel-during-approval coherence (#5/#40) + policy quick wins
+  (#12 http-method risk, #22 embedded-secret scrubbing, #27
+  `ask_before_commands`, #42 registry cleanup).
+- `870f0d0` — suggested-order step 7 cleanup + quick wins (#41, #43, #44,
+  #45, #46, #47, #48, #36) + real bug: env overrides now applied **last** so
+  `LOCAL_AGENT_*` wins over `config/settings.toml`.
+- `fdb20c9` — suggested-order step 6: #31 compaction counts fixed prompt
+  overhead (system prompt + tool schemas + markers).
+- `86cb3ff` — suggested-order step 5: #20 approval binds to file state
+  (`state_fingerprint` hook; mismatch after approval → audited DENY).
+- `729b4eb` — agent loop: #30 central `_cap_tool_results`, #11 aggregate-limit
+  counts.
+- `5175515` — model layer: Bug #8 (`finish_reason == "length"` message), Bug #7
+  (SSE `stop_event` race), Optimizations #10 + #11.
+- `4ff66a6` — HANDOVER §6i documentation.
 - `bf63a87` — CODE_REVIEW: mark quick wins done + add Arguments & decisions.
 - `289b9a1` — **security quick wins** (#17, #21, #25), see §6i.1.
 - `be1f73c` — add `CODE_REVIEW.md` (verbatim review + status tracking).
@@ -793,7 +812,8 @@ Tier-1 (small, no ripple) security gaps, one test each (spec §17 rule 18):
   swaps the directory entry, leaving the shared inode and other hardlinks
   intact.
 
-Suite after these: **515 passed, 10 skipped** (was 510).
+Suite after these: **515 passed, 10 skipped** (was 510).  Suite after all
+review work through `33fa6fd`: **664 passed, 10 skipped**.
 
 ### 6i.2 Rejected review items (false positives)
 
@@ -805,22 +825,26 @@ Suite after these: **515 passed, 10 skipped** (was 510).
 
 ### 6i.3 Still open / next
 
-- **Suggested order:** step 5 = #20 (approval binds to args, not file state) +
-  #30 (central `max_tool_output_chars`); step 6 = #31 (compaction counts system
-  prompt + skills + notes + tool schemas); step 7 = #41/#43/#46 cleanup.
-- **Confirmed-real, unfixed:** Bug #8 (`finish_reason == "length"` is captured
-  in `model/client.py` but never consumed — a truncated stop is indistinguishable
-  from a normal one).
-- **Architectural security (need a design discussion first):** #13 (SSRF
-  DNS-rebinding → custom `httpx` transport pinning IP + SNI), #15 (run Chromium
-  under bwrap — the `"browser"` profile is dead code), #19 (`workspace-network`
-  egress control).
-- **Ripple-effect security:** #12 (`http_request` POST → high risk), #22
-  (regex secret scrubbing), #18 remainder (bwrap `--new-session`, `--cap-drop
-  ALL`, `--unshare-cgroup`, seccomp; silent `prlimit` skip).
+All suggested-order steps (1–7) and every item fixable without a design
+discussion are **done**.  Remaining work needs a focused design decision
+first (tiers recorded in `CODE_REVIEW.md` → "Arguments & decisions"):
+
+- **Ripple-effect:** #18 remainder (bwrap `--new-session`, `--cap-drop ALL`,
+  `--unshare-cgroup`, seccomp; silent `prlimit` skip, `rlimit_fsize is None`).
 - **Untrusted-content design:** #23 (delimiter-wrap tool output), #24 (move
-  notes/skills out of the `system` role).
-- **`local_agent_all_in_one.py` is stale** relative to `8c4095c`…`bf63a87`;
+  notes/skills out of the `system` role into labelled untrusted context).
+- **Architectural security:** #13 (SSRF DNS-rebinding → custom `httpx`
+  transport pinning IP + SNI), #15 (run Chromium under bwrap — the `"browser"`
+  profile is dead code), #19 (`workspace-network` egress control).
+- **Deferred by decision** (rationale in `CODE_REVIEW.md`): #28 session-scoped
+  approval grants (per-action-only is deliberate), #29 approval countdown,
+  #32 token-estimate calibration, #33 `ctx_total` from the model's real
+  context length, #34 model-connect retry/backoff, #37 parallel tool exec
+  (parallel-safe low-risk only, by design), #39 streaming tool-call args,
+  #49 non-text tool content.
+- **Optimizations #1–#7, #9:** not worth it without profiling evidence; the
+  RAM-first design already bounds the hot paths.
+- **`local_agent_all_in_one.py` is stale** relative to `8c4095c`…`33fa6fd`;
   regenerate from the tree (raw concatenation, generator kept out of repo)
   rather than hand-editing — see §6h.2.
 

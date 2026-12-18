@@ -10,9 +10,14 @@ argument bug) is distinct from "Bug #8" (`finish_reason == "length"`). Items are
 by category below to avoid collisions.
 
 - Saved: 2026-12-18
-- Progress so far: suggested-order **steps 1–4 complete** (commits `8c4095c`, `1676aca`, `21b03bb`)
-  plus the **security quick wins** (#17, #21, #25 — commit `289b9a1`).
-- Offline suite: **515 passed, 10 skipped** (10 skips are the `LOCAL_AGENT_LIVE=1`-gated tests).
+- Progress so far: suggested-order **steps 1–7 complete** plus the **security quick wins**
+  (#17, #21, #25 — commit `289b9a1`), the **model-layer and agent-loop fixes** (Bug #7, Bug #8,
+  Bug #11 aggregate message, Functional #30 — commits `5175515`, `729b4eb`), the **cleanup +
+  quick-wins batch** (#36, #41, #43–#48 — commit `870f0d0`), the **cancel-during-approval and
+  policy batch** (#5, #12, #22, #27, #40, #42 — commit `5b4c14b`) and the **test-gap batch**
+  (anyio pin, fuzz, `/load`+`/sessions`, turn bounds — commit `33fa6fd`).
+- Offline suite: **664 passed, 10 skipped** (10 skips are the `LOCAL_AGENT_LIVE=1`-gated tests;
+  outbound DNS is unavailable in this sandbox, so live-server runs need a networked host).
 
 ---
 
@@ -33,11 +38,37 @@ by category below to avoid collisions.
 | Security #21 — audit log hardening | owner-only `0600` + 5 MiB size cap + bounded rotation (`.1`–`.5`); writes stay best-effort | `289b9a1` |
 | Security #25 — skills-root workspace guard | `validate_config` warns when a skill root resolves inside a workspace root (skill-injection risk) | `289b9a1` |
 | Security #17 — atomic-write symlink guard | `lstat` before `os.replace` refuses a symlink target; hardlinks safe by design (documented) | `289b9a1` |
+| Bug #7 — SSE stop latency | `stop_event` raced against chunk arrival (no waiting for the next SSE line) | `5175515` |
+| Bug #8 — `finish_reason == "length"` | truncation reported as `"output limit reached: the response was truncated..."` instead of a bare protocol error | `5175515` |
+| Optimization #10 / #11 — SSE + pool | `Accept: text/event-stream` + `stream_options.include_usage`; `httpx.Limits(max_connections=2)` | `5175515` |
+| Bug #11 — aggregate-limit message | failure message carries the partial-output counts, not just the limit | `729b4eb` |
+| Functional #30 — central output cap | `_cap_tool_results` enforces `max_tool_output_chars` for every tool in `execute_tool_calls` | `729b4eb` |
+| Security #20 — approval binds to file state | `state_fingerprint` hook on write/edit/patch tools; mismatch after approval → audited DENY (`state_changed`) | `86cb3ff` |
+| Functional #31 — compaction counts overhead | system prompt + tool-schema chars + marker tokens reserved from the budget before compaction | `fdb20c9` |
+| Functional #41 — `bchat.py` dead code | moved to `legacy/` with a baseline docstring; UI title/export prefix renamed to `local-agent` | `870f0d0` |
+| Functional #43 — command-session stubs | removed (reported success without delivering input); reimplement on `supervise_process` if needed | `870f0d0` |
+| Functional #46 / #45 — sandbox config read | `[sandbox].enabled = false` disables the terminal tool (fail-closed, never host exec); notice severity from `require_bwrap`; `validate_config` warns on missing skill root + inconsistent sandbox config | `870f0d0` |
+| Functional #44 — single sandbox-probe path | startup probe (`Services.sandbox_check`) is the runtime source of truth; tool cache is headless-only fallback | `870f0d0` |
+| Functional #47 — shared-config mutation | `_agent_config` returns `dataclasses.replace(...)` instead of mutating | `870f0d0` |
+| Functional #48 — workspace env override | `LOCAL_AGENT_WORKSPACE`; **env overrides now applied last** so they win over every file layer (real bug found by the new test) | `870f0d0` |
+| Functional #36 — `/load` + `/new` during run | notify `Still generating. Esc to stop.` (consistent with `/submit`) | `870f0d0` |
+| Bug #5 / Functional #40 — cancel during approval | cancelling mid-tool-batch (incl. pending approval) closes the group with synthetic cancelled results; Esc/Ctrl+Q paths tested | `5b4c14b` |
+| Security #12 — http method risk | non-idempotent methods (POST/PUT/PATCH/DELETE) classify high; GET/HEAD stay medium | `5b4c14b` |
+| Security #22 — embedded-secret scrubbing | credential shapes (`sk-`, `ghp_`/`github_pat_`, `AKIA`, `xox*`, `Bearer`, key=value secrets) scrubbed from string values before truncation | `5b4c14b` |
+| Functional #27 — `ask_before_commands` wired | honored for command-like high-risk actions; escalation deny still wins; browser unaffected | `5b4c14b` |
+| Cleanup #42 — `ToolRegistryError.error_code` | unread class attribute removed | `5b4c14b` |
+| Test gaps — anyio pin, fuzz, `/load`+`/sessions`, turn bounds | `anyio_backend` pinned to asyncio; seeded fuzz for `_parse_patch` + `validate_tool_arguments`; UI `/load`/`/sessions` with tool messages; cross-turn structural bounds test | `33fa6fd` |
 
 Tests added alongside: orphaned-`tool_calls` stop/limit cases, `tool_call_id` round-trip + provider
 coherence, reload-with-tool-messages UI test, regen-whole-turn UI test, `rg` leading-`-` query,
 sandbox memory-limit argv, browser navigation-guard decision logic, audit-log `0600` + rotation,
-skills-root overlap (in/out of workspace), atomic-write symlink refusal.
+skills-root overlap (in/out of workspace), atomic-write symlink refusal, approval-vs-file-state
+drift (unit + loop), compaction fixed-overhead reservation (3), truncation message, SSE stop race,
+bounded pool limits, aggregate-limit counts, central output cap, cancel-during-approval (loop +
+Esc + Ctrl+Q UI), http-method risk, `ask_before_commands` policy matrix, embedded-secret scrubbing,
+registry cleanup, env-override precedence, `/load`+`/new` during run, sandbox-disabled denial,
+skill-root warning, anyio pin, fuzz (`_parse_patch`, `validate_tool_arguments`), `/load`+`/sessions`
+with tool messages, cross-turn run-state bounds.
 
 ### Rejected (false positives — recorded in commit messages)
 
@@ -49,22 +80,33 @@ skills-root overlap (in/out of workspace), atomic-write symlink refusal.
 
 ### Remaining (suggested-order next steps)
 
-- **Step 5** — Security #20 (approval binds to args, not file state / TOCTOU), Functional #30
-  (central `max_tool_output_chars` enforcement in `execute_tool_calls`).
-- **Step 6** — Functional #31 (compaction must count system prompt + skills + notes + tool schemas).
-- **Step 7** — cleanup: Functional #41 (`bchat.py` dead code), #43 (stub command sessions),
-  #46 (`sandbox.require_bwrap` / `sandbox.enabled` never read).
+All items that can be fixed without a design discussion are done. What remains needs a focused
+design decision first (see "Arguments & decisions" → tiering):
+
+- **Ripple-effect:** #18 remainder (bwrap `--new-session`, `--cap-drop ALL`, `--unshare-cgroup`,
+  seccomp; silent `prlimit` skip, `rlimit_fsize is None`).
+- **Untrusted-content design:** #23 (wrap tool output in injection-proof delimiters), #24 (move
+  notes/skills out of the `system` role into labelled untrusted context).
+- **Architectural:** #13 (SSRF DNS-rebinding → custom `httpx` transport pinning IP + SNI),
+  #15 (Chromium under bwrap), #19 (`workspace-network` egress control).
+- **Deferred by decision:** #28 (session-scoped approval grants — per-action-only is deliberate),
+  #29 (approval countdown display), #32 (token-estimate calibration via `/tokenize`), #33
+  (`ctx_total` from the model's real context length), #34 (model-connect retry/backoff), #37
+  (parallel tool execution — parallel-safe low-risk only, by design), #39 (streaming tool-call
+  args display), #49 (non-text tool content).
+- **Housekeeping:** regenerate the stale `local_agent_all_in_one.py` review copy from the tree.
 
 ### Remaining (ungrouped)
 
-- **Bugs:** #5 (Ctrl+Q during approval — test it), #7 (stream stop latency), **#8
-  (`finish_reason == "length"` — confirmed real, not yet fixed)**, #11 (aggregate-chars message).
-- **Security:** #12, #13 (documented, unmitigated), #15, #16, #19, #22, #23, #24.
-- **Functional:** #26–#29, #32, #33, #34, #36–#40, #42, #44, #45, #47–#49.
-- **Test gaps:** approval-vs-file-state drift (#20), `anyio_backend` pinned to asyncio, fuzz/property
-  tests for `_parse_patch` / `validate_tool_arguments`, UI `/load`+`/sessions` with tool messages,
-  memory-leak/RSS test across turns.
-- **Optimizations:** #1–#7, #9–#11.
+- **Security:** #13 (documented, unmitigated), #15, #16 (low priority, single-user threat model),
+  #18 remainder, #19, #23, #24.
+- **Functional:** #26 (memory search-for-model — spec says user-only writes), #28, #29, #32,
+  #33, #34, #37, #39, #49.
+- **Optimizations:** #1–#7, #9 (not worth it without profiling evidence; RAM-first design already
+  bounds the hot paths).
+- **Test gaps:** none outstanding except the browser subresource policy (#14 — no browser engine
+  installed; decision logic is unit-tested, real `page.route` wiring is not claimed tested per
+  spec §17 rule 18).
 
 ---
 
@@ -107,6 +149,50 @@ Sorted into four tiers by cost/risk before any code was touched:
   check-then-replace). Hardlinks are deliberately **not** checked — `os.replace` swaps the directory
   entry, so the shared inode and all other hardlinks are untouched; adding a hardlink check would be
   wrong (it would refuse legitimate writes).
+
+### Steps 5–7 and batch decisions
+
+- **#20 approval-vs-file-state.** Added an optional `state_fingerprint` hook to the tool protocol;
+  write/edit/patch tools hash the resolved target (streaming SHA-256 → 16 hex chars, with
+  `"absent"`/`"unreadable"` markers). The loop captures the fingerprint at preview time, re-checks
+  after approval, and on mismatch audits a DENY (`state_changed`) and fails the call. A fingerprint
+  hook is opt-in per tool, so read-only tools pay nothing.
+- **#31 compaction overhead.** `build_model_messages` now takes `tool_specs_chars` and reserves
+  system-prompt tokens + tool-schema chars + marker tokens from the budget before compacting; when
+  fixed overhead alone exceeds the budget it keeps the most recent window (`MIN_RECENT_MESSAGES`).
+  Summarize-then-drop was deferred: a bounded recent window beats an unbounded prompt, and
+  summarization needs a second model call design (recorded as follow-up in the docstring).
+- **#43 command-session stubs deleted, not fixed.** They reported success without delivering input
+  to any live shell — misleading by design. Spec §6.7 lists them as optional; reimplement on
+  `supervise_process` when the feature is actually needed.
+- **#46 `[sandbox].enabled = false` disables the terminal tool** — fail-closed, never host
+  execution; paired with a #45 config warning so the combination isn't silently useless. The
+  startup sandbox probe is the single runtime source of truth (#44); the tool's module cache stays
+  only as a headless fallback.
+- **#48 env-override precedence — real bug found by the new test.** `LOCAL_AGENT_WORKSPACE` (and
+  every `LOCAL_AGENT_*` override) was applied **before** the typed TOML sections, so
+  `config/settings.toml` overwrote the env values. `load_config` now applies env overrides **last**;
+  documented precedence: env > project file > user file > defaults.
+- **#22 secret scrubbing is fail-safe.** Over-redaction is acceptable (a scrubbed false positive is
+  a cosmetic audit-log loss); under-redaction is the actual risk. Scrubbing runs in
+  `_normalize_arguments` **before** truncation so a secret split across the truncation boundary
+  can't survive.
+- **#27 `ask_before_commands` via name heuristics.** `PermissionPolicy` has no tool-category
+  metadata, so `_looks_like_command` matches command-like tool names (markers: `command`, `shell`,
+  `terminal`). The privilege-escalation deny still wins over any allow; browser high-risk still
+  asks. Symmetric with the existing `ask_before_workspace_writes` handling.
+- **Cancel-during-approval (#5/#40).** `_run_turn` wraps `execute_tool_calls` so a
+  `CancelledError` mid-batch closes the assistant's `tool_calls` with synthetic cancelled results
+  before re-raising — the session never keeps orphaned tool calls. Tested at three levels: loop
+  (task cancel while approval pending), UI Esc (prompt dismissed, session coherent), UI Ctrl+Q
+  (clean exit; `cleanup()` resolves the pending approval as denial).
+- **Test gaps.** `anyio_backend` pinned to asyncio in `tests/conftest.py` (anyio's default fixture
+  parameterizes over every installed backend; the harness is asyncio-only). Fuzz uses stdlib
+  `random` with fixed seeds because hypothesis is not installable offline. The cross-turn leak test
+  is **structural** (`_ACTIVE_RUNS` empty, no task accumulation, history grows by exactly the
+  scripted amount) because raw RSS assertions are flaky on shared runners. The strict validator's
+  reject-unknown-fields-at-every-depth behaviour for nested objects without a nested schema is
+  documented by a fuzz test, not changed.
 
 ### Rejected review items (false positives)
 

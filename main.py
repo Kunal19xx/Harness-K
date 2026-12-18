@@ -5,7 +5,7 @@ Usage:
     python main.py [path/to/settings.toml]
 
 Environment overrides: LOCAL_AGENT_BASE_URL (legacy BCHAT_URL),
-LOCAL_AGENT_DATA_DIR.
+LOCAL_AGENT_WORKSPACE (workspace root), LOCAL_AGENT_DATA_DIR.
 """
 from __future__ import annotations
 

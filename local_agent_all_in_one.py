@@ -8,10 +8,10 @@ can be read in one scroll.  It is NOT meant to be run or imported: internal
 are intentional artifacts of concatenation.  The canonical source is the
 modular package tree; edit the modules, never this file.
 
-Order: a simple path walk — root files first, then each package folder
-alphabetically.  Tests are included at the end.  `bchat.py` is the legacy
-pre-migration monolith, kept for reference only (it is dead code; the live
-UI lives in `ui/` + `app/`).
+Order: a simple sorted path walk over the tree (directories and files
+interleaved alphabetically).  `legacy/bchat.py` is the legacy pre-migration
+monolith, kept for reference only (dead code; the live UI lives in `ui/` +
+`app/`).
 
 FOLDER STRUCTURE
 ================
@@ -21,6 +21,7 @@ local-agent/
   config/
     prompts/
   config_loader/  (__init__.py, loader.py)
+  legacy/  (bchat.py)
   memory/  (__init__.py, manager.py, retrieval.py)
   model/  (__init__.py, client.py, schemas.py, streaming.py)
   permissions/  (__init__.py, approval.py, policy.py)
@@ -28,15 +29,15 @@ local-agent/
   skills/  (__init__.py, discovery.py, loader.py, manifest.py)
     code-review/
   storage/  (__init__.py, database.py, sessions.py)
-  tests/  (__init__.py)
+  tests/  (__init__.py, conftest.py)
     fixtures/
-    integration/  (test_agent_loop.py, test_basalt_live.py, test_live_network.py, test_live_performance.py, test_model_client.py, test_performance.py, test_ui_smoke.py)
+    integration/  (test_agent_loop.py, test_basalt_live.py, test_live_network.py, test_live_performance.py, test_model_client.py, test_performance.py, test_turn_bounds.py, test_ui_smoke.py)
     sandbox/  (__init__.py, conftest.py, test_bubblewrap.py, test_isolation.py, test_profiles.py)
-    unit/  (__init__.py, test_browser_tools.py, test_config_loader.py, test_context_compaction.py, test_contracts.py, test_editing_tools.py, test_filesystem_tools.py, test_http_tool.py, test_memory.py, test_model_events.py, test_netpolicy.py, test_permissions_policy.py, test_prompts.py, test_registry.py, test_skills.py, test_storage.py, test_streaming.py, test_terminal_tool.py)
+    unit/  (__init__.py, test_browser_tools.py, test_config_loader.py, test_context_compaction.py, test_contracts.py, test_editing_tools.py, test_filesystem_tools.py, test_fuzz.py, test_http_tool.py, test_memory.py, test_model_events.py, test_netpolicy.py, test_permissions_policy.py, test_prompts.py, test_registry.py, test_skills.py, test_storage.py, test_streaming.py, test_terminal_tool.py)
   tools/  (__init__.py, browser.py, editing.py, filesystem.py, http.py, netpolicy.py, protocol.py, registry.py, terminal.py)
   ui/  (__init__.py, chat.py, messages.py, status.py)
   workspaces/
-(root)  (bchat.py, errors.py, main.py, HANDOVER.md, README.md, local_agent_harness_spec.md, pyproject.toml)
+(root)  (errors.py, main.py, CODE_REVIEW.md, HANDOVER.md, README.md, local_agent_harness_spec.md, pyproject.toml)
 
 HOW THE PIECES FIT (short version)
 ==================================
@@ -63,7 +64,6 @@ Design in one line: RAM-first, fail-closed, bounded everything; the model
 and all tool output are untrusted data, never policy.  See README.md
 ("Documented deviations") and HANDOVER.md for the full rationale.
 """
-
 ##############################################################################
 # FILE: agent/__init__.py
 ##############################################################################
@@ -102,6 +102,21 @@ def estimate_message_tokens(messages: Sequence[ChatMessage]) -> int:
     for m in messages:
         total += len(m.content) // 4 + 4
     return total
+
+
+def _estimate_text_tokens(text: str) -> int:
+    """Same chars/4 + overhead estimate for a single text blob."""
+    return len(text) // 4 + 4
+
+
+#: Template of the compaction marker message; its estimate is reserved
+#: from the history budget so the projection stays inside budget after
+#: omission (review #31).
+_COMPACTION_MARKER = (
+    "[context compacted: {omitted} older message(s) omitted "
+    "to stay within the configured budget]"
+)
+_MARKER_TOKENS = _estimate_text_tokens(_COMPACTION_MARKER)
 
 
 def _has_tool_calls(message: ChatMessage) -> bool:
@@ -167,29 +182,51 @@ def build_model_messages(
     skill_context: Sequence[SkillContext] = (),
     tool_results: Sequence[ToolResult] = (),
     budget: object | None = None,
+    tool_specs_chars: int = 0,
 ) -> list[ChatMessage]:
     """Build the bounded message list for one model request.
 
     ``skill_context`` and ``tool_results`` are accepted for signature
     stability (skills are composed into the system prompt in step 5;
-    tool results are appended to ``session.messages`` by the loop).  When
-    ``budget`` is a positive int, the history is compacted to fit it
+    tool results are appended to ``session.messages`` by the loop).
+
+    When ``budget`` is a positive int, the history is compacted to fit it
     (step 7) and a marker message records how much was omitted; the
     session itself is never truncated.
+
+    Review #31: the budget covers the *fixed* prompt overhead too — the
+    system message (which already contains the composed skill and note
+    context) and the tool schemas sent alongside the messages
+    (``tool_specs_chars``, the serialized size of the tool specs).  Only
+    the session history is compacted against the remainder, so a large
+    system prompt or tool set can no longer push the projection past the
+    budget.  When the fixed overhead alone exceeds the budget, the
+    bounded recent window is kept (a bounded window beats an unbounded
+    prompt).  A summarize-then-drop step remains a follow-up.
     """
     del skill_context, tool_results
     messages: list[ChatMessage] = []
+    reserved = _MARKER_TOKENS
     if system_prompt.strip():
         messages.append(ChatMessage.create("system", system_prompt))
+        reserved += _estimate_text_tokens(system_prompt)
+    if tool_specs_chars > 0:
+        reserved += tool_specs_chars // 4 + 4
     history = list(session.messages)
     if isinstance(budget, int) and budget > 0:
-        kept, omitted = compact_history(history, budget)
+        history_budget = budget - reserved
+        if history_budget <= 0:
+            # Fixed overhead alone exceeds the budget: keep only the
+            # bounded recent window; compaction cannot recover the rest.
+            kept = history[-MIN_RECENT_MESSAGES:]
+            omitted = len(history) - len(kept)
+        else:
+            kept, omitted = compact_history(history, history_budget)
         if omitted:
             messages.append(
                 ChatMessage.create(
                     "system",
-                    f"[context compacted: {omitted} older message(s) omitted "
-                    "to stay within the configured budget]",
+                    _COMPACTION_MARKER.format(omitted=omitted),
                 )
             )
         history = kept
@@ -228,6 +265,7 @@ from typing import TYPE_CHECKING, Callable, Sequence
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from config_loader.loader import SandboxConfig, ToolsConfig
     from memory.manager import MemoryStore
+    from sandbox.bubblewrap import SandboxCheck
 
 from agent.context import build_model_messages
 from agent.prompts import (
@@ -413,6 +451,26 @@ def _policy_from_config(config: AgentConfig, registry: ToolRegistry) -> Permissi
     )
 
 
+def _cap_tool_results(results: list[ToolResult], context: ToolContext) -> list[ToolResult]:
+    """Apply the central per-result output cap (review #30).
+
+    ``max_tool_output_chars`` is only honoured by the terminal and http
+    tools today; this bounds every tool result here so read_file/list/search
+    and any future tool are limited too.  Results a tool already truncated
+    below the cap are left untouched.
+    """
+    max_chars = int(context.extra.get("max_output_chars") or 0)
+    if max_chars <= 0:
+        return results
+    for result in results:
+        if len(result.content) > max_chars:
+            result.content = (
+                result.content[:max_chars]
+                + f"\n\n[truncated: tool output exceeded {max_chars} characters]"
+            )
+    return results
+
+
 async def execute_tool_calls(
     calls: Sequence[ToolCall],
     registry: ToolRegistry,
@@ -489,6 +547,16 @@ async def execute_tool_calls(
                 preview_text = await tool.preview_change(validated.arguments, context)
             except Exception:  # noqa: BLE001 — preview is best-effort
                 preview_text = None
+            # Review #20: bind the approval to the file state, not just the
+            # arguments.  Capture a fingerprint of the state the call would
+            # modify at preview time and re-check it right after approval;
+            # if it changed, the displayed diff is stale and the call fails
+            # instead of writing over the user's new content.
+            state_fp: str | None = None
+            try:
+                state_fp = await tool.state_fingerprint(validated.arguments, context)
+            except Exception:  # noqa: BLE001 — fingerprinting is best-effort
+                state_fp = None
             if emit is not None:
                 emit(
                     ToolActivity(
@@ -503,6 +571,33 @@ async def execute_tool_calls(
                 preview=preview_text,
             )
             if approval.approved:
+                if state_fp is not None:
+                    try:
+                        current_fp = await tool.state_fingerprint(validated.arguments, context)
+                    except Exception:  # noqa: BLE001 — best-effort
+                        current_fp = None
+                    if current_fp is not None and current_fp != state_fp:
+                        record_audit_event(
+                            action,
+                            PermissionDecision(DECISION_DENY, "file state changed after approval"),
+                        )
+                        results[index] = _fail(
+                            call,
+                            "the file changed since the approval preview; "
+                            "review the current state and retry",
+                            "state_changed",
+                        )
+                        if emit is not None:
+                            emit(
+                                ToolActivity(
+                                    call.id,
+                                    call.name,
+                                    _preview_arguments(call),
+                                    "denied",
+                                    error="file state changed since approval",
+                                )
+                            )
+                        continue
                 record_audit_event(action, PermissionDecision(DECISION_ALLOW, "approved by user"))
                 exec_args = dict(validated.arguments)
                 exec_args["_call_id"] = call.id
@@ -524,7 +619,7 @@ async def execute_tool_calls(
         executable.append((index, call, tool, exec_args))
 
     if not executable:
-        return [r for r in results if r is not None]
+        return _cap_tool_results([r for r in results if r is not None], context)
 
     async def run_one(index: int, call: ToolCall, tool, exec_args: dict) -> None:
         if emit is not None:
@@ -572,7 +667,7 @@ async def execute_tool_calls(
         for item in executable:
             await run_one(*item)
 
-    return [r for r in results if r is not None]
+    return _cap_tool_results([r for r in results if r is not None], context)
 
 
 async def _execute_with_retry(call, tool, exec_args, context, timeout_seconds) -> ToolResult:
@@ -614,6 +709,54 @@ def _assistant_metadata(response: ModelResponse) -> dict:
             for c in response.tool_calls
         ]
     return metadata
+
+
+def _close_open_tool_calls(session: Session, reason: str) -> None:
+    """Give every trailing assistant ``tool_calls`` a matching tool result.
+
+    A turn that stops (step/tool limits, repeat guard) *after* the assistant
+    message was appended but *before* tool results would otherwise leave an
+    assistant message with unanswered ``tool_calls``.  Providers reject that
+    shape on the next request, poisoning the session.  This appends a
+    synthetic, explicitly-cancelled tool result for every call that lacks
+    one, so the persisted history stays coherent.  No-op when every trailing
+    call is already answered (e.g. the aggregate-output stop, which runs
+    after results were appended).
+    """
+    messages = session.messages
+    if not messages or messages[-1].role not in ("assistant", "tool"):
+        return  # a user/system message ends any open group
+    idx = len(messages) - 1
+    while idx >= 0 and messages[idx].role == "tool":
+        idx -= 1
+    if idx < 0 or messages[idx].role != "assistant":
+        return
+    calls = messages[idx].metadata.get("tool_calls") if messages[idx].metadata else None
+    if not calls:
+        return
+    answered = {
+        m.tool_call_id for m in messages[idx + 1 :] if m.role == "tool" and m.tool_call_id
+    }
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        call_id = call.get("id")
+        if not call_id or call_id in answered:
+            continue
+        function = call.get("function") if isinstance(call.get("function"), dict) else {}
+        session.messages.append(
+            ChatMessage.create(
+                "tool",
+                f"[no result: the turn stopped before this call ran ({reason})]",
+                tool_call_id=call_id,
+                metadata={
+                    "name": function.get("name", "?"),
+                    "ok": False,
+                    "error_code": "cancelled",
+                    "synthetic": True,
+                },
+            )
+        )
 
 
 def _skill_contexts(
@@ -724,15 +867,17 @@ async def run_agent(
     skill_auto_select: bool = False,
     tools_config: "ToolsConfig | None" = None,
     memory_store: "MemoryStore | None" = None,
+    sandbox_check: "SandboxCheck | None" = None,
 ) -> AgentResult:
     """Run one agent turn from user input to final assistant response.
 
     ``policy``, ``workspace``, ``sandbox_config``, ``skill_roots``,
-    ``skill_auto_select``, ``tools_config`` and ``memory_store`` are
-    documented extensions to the spec §6.3 signature (permission knobs,
-    the authorized root, sandbox profile selection, skill-root
-    configuration, the ``[tools]`` group toggles, and the user-managed
-    note store cannot be derived from :class:`AgentConfig` alone).
+    ``skill_auto_select``, ``tools_config``, ``memory_store`` and
+    ``sandbox_check`` are documented extensions to the spec §6.3
+    signature (permission knobs, the authorized root, sandbox profile
+    selection, skill-root configuration, the ``[tools]`` group toggles,
+    the user-managed note store, and the application's sandbox capability
+    probe cannot be derived from :class:`AgentConfig` alone).
     """
     state = AgentState.start(session.id)
     _ACTIVE_RUNS[state.run_id] = cancel_event
@@ -741,7 +886,7 @@ async def run_agent(
         return await _run_turn(
             session, user_input, config, emit, cancel_event, state, policy, workspace,
             sandbox_config, skill_roots, skill_auto_select, tools_config, turn_resources,
-            memory_store,
+            memory_store, sandbox_check,
         )
     finally:
         _ACTIVE_RUNS.pop(state.run_id, None)
@@ -790,6 +935,7 @@ async def _run_turn(
     tools_config: "ToolsConfig | None" = None,
     turn_resources: dict | None = None,
     memory_store: "MemoryStore | None" = None,
+    sandbox_check: "SandboxCheck | None" = None,
 ) -> AgentResult:
     registry = default_registry(tools_config)
     if policy is None:
@@ -808,6 +954,16 @@ async def _run_turn(
     if sandbox_config is not None and getattr(sandbox_config, "network", False):
         allowed_profiles.append("workspace-network")
     context.extra["allowed_profiles"] = tuple(allowed_profiles)
+    # Review #46: [sandbox].enabled is honored — disabling the sandbox
+    # disables the terminal tool (fail closed; never host execution).
+    context.extra["sandbox_enabled"] = (
+        bool(getattr(sandbox_config, "enabled", True)) if sandbox_config is not None else True
+    )
+    # Review #44: when the application probes sandbox capability at startup,
+    # its result is the single source of truth for this turn; the terminal
+    # tool's own cache remains only as a headless fallback.
+    if sandbox_check is not None:
+        context.extra["sandbox_check"] = sandbox_check
 
     # Ensure the user message is present exactly once (the UI may have
     # appended and persisted it already).
@@ -817,6 +973,9 @@ async def _run_turn(
 
     tool_names = [name for name in config.enabled_tools if registry.has(name)]
     specs = get_model_tool_specs(registry, set(tool_names)) or None
+    # Review #31: serialized tool schemas ride along with every request,
+    # so their size is reserved from the context budget in compaction.
+    tool_specs_chars = sum(len(json.dumps(spec, default=str)) for spec in specs) if specs else 0
     skill_context = _skill_contexts(config, user_input, skill_roots, skill_auto_select)
     note_context = _note_context(config, user_input, tools_config, memory_store)
     system_prompt = _system_prompt_for(config, session, tool_names, skill_context, note_context)
@@ -845,7 +1004,10 @@ async def _run_turn(
             emit(AgentStep(state.step, state.tool_calls))
 
         model_messages = build_model_messages(
-            session, system_prompt, budget=config.max_context_tokens
+            session,
+            system_prompt,
+            budget=config.max_context_tokens,
+            tool_specs_chars=tool_specs_chars,
         )
         stream_events: list[ModelEvent] = []
         usage: dict = {}
@@ -946,6 +1108,7 @@ async def _run_turn(
                 tool_calls=state.tool_calls,
             )
         if decision.action == STOP_STOP:
+            _close_open_tool_calls(session, decision.reason)
             state.status = STATUS_FAILED
             state.last_error = decision.reason
             return AgentResult(
@@ -972,6 +1135,7 @@ async def _run_turn(
                 )
                 break
         if stop_reason:
+            _close_open_tool_calls(session, stop_reason)
             state.status = STATUS_FAILED
             state.last_error = stop_reason
             return AgentResult(
@@ -983,16 +1147,26 @@ async def _run_turn(
                 error=stop_reason,
             )
 
-        results = await execute_tool_calls(
-            calls,
-            registry,
-            policy,
-            max_parallel=config.max_parallel_tools,
-            timeout_seconds=config.tool_timeout_seconds,
-            context=context,
-            emit=emit,
-            approval_timeout_seconds=config.approval_timeout_seconds,
-        )
+        try:
+            results = await execute_tool_calls(
+                calls,
+                registry,
+                policy,
+                max_parallel=config.max_parallel_tools,
+                timeout_seconds=config.tool_timeout_seconds,
+                context=context,
+                emit=emit,
+                approval_timeout_seconds=config.approval_timeout_seconds,
+            )
+        except asyncio.CancelledError:
+            # Review #5/#40: cancelling mid-tool-batch — including while an
+            # approval is pending — must not leave the assistant's
+            # tool_calls unanswered in the session (providers reject that
+            # shape).  Close the group, then propagate: the UI treats a
+            # cancelled run as "stopped".
+            _close_open_tool_calls(session, "cancelled by user")
+            state.status = STATUS_CANCELLED
+            raise
         state.tool_calls += len(calls)
 
         for result in results:
@@ -1007,15 +1181,20 @@ async def _run_turn(
             aggregate_chars += len(result.content)
 
         if aggregate_chars > config.max_aggregate_tool_output_chars:
+            # Review #11: report the concrete numbers so the user knows the
+            # budget that was hit.  The turn's tool results stay in the
+            # session; a summarize-then-answer retry is a larger follow-up.
+            limit = config.max_aggregate_tool_output_chars
+            detail = f"aggregate tool output limit reached ({aggregate_chars} > {limit} characters)"
             state.status = STATUS_FAILED
-            state.last_error = "aggregate tool output limit reached"
+            state.last_error = detail
             return AgentResult(
                 run_id=state.run_id,
                 session_id=session.id,
                 status=STATUS_FAILED,
                 steps=state.step,
                 tool_calls=state.tool_calls,
-                error="aggregate tool output limit reached",
+                error=detail,
             )
 
 ##############################################################################
@@ -1373,13 +1552,8 @@ async def shutdown_application(app: Application) -> None:
             await asyncio.wait_for(ui.cleanup(), timeout=5.0)
         except Exception:
             pass
-    # Close any managed sandbox shell sessions and drop the approval handler.
-    try:
-        from tools.terminal import close_all_sessions
-
-        await asyncio.wait_for(close_all_sessions(), timeout=2.0)
-    except Exception:
-        pass
+    # Drop the approval handler (review #43: the command-session stubs were
+    # removed, so there is nothing else to close here).
     try:
         from permissions.approval import set_approval_handler
 
@@ -1429,10 +1603,507 @@ class AgentStepEvent(Message):
         super().__init__()
 
 ##############################################################################
-# FILE: bchat.py
+# FILE: config_loader/__init__.py
+##############################################################################
+"""config_loader"""
+
+##############################################################################
+# FILE: config_loader/loader.py
+##############################################################################
+"""TOML configuration loading and validation (spec §6.15, §12).
+
+Precedence: documented defaults < ``config/settings.toml`` < environment
+overrides (``LOCAL_AGENT_BASE_URL`` with legacy ``BCHAT_URL`` fallback,
+``LOCAL_AGENT_WORKSPACE``, ``LOCAL_AGENT_DATA_DIR``).  Only TOML data is read;
+no Python is evaluated and no expressions are interpreted.
+
+Error policy: :func:`load_config` raises :class:`errors.ConfigError` only
+for structural problems (unreadable/invalid TOML, wrong value types, a
+missing explicitly requested file).  Semantic and range problems are
+returned as actionable :class:`ConfigIssue` entries by
+:func:`validate_config` so one bad value never hides the rest.
+"""
+from __future__ import annotations
+
+import os
+import tomllib
+import types
+import typing
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from urllib.parse import urlparse
+
+from agent.state import AgentConfig
+from errors import ConfigError
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "settings.toml"
+
+ENV_BASE_URL = "LOCAL_AGENT_BASE_URL"
+ENV_BASE_URL_LEGACY = "BCHAT_URL"
+ENV_DATA_DIR = "LOCAL_AGENT_DATA_DIR"
+ENV_WORKSPACE = "LOCAL_AGENT_WORKSPACE"
+
+VALID_PROFILES = frozenset({"workspace", "workspace-network", "browser"})
+VALID_MODES = frozenset({"chat", "agent"})
+VALID_APPROVAL_MODES = frozenset({"ask", "auto"})
+VALID_RISK_MODES = VALID_APPROVAL_MODES
+
+
+@dataclass(slots=True)
+class ModelConfig:
+    base_url: str = "http://127.0.0.1:800"
+    model: str = "qwen4-35b-a3b"
+    temperature: float | None = 0.2
+    request_timeout: float = 900.0
+
+
+@dataclass(slots=True)
+class AppSection:
+    data_dir: Path = field(default_factory=lambda: _expand("~/.local/share/local-agent"))
+    default_mode: str = "chat"
+    max_context_tokens: int = 100_000
+
+
+@dataclass(slots=True)
+class WorkspaceConfig:
+    default_root: Path = field(default_factory=lambda: _expand("~/Agents/workspace"))
+    allowed_roots: list[Path] = field(
+        default_factory=lambda: [_expand("~/Agents/workspace")]
+    )
+
+
+@dataclass(slots=True)
+class SandboxConfig:
+    enabled: bool = True
+    default_profile: str = "workspace"
+    network: bool = False
+    require_bwrap: bool = True
+
+
+@dataclass(slots=True)
+class PermissionsConfig:
+    approval_mode: str = "ask"
+    allow_workspace_reads: bool = True
+    ask_before_workspace_writes: bool = True
+    ask_before_commands: bool = True
+    deny_privilege_escalation: bool = True
+
+
+@dataclass(slots=True)
+class SkillsConfig:
+    enabled: bool = True
+    roots: list[Path] = field(
+        default_factory=lambda: [
+            _expand("~/.local/share/local-agent/skills"),
+            _expand("./skills"),
+        ]
+    )
+    auto_select: bool = False
+
+
+@dataclass(slots=True)
+class ToolsConfig:
+    filesystem: bool = True
+    terminal: bool = True
+    browser: bool = False
+    http: bool = False
+    memory: bool = True
+
+
+@dataclass(slots=True)
+class AppConfig:
+    model: ModelConfig = field(default_factory=ModelConfig)
+    app: AppSection = field(default_factory=AppSection)
+    agent: AgentConfig = field(default_factory=AgentConfig)
+    workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
+    sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+    permissions: PermissionsConfig = field(default_factory=PermissionsConfig)
+    skills: SkillsConfig = field(default_factory=SkillsConfig)
+    tools: ToolsConfig = field(default_factory=ToolsConfig)
+    #: File the values were loaded from (None when pure defaults/env only).
+    source_path: Path | None = None
+    #: Top-level TOML sections not recognized by the loader.
+    unknown_sections: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigIssue:
+    """One actionable configuration problem."""
+
+    severity: str  # "error" | "warning"
+    field: str
+    message: str
+
+
+def _expand(value: str | Path) -> Path:
+    """Expand ``~`` and resolve relative paths against the project root."""
+    p = Path(value).expanduser()
+    if not p.is_absolute():
+        p = PROJECT_ROOT / p
+    return Path(os.path.normpath(p))
+
+
+_HINTS: dict[type, dict[str, typing.Any]] = {}
+
+
+def _hints(cls: type) -> dict[str, typing.Any]:
+    if cls not in _HINTS:
+        _HINTS[cls] = typing.get_type_hints(cls)
+    return _HINTS[cls]
+
+
+def _coerce(name: str, value: typing.Any, typ: typing.Any) -> typing.Any:
+    """Coerce one TOML value to the declared field type, strictly."""
+    if typ is Path:
+        if not isinstance(value, (str, Path)):
+            raise TypeError(f"expected a path string, got {type(value).__name__}")
+        return _expand(str(value))
+    origin = typing.get_origin(typ)
+    if origin is list:
+        (item_typ,) = typing.get_args(typ)
+        if not isinstance(value, list):
+            raise TypeError("expected a list")
+        return [_coerce(name, v, item_typ) for v in value]
+    if typ is bool:
+        if not isinstance(value, bool):
+            raise TypeError("expected a boolean (true/false)")
+        return value
+    if typ is int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError("expected an integer")
+        return value
+    if typ is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError("expected a number")
+        return float(value)
+    if typ is str:
+        if not isinstance(value, str):
+            raise TypeError("expected a string")
+        return value
+    if isinstance(typ, types.UnionType) or origin is typing.Union:
+        args = typing.get_args(typ)
+        none_allowed = type(None) in args
+        if value is None:
+            if none_allowed:
+                return None
+            raise TypeError("expected a value, got null")
+        concrete = [a for a in args if a is not type(None)]
+        if len(concrete) == 1:
+            return _coerce(name, value, concrete[0])
+        raise TypeError("unsupported union type")
+    raise TypeError(f"unsupported field type: {typ!r}")
+
+
+def _sections(config: AppConfig) -> list[tuple[str, object]]:
+    return [
+        ("model", config.model),
+        ("app", config.app),
+        ("agent", config.agent),
+        ("workspace", config.workspace),
+        ("sandbox", config.sandbox),
+        ("permissions", config.permissions),
+        ("skills", config.skills),
+        ("tools", config.tools),
+    ]
+
+
+_SECTION_NAMES = frozenset(name for name, _ in _sections(AppConfig()))
+
+
+def _apply_section(raw: dict[str, typing.Any], name: str, target: object) -> None:
+    section = raw.get(name, {})
+    if not isinstance(section, dict):
+        raise ConfigError(f"[{name}] must be a table")
+    hints = _hints(type(target))
+    for f in fields(target):
+        if f.name not in section:
+            continue
+        try:
+            value = _coerce(f.name, section[f.name], hints[f.name])
+        except TypeError as exc:
+            raise ConfigError(f"invalid value for [{name}].{f.name}: {exc}") from exc
+        setattr(target, f.name, value)
+
+
+def load_config(path: Path | None = None) -> AppConfig:
+    """Load TOML configuration, merge documented defaults, and resolve paths.
+
+    Supports environment overrides for the endpoint, workspace root, and
+    data directory.
+    Raises :class:`errors.ConfigError` for structural problems only.
+    """
+    cfg_path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
+    raw: dict[str, typing.Any] = {}
+    found = cfg_path.exists()
+    if found:
+        try:
+            raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise ConfigError(
+                f"cannot read config file: {cfg_path}", debug_detail=str(exc)
+            ) from exc
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(
+                f"invalid TOML in {cfg_path}", debug_detail=str(exc)
+            ) from exc
+        if not isinstance(raw, dict):
+            raise ConfigError(f"config root must be a table: {cfg_path}")
+    elif path is not None:
+        raise ConfigError(f"config file not found: {cfg_path}")
+
+    config = AppConfig(source_path=cfg_path if found else None)
+    for name, target in _sections(config):
+        _apply_section(raw, name, target)
+    config.unknown_sections = sorted(k for k in raw if k not in _SECTION_NAMES)
+
+    # Environment overrides (endpoint, workspace root, data directory).
+    env_url = os.environ.get(ENV_BASE_URL) or os.environ.get(ENV_BASE_URL_LEGACY)
+    if env_url and env_url.strip():
+        config.model.base_url = env_url.strip()
+    env_ws = os.environ.get(ENV_WORKSPACE)
+    if env_ws and env_ws.strip():
+        config.workspace.default_root = _expand(env_ws)
+    env_dir = os.environ.get(ENV_DATA_DIR)
+    if env_dir and env_dir.strip():
+        config.app.data_dir = _expand(env_dir)
+
+    # Cross-section sync: [permissions] owns the approval mode; the agent
+    # context budget falls back to [app].max_context_tokens when unset.
+    config.agent.approval_mode = config.permissions.approval_mode
+    if config.agent.max_context_tokens is None:
+        config.agent.max_context_tokens = config.app.max_context_tokens
+    return config
+
+
+def validate_config(config: AppConfig) -> list[ConfigIssue]:
+    """Validate endpoint URLs, limits, roots, tools, skills, and sandbox.
+
+    Returns actionable issues; error-severity issues must prevent the
+    affected capability from starting.
+    """
+    issues: list[ConfigIssue] = []
+
+    def err(f: str, m: str) -> None:
+        issues.append(ConfigIssue("error", f, m))
+
+    def warn(f: str, m: str) -> None:
+        issues.append(ConfigIssue("warning", f, m))
+
+    m = config.model
+    parsed = urlparse(m.base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        err("model.base_url", "must be an http(s) URL with a host")
+    if not m.model.strip():
+        err("model.model", "must be a non-empty model id")
+    if m.temperature is not None and not (0.0 <= m.temperature <= 2.0):
+        err("model.temperature", "must be between 0 and 2 (or null for server default)")
+    if m.request_timeout <= 0:
+        err("model.request_timeout", "must be positive")
+
+    a = config.app
+    if a.default_mode not in VALID_MODES:
+        err("app.default_mode", f"must be one of: {', '.join(sorted(VALID_MODES))}")
+    if a.max_context_tokens <= 0:
+        err("app.max_context_tokens", "must be positive")
+
+    ag = config.agent
+    if ag.max_steps <= 0:
+        err("agent.max_steps", "must be positive")
+    if ag.max_tool_calls <= 0:
+        err("agent.max_tool_calls", "must be positive")
+    if ag.max_parallel_tools < 1:
+        err("agent.max_parallel_tools", "must be at least 1")
+    if ag.tool_timeout_seconds <= 0:
+        err("agent.tool_timeout_seconds", "must be positive")
+    if ag.max_tool_output_chars <= 0:
+        err("agent.max_tool_output_chars", "must be positive")
+    if ag.max_aggregate_tool_output_chars < ag.max_tool_output_chars:
+        err(
+            "agent.max_aggregate_tool_output_chars",
+            "must be at least agent.max_tool_output_chars",
+        )
+    if ag.approval_mode not in VALID_APPROVAL_MODES:
+        err("permissions.approval_mode", f"must be one of: {', '.join(sorted(VALID_APPROVAL_MODES))}")
+    if ag.max_context_tokens is not None and ag.max_context_tokens <= 0:
+        err("agent.max_context_tokens", "must be positive when set")
+
+    w = config.workspace
+    if not w.allowed_roots:
+        err("workspace.allowed_roots", "at least one authorized root is required")
+    for root in w.allowed_roots:
+        if not root.exists():
+            warn("workspace.allowed_roots", f"root does not exist yet: {root}")
+    if w.default_root not in w.allowed_roots:
+        warn("workspace.default_root", "default root is not listed in allowed_roots")
+
+    t = config.tools
+    s = config.sandbox
+    # Review #45: the terminal tool honors [sandbox].enabled (review #46):
+    # with the sandbox off, run_command fails closed, so a terminal tool
+    # that is "enabled" in [tools] can never actually run.
+    if t.terminal and not s.enabled:
+        warn(
+            "tools.terminal",
+            "terminal tool is enabled but [sandbox].enabled is false; "
+            "run_command will be denied (there is no host fallback)",
+        )
+    if s.default_profile not in VALID_PROFILES:
+        err("sandbox.default_profile", f"must be one of: {', '.join(sorted(VALID_PROFILES))}")
+    if s.network and s.default_profile == "workspace":
+        warn(
+            "sandbox.network",
+            "network=true with the workspace profile: a network namespace is "
+            "not egress filtering; prefer the workspace-network profile with "
+            "an explicit destination policy",
+        )
+
+    sk = config.skills
+    if sk.enabled and not sk.roots:
+        err("skills.roots", "at least one skill root is required when skills are enabled")
+    # Review #45: a missing skill root is not fatal (skills degrade to no
+    # matches) but the user should know nothing will be discovered there.
+    if sk.enabled:
+        for root in sk.roots:
+            if not root.exists():
+                warn("skills.roots", f"skill root does not exist: {root}")
+    # Security (review #25): a skill root inside the workspace is agent-writable,
+    # so workspace file writes could plant or alter skills that are later loaded
+    # into the system prompt (skill injection).  Skill roots must live outside
+    # every workspace root.
+    resolved_workspace_roots: list[tuple[Path, Path]] = []
+    for wroot in w.allowed_roots:
+        try:
+            resolved_workspace_roots.append((wroot, wroot.resolve()))
+        except (OSError, RuntimeError):
+            resolved_workspace_roots.append((wroot, wroot))
+    for root in sk.roots:
+        try:
+            resolved_root = root.resolve()
+        except (OSError, RuntimeError):
+            resolved_root = root
+        for wroot, resolved_wroot in resolved_workspace_roots:
+            try:
+                resolved_root.relative_to(resolved_wroot)
+            except ValueError:
+                continue
+            warn(
+                "skills.roots",
+                f"skill root {root} is inside workspace root {wroot}; workspace "
+                "writes could plant or alter skills (skill injection)",
+            )
+            break
+
+    for name in config.unknown_sections:
+        warn("config", f"unknown section [{name}] ignored")
+
+    return issues
+
+##############################################################################
+# FILE: errors.py
+##############################################################################
+"""Typed errors for the local agent harness (spec §13).
+
+Expected operational failures map onto these types.  Stack traces stay in
+local debug logs only; ``user_message`` must never contain environment
+variables, credentials, full host paths, or authorization headers, because
+it may be shown to the user and fed back into model context.
+"""
+from __future__ import annotations
+
+
+class HarnessError(Exception):
+    """Base class for all harness errors."""
+
+    #: Short, safe, user-visible description.
+    user_message: str = "Operation failed."
+
+    def __init__(self, message: str = "", *, debug_detail: str = "") -> None:
+        super().__init__(message or self.user_message)
+        self.message = message or self.user_message
+        #: Internal detail for local debug logs only. Never sent to the model.
+        self.debug_detail = debug_detail
+
+
+class ModelUnavailable(HarnessError):
+    user_message = "The model server is not reachable."
+
+
+class ModelProtocolError(HarnessError):
+    user_message = "The model server returned an unexpected response."
+
+
+class InvalidToolCall(HarnessError):
+    user_message = "The model requested an invalid tool call."
+
+
+class ToolNotFound(HarnessError):
+    user_message = "The requested tool is not available."
+
+
+class ToolValidationError(HarnessError):
+    user_message = "The tool call arguments are invalid."
+
+
+class PermissionDenied(HarnessError):
+    user_message = "The action was denied by policy."
+
+
+class ApprovalTimeout(HarnessError):
+    user_message = "No approval decision was received in time."
+
+
+class SandboxUnavailable(HarnessError):
+    user_message = "The sandbox is unavailable; the action was blocked."
+
+
+class SandboxExecutionError(HarnessError):
+    user_message = "The sandboxed command failed to execute."
+
+
+class ToolTimeout(HarnessError):
+    user_message = "The tool exceeded its time limit."
+
+
+class ToolOutputLimitExceeded(HarnessError):
+    user_message = "The tool output exceeded the configured limit."
+
+
+class WorkspaceViolation(HarnessError):
+    user_message = "The path is outside the authorized workspace."
+
+
+class SkillLoadError(HarnessError):
+    user_message = "The skill could not be loaded."
+
+
+class StorageError(HarnessError):
+    user_message = "Local storage operation failed."
+
+
+class AgentStepLimitExceeded(HarnessError):
+    user_message = "The agent reached its step or tool-call limit."
+
+
+class AgentCancelled(HarnessError):
+    user_message = "The agent run was cancelled."
+
+
+class ConfigError(HarnessError):
+    user_message = "The configuration is invalid."
+
+##############################################################################
+# FILE: legacy/bchat.py
 ##############################################################################
 #!/usr/bin/env python3
-"""bchat: full terminal chat UI for a local Basalt (OpenAI-style streaming) server."""
+"""bchat: full terminal chat UI for a local Basalt (OpenAI-style streaming) server.
+
+LEGACY BASELINE — not part of the harness.  This single-file prototype was
+migrated into ``ui/`` + ``app/`` in build step 1 (spec §16 Phase 1) and is
+kept here only as the behavioural baseline the migrated UI must preserve
+(review #41).  It is not imported by the application, tests, or packaging;
+do not extend it.
+"""
 import json, os, re, shutil, socket, subprocess, threading, time, urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -1957,449 +2628,6 @@ if __name__ == "__main__":
     BChat().run()
 
 ##############################################################################
-# FILE: config_loader/__init__.py
-##############################################################################
-"""config_loader"""
-
-##############################################################################
-# FILE: config_loader/loader.py
-##############################################################################
-"""TOML configuration loading and validation (spec §6.15, §12).
-
-Precedence: documented defaults < ``config/settings.toml`` < environment
-overrides (``LOCAL_AGENT_BASE_URL`` with legacy ``BCHAT_URL`` fallback,
-``LOCAL_AGENT_DATA_DIR``).  Only TOML data is read; no Python is evaluated
-and no expressions are interpreted.
-
-Error policy: :func:`load_config` raises :class:`errors.ConfigError` only
-for structural problems (unreadable/invalid TOML, wrong value types, a
-missing explicitly requested file).  Semantic and range problems are
-returned as actionable :class:`ConfigIssue` entries by
-:func:`validate_config` so one bad value never hides the rest.
-"""
-from __future__ import annotations
-
-import os
-import tomllib
-import types
-import typing
-from dataclasses import dataclass, field, fields
-from pathlib import Path
-from urllib.parse import urlparse
-
-from agent.state import AgentConfig
-from errors import ConfigError
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "settings.toml"
-
-ENV_BASE_URL = "LOCAL_AGENT_BASE_URL"
-ENV_BASE_URL_LEGACY = "BCHAT_URL"
-ENV_DATA_DIR = "LOCAL_AGENT_DATA_DIR"
-
-VALID_PROFILES = frozenset({"workspace", "workspace-network", "browser"})
-VALID_MODES = frozenset({"chat", "agent"})
-VALID_APPROVAL_MODES = frozenset({"ask", "auto"})
-VALID_RISK_MODES = VALID_APPROVAL_MODES
-
-
-@dataclass(slots=True)
-class ModelConfig:
-    base_url: str = "http://127.0.0.1:800"
-    model: str = "qwen4-35b-a3b"
-    temperature: float | None = 0.2
-    request_timeout: float = 900.0
-
-
-@dataclass(slots=True)
-class AppSection:
-    data_dir: Path = field(default_factory=lambda: _expand("~/.local/share/local-agent"))
-    default_mode: str = "chat"
-    max_context_tokens: int = 100_000
-
-
-@dataclass(slots=True)
-class WorkspaceConfig:
-    default_root: Path = field(default_factory=lambda: _expand("~/Agents/workspace"))
-    allowed_roots: list[Path] = field(
-        default_factory=lambda: [_expand("~/Agents/workspace")]
-    )
-
-
-@dataclass(slots=True)
-class SandboxConfig:
-    enabled: bool = True
-    default_profile: str = "workspace"
-    network: bool = False
-    require_bwrap: bool = True
-
-
-@dataclass(slots=True)
-class PermissionsConfig:
-    approval_mode: str = "ask"
-    allow_workspace_reads: bool = True
-    ask_before_workspace_writes: bool = True
-    ask_before_commands: bool = True
-    deny_privilege_escalation: bool = True
-
-
-@dataclass(slots=True)
-class SkillsConfig:
-    enabled: bool = True
-    roots: list[Path] = field(
-        default_factory=lambda: [
-            _expand("~/.local/share/local-agent/skills"),
-            _expand("./skills"),
-        ]
-    )
-    auto_select: bool = False
-
-
-@dataclass(slots=True)
-class ToolsConfig:
-    filesystem: bool = True
-    terminal: bool = True
-    browser: bool = False
-    http: bool = False
-    memory: bool = True
-
-
-@dataclass(slots=True)
-class AppConfig:
-    model: ModelConfig = field(default_factory=ModelConfig)
-    app: AppSection = field(default_factory=AppSection)
-    agent: AgentConfig = field(default_factory=AgentConfig)
-    workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
-    sandbox: SandboxConfig = field(default_factory=SandboxConfig)
-    permissions: PermissionsConfig = field(default_factory=PermissionsConfig)
-    skills: SkillsConfig = field(default_factory=SkillsConfig)
-    tools: ToolsConfig = field(default_factory=ToolsConfig)
-    #: File the values were loaded from (None when pure defaults/env only).
-    source_path: Path | None = None
-    #: Top-level TOML sections not recognized by the loader.
-    unknown_sections: list[str] = field(default_factory=list)
-
-
-@dataclass(frozen=True, slots=True)
-class ConfigIssue:
-    """One actionable configuration problem."""
-
-    severity: str  # "error" | "warning"
-    field: str
-    message: str
-
-
-def _expand(value: str | Path) -> Path:
-    """Expand ``~`` and resolve relative paths against the project root."""
-    p = Path(value).expanduser()
-    if not p.is_absolute():
-        p = PROJECT_ROOT / p
-    return Path(os.path.normpath(p))
-
-
-_HINTS: dict[type, dict[str, typing.Any]] = {}
-
-
-def _hints(cls: type) -> dict[str, typing.Any]:
-    if cls not in _HINTS:
-        _HINTS[cls] = typing.get_type_hints(cls)
-    return _HINTS[cls]
-
-
-def _coerce(name: str, value: typing.Any, typ: typing.Any) -> typing.Any:
-    """Coerce one TOML value to the declared field type, strictly."""
-    if typ is Path:
-        if not isinstance(value, (str, Path)):
-            raise TypeError(f"expected a path string, got {type(value).__name__}")
-        return _expand(str(value))
-    origin = typing.get_origin(typ)
-    if origin is list:
-        (item_typ,) = typing.get_args(typ)
-        if not isinstance(value, list):
-            raise TypeError("expected a list")
-        return [_coerce(name, v, item_typ) for v in value]
-    if typ is bool:
-        if not isinstance(value, bool):
-            raise TypeError("expected a boolean (true/false)")
-        return value
-    if typ is int:
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise TypeError("expected an integer")
-        return value
-    if typ is float:
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise TypeError("expected a number")
-        return float(value)
-    if typ is str:
-        if not isinstance(value, str):
-            raise TypeError("expected a string")
-        return value
-    if isinstance(typ, types.UnionType) or origin is typing.Union:
-        args = typing.get_args(typ)
-        none_allowed = type(None) in args
-        if value is None:
-            if none_allowed:
-                return None
-            raise TypeError("expected a value, got null")
-        concrete = [a for a in args if a is not type(None)]
-        if len(concrete) == 1:
-            return _coerce(name, value, concrete[0])
-        raise TypeError("unsupported union type")
-    raise TypeError(f"unsupported field type: {typ!r}")
-
-
-def _sections(config: AppConfig) -> list[tuple[str, object]]:
-    return [
-        ("model", config.model),
-        ("app", config.app),
-        ("agent", config.agent),
-        ("workspace", config.workspace),
-        ("sandbox", config.sandbox),
-        ("permissions", config.permissions),
-        ("skills", config.skills),
-        ("tools", config.tools),
-    ]
-
-
-_SECTION_NAMES = frozenset(name for name, _ in _sections(AppConfig()))
-
-
-def _apply_section(raw: dict[str, typing.Any], name: str, target: object) -> None:
-    section = raw.get(name, {})
-    if not isinstance(section, dict):
-        raise ConfigError(f"[{name}] must be a table")
-    hints = _hints(type(target))
-    for f in fields(target):
-        if f.name not in section:
-            continue
-        try:
-            value = _coerce(f.name, section[f.name], hints[f.name])
-        except TypeError as exc:
-            raise ConfigError(f"invalid value for [{name}].{f.name}: {exc}") from exc
-        setattr(target, f.name, value)
-
-
-def load_config(path: Path | None = None) -> AppConfig:
-    """Load TOML configuration, merge documented defaults, and resolve paths.
-
-    Supports environment overrides for the endpoint and data directory.
-    Raises :class:`errors.ConfigError` for structural problems only.
-    """
-    cfg_path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
-    raw: dict[str, typing.Any] = {}
-    found = cfg_path.exists()
-    if found:
-        try:
-            raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-        except OSError as exc:
-            raise ConfigError(
-                f"cannot read config file: {cfg_path}", debug_detail=str(exc)
-            ) from exc
-        except tomllib.TOMLDecodeError as exc:
-            raise ConfigError(
-                f"invalid TOML in {cfg_path}", debug_detail=str(exc)
-            ) from exc
-        if not isinstance(raw, dict):
-            raise ConfigError(f"config root must be a table: {cfg_path}")
-    elif path is not None:
-        raise ConfigError(f"config file not found: {cfg_path}")
-
-    config = AppConfig(source_path=cfg_path if found else None)
-    for name, target in _sections(config):
-        _apply_section(raw, name, target)
-    config.unknown_sections = sorted(k for k in raw if k not in _SECTION_NAMES)
-
-    # Environment overrides (endpoint and data directory only).
-    env_url = os.environ.get(ENV_BASE_URL) or os.environ.get(ENV_BASE_URL_LEGACY)
-    if env_url and env_url.strip():
-        config.model.base_url = env_url.strip()
-    env_dir = os.environ.get(ENV_DATA_DIR)
-    if env_dir and env_dir.strip():
-        config.app.data_dir = _expand(env_dir)
-
-    # Cross-section sync: [permissions] owns the approval mode; the agent
-    # context budget falls back to [app].max_context_tokens when unset.
-    config.agent.approval_mode = config.permissions.approval_mode
-    if config.agent.max_context_tokens is None:
-        config.agent.max_context_tokens = config.app.max_context_tokens
-    return config
-
-
-def validate_config(config: AppConfig) -> list[ConfigIssue]:
-    """Validate endpoint URLs, limits, roots, tools, skills, and sandbox.
-
-    Returns actionable issues; error-severity issues must prevent the
-    affected capability from starting.
-    """
-    issues: list[ConfigIssue] = []
-
-    def err(f: str, m: str) -> None:
-        issues.append(ConfigIssue("error", f, m))
-
-    def warn(f: str, m: str) -> None:
-        issues.append(ConfigIssue("warning", f, m))
-
-    m = config.model
-    parsed = urlparse(m.base_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        err("model.base_url", "must be an http(s) URL with a host")
-    if not m.model.strip():
-        err("model.model", "must be a non-empty model id")
-    if m.temperature is not None and not (0.0 <= m.temperature <= 2.0):
-        err("model.temperature", "must be between 0 and 2 (or null for server default)")
-    if m.request_timeout <= 0:
-        err("model.request_timeout", "must be positive")
-
-    a = config.app
-    if a.default_mode not in VALID_MODES:
-        err("app.default_mode", f"must be one of: {', '.join(sorted(VALID_MODES))}")
-    if a.max_context_tokens <= 0:
-        err("app.max_context_tokens", "must be positive")
-
-    ag = config.agent
-    if ag.max_steps <= 0:
-        err("agent.max_steps", "must be positive")
-    if ag.max_tool_calls <= 0:
-        err("agent.max_tool_calls", "must be positive")
-    if ag.max_parallel_tools < 1:
-        err("agent.max_parallel_tools", "must be at least 1")
-    if ag.tool_timeout_seconds <= 0:
-        err("agent.tool_timeout_seconds", "must be positive")
-    if ag.max_tool_output_chars <= 0:
-        err("agent.max_tool_output_chars", "must be positive")
-    if ag.max_aggregate_tool_output_chars < ag.max_tool_output_chars:
-        err(
-            "agent.max_aggregate_tool_output_chars",
-            "must be at least agent.max_tool_output_chars",
-        )
-    if ag.approval_mode not in VALID_APPROVAL_MODES:
-        err("permissions.approval_mode", f"must be one of: {', '.join(sorted(VALID_APPROVAL_MODES))}")
-    if ag.max_context_tokens is not None and ag.max_context_tokens <= 0:
-        err("agent.max_context_tokens", "must be positive when set")
-
-    w = config.workspace
-    if not w.allowed_roots:
-        err("workspace.allowed_roots", "at least one authorized root is required")
-    for root in w.allowed_roots:
-        if not root.exists():
-            warn("workspace.allowed_roots", f"root does not exist yet: {root}")
-    if w.default_root not in w.allowed_roots:
-        warn("workspace.default_root", "default root is not listed in allowed_roots")
-
-    s = config.sandbox
-    if s.default_profile not in VALID_PROFILES:
-        err("sandbox.default_profile", f"must be one of: {', '.join(sorted(VALID_PROFILES))}")
-    if s.network and s.default_profile == "workspace":
-        warn(
-            "sandbox.network",
-            "network=true with the workspace profile: a network namespace is "
-            "not egress filtering; prefer the workspace-network profile with "
-            "an explicit destination policy",
-        )
-
-    sk = config.skills
-    if sk.enabled and not sk.roots:
-        err("skills.roots", "at least one skill root is required when skills are enabled")
-
-    for name in config.unknown_sections:
-        warn("config", f"unknown section [{name}] ignored")
-
-    return issues
-
-##############################################################################
-# FILE: errors.py
-##############################################################################
-"""Typed errors for the local agent harness (spec §13).
-
-Expected operational failures map onto these types.  Stack traces stay in
-local debug logs only; ``user_message`` must never contain environment
-variables, credentials, full host paths, or authorization headers, because
-it may be shown to the user and fed back into model context.
-"""
-from __future__ import annotations
-
-
-class HarnessError(Exception):
-    """Base class for all harness errors."""
-
-    #: Short, safe, user-visible description.
-    user_message: str = "Operation failed."
-
-    def __init__(self, message: str = "", *, debug_detail: str = "") -> None:
-        super().__init__(message or self.user_message)
-        self.message = message or self.user_message
-        #: Internal detail for local debug logs only. Never sent to the model.
-        self.debug_detail = debug_detail
-
-
-class ModelUnavailable(HarnessError):
-    user_message = "The model server is not reachable."
-
-
-class ModelProtocolError(HarnessError):
-    user_message = "The model server returned an unexpected response."
-
-
-class InvalidToolCall(HarnessError):
-    user_message = "The model requested an invalid tool call."
-
-
-class ToolNotFound(HarnessError):
-    user_message = "The requested tool is not available."
-
-
-class ToolValidationError(HarnessError):
-    user_message = "The tool call arguments are invalid."
-
-
-class PermissionDenied(HarnessError):
-    user_message = "The action was denied by policy."
-
-
-class ApprovalTimeout(HarnessError):
-    user_message = "No approval decision was received in time."
-
-
-class SandboxUnavailable(HarnessError):
-    user_message = "The sandbox is unavailable; the action was blocked."
-
-
-class SandboxExecutionError(HarnessError):
-    user_message = "The sandboxed command failed to execute."
-
-
-class ToolTimeout(HarnessError):
-    user_message = "The tool exceeded its time limit."
-
-
-class ToolOutputLimitExceeded(HarnessError):
-    user_message = "The tool output exceeded the configured limit."
-
-
-class WorkspaceViolation(HarnessError):
-    user_message = "The path is outside the authorized workspace."
-
-
-class SkillLoadError(HarnessError):
-    user_message = "The skill could not be loaded."
-
-
-class StorageError(HarnessError):
-    user_message = "Local storage operation failed."
-
-
-class AgentStepLimitExceeded(HarnessError):
-    user_message = "The agent reached its step or tool-call limit."
-
-
-class AgentCancelled(HarnessError):
-    user_message = "The agent run was cancelled."
-
-
-class ConfigError(HarnessError):
-    user_message = "The configuration is invalid."
-
-##############################################################################
 # FILE: main.py
 ##############################################################################
 #!/usr/bin/env python3
@@ -2409,7 +2637,7 @@ Usage:
     python main.py [path/to/settings.toml]
 
 Environment overrides: LOCAL_AGENT_BASE_URL (legacy BCHAT_URL),
-LOCAL_AGENT_DATA_DIR.
+LOCAL_AGENT_WORKSPACE (workspace root), LOCAL_AGENT_DATA_DIR.
 """
 from __future__ import annotations
 
@@ -2946,7 +3174,10 @@ def _get_client() -> httpx.AsyncClient:
         _client = _client_factory()
     else:
         _client = httpx.AsyncClient(
-            timeout=httpx.Timeout(_settings.request_timeout, connect=10.0)
+            timeout=httpx.Timeout(_settings.request_timeout, connect=10.0),
+            # Review optimization #11: bound the pool — one model stream at a
+            # time plus a little headroom; never an unbounded connection set.
+            limits=httpx.Limits(max_connections=2),
         )
     return _client
 
@@ -3106,6 +3337,14 @@ def assemble_response(events: Sequence[ModelEvent]) -> ModelResponse:
         try:
             arguments = json.loads(raw) if raw else {}
         except ValueError as exc:
+            if response.finish_reason == "length":
+                # Review #8: the stream hit the output-token limit, so the tool
+                # call arguments were cut off mid-JSON.  Report that explicitly
+                # instead of a bare "not valid JSON" protocol error.
+                raise ModelProtocolError(
+                    "output limit reached: the response was truncated, so the "
+                    "tool call arguments are incomplete"
+                ) from exc
             raise ModelProtocolError(
                 "tool call arguments were not valid JSON", debug_detail=str(exc)
             ) from exc
@@ -3188,6 +3427,9 @@ async def stream_chat_completion(
         "model": model,
         "messages": messages_to_provider(messages),
         "stream": True,
+        # Review optimization #10: ask the server to emit a usage chunk so
+        # token accounting arrives reliably (standard OpenAI field).
+        "stream_options": {"include_usage": True},
     }
     if temperature is not None:
         payload["temperature"] = temperature
@@ -3199,16 +3441,18 @@ async def stream_chat_completion(
     url = _settings.base_url.rstrip("/") + "/v1/chat/completions"
     client = _get_client()
     try:
-        async with client.stream("POST", url, json=payload) as response:
+        async with client.stream(
+            "POST", url, json=payload, headers={"Accept": "text/event-stream"}
+        ) as response:
             if response.status_code != 200:
                 await response.aread()
                 yield ModelEvent(
                     kind=ModelEventKind.ERROR, error=f"HTTP {response.status_code}"
                 )
                 return
-            async for event in iter_sse_payloads(response.aiter_lines()):
-                if stop_event is not None and stop_event.is_set():
-                    break
+            # iter_sse_payloads races the next-line fetch against stop_event,
+            # so a stalled stream stops promptly (review #7).
+            async for event in iter_sse_payloads(response.aiter_lines(), stop_event):
                 for normalized in normalize_model_events(event):
                     yield normalized
     except httpx.HTTPError as exc:
@@ -3373,6 +3617,7 @@ line iterator, malformed JSON payloads are skipped, and the terminating
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, AsyncIterator, Mapping
 
@@ -3395,9 +3640,44 @@ def extract_sse_payload(line: str) -> str | None:
     return payload
 
 
-async def iter_sse_payloads(lines: AsyncIterator[str]) -> AsyncIterator[Mapping[str, Any]]:
-    """Decode SSE data lines into JSON objects, skipping malformed records."""
-    async for line in lines:
+async def iter_sse_payloads(
+    lines: AsyncIterator[str], stop_event: asyncio.Event | None = None
+) -> AsyncIterator[Mapping[str, Any]]:
+    """Decode SSE data lines into JSON objects, skipping malformed records.
+
+    When ``stop_event`` is provided, waiting for the next line is raced
+    against it, so a stalled stream stops promptly instead of blocking until
+    the next SSE line arrives (review #7).  Without ``stop_event`` the
+    behaviour is identical to before.
+    """
+    ait = lines.__aiter__()
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return
+        if stop_event is None:
+            try:
+                line = await ait.__anext__()
+            except StopAsyncIteration:
+                return
+        else:
+            line_task = asyncio.ensure_future(ait.__anext__())
+            stop_task = asyncio.ensure_future(stop_event.wait())
+            done, _ = await asyncio.wait(
+                {line_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if stop_task in done:
+                # Cancellation requested while waiting for the next line.
+                line_task.cancel()
+                await asyncio.gather(line_task, return_exceptions=True)
+                return
+            stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
+            try:
+                line = line_task.result()
+            except StopAsyncIteration:
+                return
+            if stop_event.is_set():
+                return  # stop fired around the same time the line arrived
         payload = extract_sse_payload(line)
         if payload is None:
             continue
@@ -3582,6 +3862,8 @@ deny by default; the strictest matching rule wins.  Approval interaction
 from __future__ import annotations
 
 import json
+import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -3598,9 +3880,41 @@ DECISION_DENY = "deny"
 
 # Keys whose values are redacted in audit records.
 _SECRET_KEY_MARKERS = ("token", "password", "cookie", "authorization", "secret", "api_key", "apikey")
+# Review #22: key-based redaction misses credentials embedded inside command
+# strings or file content, so string values are also scrubbed for common
+# credential shapes before truncation (fail-safe: over-redaction is fine).
+_SECRET_VALUE_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"),  # OpenAI-style keys
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),  # GitHub PATs
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key ids
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),  # Slack tokens
+    re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{16,}=*"),
+    # key=value / key: value shapes for secret-like keys.
+    re.compile(
+        r"(?i)\b(api[_-]?key|secret|token|password|passwd|credential)s?"
+        r"(\s*[=:]\s*)(\S+)"
+    ),
+)
+
+
+def _scrub_secrets(text: str) -> str:
+    """Replace common credential shapes in ``text`` with ``<redacted>``."""
+    for pattern in _SECRET_VALUE_PATTERNS:
+        if pattern.groups == 3:
+            # key=value shape: keep the key and operator, redact the value.
+            text = pattern.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", text)
+        else:
+            text = pattern.sub("<redacted>", text)
+    return text
 # Long argument values (file content, patch text) are truncated so audit
 # records stay minimal (spec §6.12).
 _AUDIT_MAX_VALUE_CHARS = 2_000
+# Audit log hardening (review #21): owner-only permissions, a size cap, and
+# bounded rotation so the log cannot grow without limit or leak to others.
+_AUDIT_LOG_MODE = 0o600
+_MAX_AUDIT_LOG_BYTES = 5 * 1024 * 1024  # rotate once the log passes ~5 MiB
+_AUDIT_LOG_BACKUPS = 5  # keep audit.log.1 .. audit.log.<BACKUPS>
 
 
 @dataclass(frozen=True, slots=True)
@@ -3652,8 +3966,14 @@ def _normalize_arguments(arguments: Mapping[str, object]) -> dict:
         lowered = str(key).lower()
         if any(marker in lowered for marker in _SECRET_KEY_MARKERS):
             out[key] = "<redacted>"
-        elif isinstance(value, str) and len(value) > _AUDIT_MAX_VALUE_CHARS:
-            out[key] = value[:_AUDIT_MAX_VALUE_CHARS] + f"... [truncated; {len(value)} chars total]"
+        elif isinstance(value, str):
+            # Review #22: scrub credential shapes embedded in the value
+            # (command strings, file content), then truncate.
+            value = _scrub_secrets(value)
+            if len(value) > _AUDIT_MAX_VALUE_CHARS:
+                out[key] = value[:_AUDIT_MAX_VALUE_CHARS] + f"... [truncated; {len(value)} chars total]"
+            else:
+                out[key] = value
         else:
             out[key] = value
     return out
@@ -3665,7 +3985,6 @@ def classify_tool_action(tool_name: str, arguments: Mapping[str, object]) -> Ris
     Deterministic rules from the tool name/group and argument shape.  The
     model cannot set or lower its own risk level.
     """
-    del arguments  # argument-shape rules are tool-specific; name rules suffice here
     lowered = tool_name.lower()
     # Privilege escalation and host-level operations are always high.
     if any(
@@ -3676,10 +3995,16 @@ def classify_tool_action(tool_name: str, arguments: Mapping[str, object]) -> Ris
     # Write-capable filesystem operations.
     if any(marker in lowered for marker in ("write", "edit", "patch", "delete", "remove")):
         return "medium"
-    # Browser automation is network-capable: high.  HTTP APIs: medium.
+    # Browser automation is network-capable: high.  HTTP APIs: medium — but
+    # review #12: a non-idempotent method mutates remote state or can
+    # exfiltrate data through the request body, so it is high risk.
     if "browser" in lowered:
         return "high"
     if lowered.startswith("http"):
+        raw_method = arguments.get("method") if isinstance(arguments, Mapping) else None
+        method = raw_method.strip().upper() if isinstance(raw_method, str) else "GET"
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            return "high"
         return "medium"
     # Read-only filesystem operations are low risk.
     if any(
@@ -3721,6 +4046,16 @@ def evaluate_permission(action: ToolAction, policy: PermissionPolicy) -> Permiss
         return PermissionDecision(DECISION_DENY, "privilege escalation denied")
     if policy.approval_mode == "auto" and not _looks_like_escalation(name):
         return PermissionDecision(DECISION_ALLOW, "auto mode")
+    # Review #27: ask_before_commands governs command-like high-risk actions
+    # (the knob was previously ignored — high risk always asked).  Symmetric
+    # with how ask_before_workspace_writes governs medium-risk writes; the
+    # privilege-escalation deny above still wins.
+    if (
+        not policy.ask_before_commands
+        and not _looks_like_escalation(name)
+        and _looks_like_command(name)
+    ):
+        return PermissionDecision(DECISION_ALLOW, "commands permitted by policy")
     return PermissionDecision(DECISION_ASK, "high-risk action requires approval")
 
 
@@ -3729,6 +4064,12 @@ def _looks_like_escalation(tool_name: str) -> bool:
         marker in tool_name.lower()
         for marker in ("sudo", "pkexec", "privilege", "system_service", "kernel")
     )
+
+
+def _looks_like_command(tool_name: str) -> bool:
+    """Command-like tool names (the terminal tool; review #27)."""
+    lowered = tool_name.lower()
+    return any(marker in lowered for marker in ("command", "shell", "terminal"))
 
 
 _audit_path: Path | None = None
@@ -3740,6 +4081,26 @@ def configure_audit_log(path: Path | None) -> None:
     _audit_path = Path(path) if path is not None else None
 
 
+def _rotate_audit_log() -> None:
+    """Rotate ``audit.log`` past the size cap, keeping bounded backups.
+
+    ``audit.log`` -> ``audit.log.1`` -> ... -> ``audit.log.N`` (oldest dropped).
+    Best-effort: rotation failures never break the agent loop.
+    """
+    if _audit_path is None:
+        return
+    try:
+        if _audit_path.stat().st_size < _MAX_AUDIT_LOG_BYTES:
+            return
+        for i in range(_AUDIT_LOG_BACKUPS - 1, 0, -1):
+            src = _audit_path.with_name(f"{_audit_path.name}.{i}")
+            if src.exists():
+                src.replace(_audit_path.with_name(f"{_audit_path.name}.{i + 1}"))
+        _audit_path.replace(_audit_path.with_name(f"{_audit_path.name}.1"))
+    except OSError:
+        pass
+
+
 def record_audit_event(
     action: ToolAction,
     decision: PermissionDecision,
@@ -3749,6 +4110,10 @@ def record_audit_event(
 
     Records timestamp, tool, normalized (redacted) arguments, policy
     decision, and outcome.  Failures never break the agent loop.
+
+    Hardening (review #21): the log is created and appended owner-only
+    (0600), rotated once it passes the size cap, and kept to a bounded
+    number of backups so it cannot grow without limit.
     """
     if _audit_path is None:
         return
@@ -3764,8 +4129,17 @@ def record_audit_event(
             "error_code": getattr(result, "error_code", None),
         }
         _audit_path.parent.mkdir(parents=True, exist_ok=True)
-        with _audit_path.open("a", encoding="utf-8") as fh:
+        _rotate_audit_log()
+        # O_CREAT|O_APPEND with mode 0600 creates the log owner-only; the
+        # chmod below also repairs a pre-existing log with looser perms and
+        # defeats an unusual umask reducing the creation mode.
+        fd = os.open(str(_audit_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, _AUDIT_LOG_MODE)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, default=str, sort_keys=True) + "\n")
+        try:
+            os.chmod(_audit_path, _AUDIT_LOG_MODE)
+        except OSError:
+            pass
     except OSError:
         pass
 
@@ -3981,6 +4355,10 @@ def _with_prlimit(profile: SandboxProfile, command: Sequence[str]) -> list[str]:
         flags.append(f"--fsize={profile.rlimit_fsize}")
     if profile.rlimit_nofile is not None:
         flags.append(f"--nofile={profile.rlimit_nofile}")
+    if profile.rlimit_as is not None:
+        # RAM-first: bound the address space so a runaway allocation cannot
+        # exhaust host memory.  --as is virtual memory (RLIMIT_AS).
+        flags.append(f"--as={profile.rlimit_as}")
     command = list(command)
     if not flags:
         return command
@@ -4273,6 +4651,15 @@ WORKSPACE_MOUNT_POINT = "/workspace"
 # limit is not applied (documented as unavailable).
 _LIMIT_SENTINEL = None
 
+# Default cap on a sandboxed command's virtual address space (bytes), applied
+# via ``prlimit --as`` (RAM-first: a runaway allocation must never be able to
+# exhaust host RAM).  Generous enough for ordinary builds/scripts, low enough
+# to bound a single misbehaving process.  ``None`` disables the cap.  Note:
+# RLIMIT_AS bounds the whole address space, so programs that merely *reserve*
+# large virtual memory (some JVMs/Go binaries) count against it; raise or clear
+# this value in the profile if a legitimate workload trips it.
+DEFAULT_RLIMIT_AS_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
+
 
 @dataclass(frozen=True, slots=True)
 class SandboxProfile:
@@ -4294,6 +4681,7 @@ class SandboxProfile:
     rlimit_nproc: int | None = 1024
     rlimit_fsize: int | None = None
     rlimit_nofile: int | None = 4096
+    rlimit_as: int | None = DEFAULT_RLIMIT_AS_BYTES
     description: str = ""
 
     def __post_init__(self) -> None:
@@ -4305,6 +4693,8 @@ class SandboxProfile:
             raise ValueError("max_output_bytes must be positive")
         if self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
+        if self.rlimit_as is not None and self.rlimit_as <= 0:
+            raise ValueError("rlimit_as must be positive (or None to disable)")
 
 
 def _workspace_profile() -> SandboxProfile:
@@ -4802,7 +5192,7 @@ from pathlib import Path
 
 from errors import StorageError
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _MIGRATIONS: list[tuple[int, str]] = [
     (
@@ -4876,6 +5266,12 @@ CREATE TABLE IF NOT EXISTS notes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes (updated_at DESC);
+""",
+    ),
+    (
+        3,
+        """
+ALTER TABLE messages ADD COLUMN tool_call_id TEXT;
 """,
     ),
 ]
@@ -5087,7 +5483,7 @@ class SessionStore:
                     role=m["role"],
                     content=m["content"],
                     created_at=float(m["created_at"]),
-                    tool_call_id=None,
+                    tool_call_id=m["tool_call_id"],
                     metadata=metadata,
                 )
             )
@@ -5155,8 +5551,9 @@ class SessionStore:
         try:
             with self._db.conn:  # transaction: message + session bookkeeping
                 self._db.conn.execute(
-                    "INSERT INTO messages (id, session_id, sequence, role, content, metadata_json, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO messages (id, session_id, sequence, role, content, metadata_json,"
+                    " tool_call_id, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         message.id,
                         session_id,
@@ -5164,6 +5561,7 @@ class SessionStore:
                         message.role,
                         message.content,
                         json.dumps(message.metadata),
+                        message.tool_call_id,
                         message.created_at,
                     ),
                 )
@@ -5187,6 +5585,27 @@ class SessionStore:
 # FILE: tests/__init__.py
 ##############################################################################
 """tests"""
+
+##############################################################################
+# FILE: tests/conftest.py
+##############################################################################
+"""Shared pytest configuration for the whole test suite.
+
+Review (test gaps): anyio's default ``anyio_backend`` fixture parameterizes
+over *every* installed backend, so the suite would also run on trio — and
+fail, because the harness (Textual, httpx, the asyncio-based tools and the
+agent loop) is asyncio-only.  Pin the backend to asyncio so the suite is
+deterministic regardless of what else is installed.
+"""
+from __future__ import annotations
+
+import pytest
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    """Pin every ``@pytest.mark.anyio`` test to the asyncio backend."""
+    return "asyncio"
 
 ##############################################################################
 # FILE: tests/integration/test_agent_loop.py
@@ -5215,7 +5634,7 @@ from agent.loop import (
     should_continue,
 )
 from agent.state import AgentConfig, AgentState
-from model.schemas import ModelEvent, ModelEventKind, ModelResponse, ToolCallDelta
+from model.schemas import ChatMessage, ModelEvent, ModelEventKind, ModelResponse, ToolCallDelta
 from permissions.approval import ApprovalResult, set_approval_handler
 from permissions.policy import PermissionPolicy
 from storage.sessions import Session
@@ -5466,6 +5885,61 @@ class TestRunAgent:
         assert result.tool_calls == 2  # two allowed, third refused
 
     @pytest.mark.anyio
+    async def test_aggregate_limit_reports_concrete_numbers(self, monkeypatch, workspace):
+        # Review #11: hitting the aggregate tool-output budget reports the
+        # concrete counts instead of a bare message.
+        install_fake_stream(
+            monkeypatch, [tool_call_events("read_file", {"path": "README.md"})]
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(max_steps=10, max_aggregate_tool_output_chars=1),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "failed"
+        assert "aggregate tool output limit reached" in (result.error or "")
+        assert ">" in (result.error or "")  # reports "N > limit characters"
+
+    @pytest.mark.anyio
+    async def test_stop_after_tool_call_closes_orphan_group(self, monkeypatch, workspace):
+        """Review #9/#10: stopping after the assistant requested a tool call
+        but before results were appended must not leave an unanswered
+        ``tool_calls`` group in the session (providers reject that shape on
+        the next request).  A synthetic, explicitly-cancelled result closes it.
+        """
+        install_fake_stream(
+            monkeypatch,
+            [tool_call_events("read_file", {"path": "README.md"}, call_id="c-orphan")],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(max_steps=1),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "failed"
+        assert result.tool_calls == 0  # the call never executed
+        last = session.messages[-1]
+        assert last.role == "tool"
+        assert last.tool_call_id == "c-orphan"
+        assert last.metadata.get("synthetic") is True
+        assert last.metadata.get("ok") is False
+        # History is provider-coherent: every assistant tool_call is answered.
+        for i, m in enumerate(session.messages):
+            if m.role == "assistant" and m.metadata.get("tool_calls"):
+                answered = {
+                    x.tool_call_id for x in session.messages[i + 1 :] if x.role == "tool"
+                }
+                assert all(c["id"] in answered for c in m.metadata["tool_calls"])
+
+    @pytest.mark.anyio
     async def test_cancel_before_start(self, monkeypatch, workspace):
         install_fake_stream(monkeypatch, [content_events("never")])
         session = make_session()
@@ -5609,6 +6083,116 @@ class TestApprovalFlow:
         assert not result[0].ok
         assert result[0].error_code == "approval_denied"
         assert not TestApprovalFlow.WriteTool.executed
+
+    @pytest.mark.anyio
+    async def test_cancel_during_approval_closes_tool_calls(self, monkeypatch, workspace):
+        """Review #5/#40: cancelling the run task while an approval is pending
+        (the Esc / Ctrl+Q path) must not leave the assistant's tool_calls
+        unanswered in the session — the group is closed with a synthetic
+        cancelled result and the cancellation propagates."""
+        install_fake_stream(
+            monkeypatch,
+            [tool_call_events("write_file", {"path": "a.txt", "content": "x"})],
+        )
+        session = make_session()
+        config = make_config(approval_mode="ask", enabled_tools=["write_file"])
+        policy = PermissionPolicy(
+            approval_mode="ask", known_tools=frozenset(["write_file"])
+        )
+        started = asyncio.Event()
+
+        async def blocking_handler(request):
+            started.set()
+            await asyncio.sleep(3600)  # cancelled while pending
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(blocking_handler)
+        try:
+            task = asyncio.create_task(
+                run_agent(
+                    session,
+                    "write a.txt",
+                    config,
+                    None,
+                    asyncio.Event(),
+                    policy=policy,
+                    workspace=workspace,
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            set_approval_handler(None)
+
+        # The assistant tool-call group must be answered, not orphaned.
+        groups = [
+            m
+            for m in session.messages
+            if m.role == "assistant" and m.metadata and m.metadata.get("tool_calls")
+        ]
+        assert groups, "expected an assistant message with tool_calls"
+        answered = {m.tool_call_id for m in session.messages if m.role == "tool"}
+        for a in groups:
+            call_ids = {c["id"] for c in a.metadata["tool_calls"]}
+            assert call_ids <= answered
+        synth = [m for m in session.messages if m.role == "tool"]
+        assert synth and "cancelled" in synth[-1].content.lower()
+
+    @pytest.mark.anyio
+    async def test_approval_state_drift_after_preview_fails_call(self, workspace):
+        """Review #20: when the tool's state fingerprint changes between the
+        approval preview and the post-approval re-check, the approved action
+        must NOT execute (the displayed diff is stale)."""
+        registry = ToolRegistry()
+        drift = {"n": 0}
+
+        class DriftTool(Tool):
+            executed = False
+
+            def spec(self):
+                return ToolSpec(
+                    name="write_file",
+                    description="Write a file.",
+                    parameters={
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                        "required": ["path", "content"],
+                    },
+                    risk="medium",
+                    group="filesystem",
+                )
+
+            async def state_fingerprint(self, arguments, context):
+                drift["n"] += 1
+                # First capture: pre-approval state; re-check: external drift.
+                return "fp-before" if drift["n"] == 1 else "fp-after"
+
+            async def execute(self, arguments, context):
+                DriftTool.executed = True
+                return ToolResult(tool_call_id="", name="write_file", content="written", ok=True)
+
+        register_tool(registry, DriftTool())
+        policy = PermissionPolicy(
+            approval_mode="ask", known_tools=frozenset(registry.names())
+        )
+
+        async def handler(request):
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(handler)
+        try:
+            result = await execute_tool_calls(
+                [ToolCall("c1", "write_file", {"path": "a.txt", "content": "x"})],
+                registry,
+                policy,
+            )
+        finally:
+            set_approval_handler(None)
+        assert not result[0].ok
+        assert result[0].error_code == "state_changed"
+        assert not DriftTool.executed
 
     @pytest.mark.anyio
     async def test_approval_timeout_denies(self, workspace):
@@ -5788,6 +6372,40 @@ class TestExecuteToolCalls:
         assert not results[0].ok
         assert results[0].error_code == "tool_error"
         assert "secret internal detail" not in results[0].content
+
+    @pytest.mark.anyio
+    async def test_central_output_cap_bounds_tool_results(self, workspace):
+        # Review #30: max_output_chars is enforced centrally in
+        # execute_tool_calls, so even a tool without its own cap is bounded.
+        class Big(Tool):
+            def spec(self):
+                return ToolSpec(
+                    name="big_read",
+                    description="Returns a lot of text.",
+                    parameters={"type": "object", "properties": {}},
+                    risk="low",
+                    group="filesystem",
+                    parallel_safe=True,
+                )
+
+            async def execute(self, arguments, context):
+                return ToolResult(tool_call_id="", name="big_read", content="x" * 5000, ok=True)
+
+        registry = self._registry()
+        register_tool(registry, Big())
+        policy = PermissionPolicy(known_tools=frozenset(registry.names()))
+        context = ToolContext(session_id="s", workspace=workspace)
+        context.extra["max_output_chars"] = 100
+        results = await execute_tool_calls(
+            [ToolCall("c1", "big_read", {})],
+            registry,
+            policy,
+            context=context,
+        )
+        assert len(results) == 1
+        assert results[0].content.startswith("x" * 100)
+        assert "[truncated: tool output exceeded 100 characters]" in results[0].content
+        assert len(results[0].content) < 5000
 
 class TestStep4FileModification:
     """Spec §6.6/§16 Phase 4: full turns that modify files through the
@@ -6507,6 +7125,67 @@ class TestStep7Memory:
         assert len(session.messages) == before + 1  # + the turn's assistant reply
         assert session.messages[-2].content == "final question"
 
+
+class TestCloseOpenToolCalls:
+    """Unit tests for the orphan-closing helper (review #9/#10)."""
+
+    @staticmethod
+    def _assistant_with_calls(*call_ids: str) -> ChatMessage:
+        return ChatMessage.create(
+            "assistant",
+            "",
+            metadata={
+                "tool_calls": [
+                    {
+                        "id": cid,
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                    }
+                    for cid in call_ids
+                ]
+            },
+        )
+
+    def test_fills_missing_results(self):
+        session = make_session()
+        session.messages.append(self._assistant_with_calls("c1", "c2"))
+        loop_mod._close_open_tool_calls(session, "max_tool_calls (1) reached")
+        tool_msgs = [m for m in session.messages if m.role == "tool"]
+        assert [m.tool_call_id for m in tool_msgs] == ["c1", "c2"]
+        assert all(m.metadata["synthetic"] for m in tool_msgs)
+        assert all(m.metadata["ok"] is False for m in tool_msgs)
+        assert all("max_tool_calls" in m.content for m in tool_msgs)
+
+    def test_noop_when_all_answered(self):
+        session = make_session()
+        session.messages.append(self._assistant_with_calls("c1"))
+        session.messages.append(ChatMessage.create("tool", "r", tool_call_id="c1"))
+        before = len(session.messages)
+        loop_mod._close_open_tool_calls(session, "x")
+        assert len(session.messages) == before
+
+    def test_fills_only_missing(self):
+        session = make_session()
+        session.messages.append(self._assistant_with_calls("c1", "c2"))
+        session.messages.append(ChatMessage.create("tool", "r1", tool_call_id="c1"))
+        loop_mod._close_open_tool_calls(session, "x")
+        synth = [m for m in session.messages if m.metadata.get("synthetic")]
+        assert [m.tool_call_id for m in synth] == ["c2"]
+
+    def test_noop_when_last_is_user(self):
+        session = make_session()
+        session.messages.append(ChatMessage.create("user", "hi"))
+        before = len(session.messages)
+        loop_mod._close_open_tool_calls(session, "x")
+        assert len(session.messages) == before
+
+    def test_noop_when_assistant_has_no_tool_calls(self):
+        session = make_session()
+        session.messages.append(ChatMessage.create("assistant", "final answer"))
+        before = len(session.messages)
+        loop_mod._close_open_tool_calls(session, "x")
+        assert len(session.messages) == before
+
 ##############################################################################
 # FILE: tests/integration/test_basalt_live.py
 ##############################################################################
@@ -7060,6 +7739,67 @@ async def test_stop_event_breaks_stream_midway(mock_server):
 
 
 @pytest.mark.anyio
+async def test_stop_event_stops_a_stalled_stream_promptly(mock_server):
+    # Review #7: waiting for the next line is raced against stop_event, so a
+    # stalled stream stops promptly instead of blocking until the next line.
+    stop = asyncio.Event()
+
+    async def gen():
+        yield sse_chunk('{"choices": [{"delta": {"content": "0"}}]}')
+        await asyncio.sleep(5)  # stall: no further lines for a long time
+        yield sse_chunk('{"choices": [{"delta": {"content": "1"}}]}')
+
+    def handler(request):
+        return httpx.Response(200, content=gen())
+
+    mock_server["handler"] = handler
+
+    async def cancel_soon():
+        await asyncio.sleep(0.1)  # let the first chunk stream, then cancel
+        stop.set()
+
+    cancel_task = asyncio.create_task(cancel_soon())
+
+    async def collect():
+        return [
+            e
+            async for e in client_mod.stream_chat_completion(
+                [ChatMessage.create("user", "hi")], model="m", stop_event=stop
+            )
+        ]
+
+    # If the race did not work this would block for the full 5s stall; the
+    # wait_for turns that into a fast failure instead of a hang.
+    events = await asyncio.wait_for(collect(), timeout=2)
+    await cancel_task
+    content = "".join(e.text for e in events if e.kind == ModelEventKind.CONTENT_DELTA)
+    assert content == "0"
+
+
+def test_finish_length_truncated_tool_call_reports_output_limit():
+    # Review #8: a tool call cut off by the output-token limit must surface a
+    # clear "output limit reached" error, not a bare JSON parse failure.
+    from model.client import assemble_response
+    from model.schemas import ModelEvent, ToolCallDelta
+
+    events = [
+        ModelEvent(
+            kind=ModelEventKind.TOOL_CALL_DELTA,
+            delta=ToolCallDelta(
+                index=0,
+                call_id="c1",
+                name="read_file",
+                arguments_fragment='{"path": "/tm',  # cut off mid-JSON
+            ),
+        ),
+        ModelEvent(kind=ModelEventKind.FINISH, finish_reason="length"),
+    ]
+    with pytest.raises(ModelProtocolError) as exc_info:
+        assemble_response(events)
+    assert "output limit reached" in str(exc_info.value)
+
+
+@pytest.mark.anyio
 async def test_http_error_becomes_error_event(mock_server):
     def handler(request):
         return httpx.Response(500, text="boom")
@@ -7321,6 +8061,124 @@ async def test_agent_turn_leaves_no_network_resources(tmp_path, monkeypatch):
         assert ctx.extra.get("browser_worker") is None
 
 ##############################################################################
+# FILE: tests/integration/test_turn_bounds.py
+##############################################################################
+"""Cross-turn structural bounds (review test gap: memory-leak/RSS test).
+
+Raw RSS assertions are flaky on shared CI runners (the process carries the
+whole Textual/httpx import surface), so this checks the structural
+invariants that would actually cause an unbounded leak across turns:
+
+* per-run registry (``agent.loop._ACTIVE_RUNS``) is empty after each turn;
+* asyncio tasks do not accumulate across turns;
+* the session history grows by exactly the scripted amount (nothing else
+  is retained per turn);
+* every turn completes.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import pytest
+
+import agent.loop as loop_mod
+from agent.loop import run_agent
+from agent.state import AgentConfig
+from model.schemas import ModelEvent, ModelEventKind, ToolCallDelta
+from storage.sessions import Session
+
+
+def make_session() -> Session:
+    return Session(
+        id="s-bounds",
+        title=None,
+        created_at=time.time(),
+        updated_at=time.time(),
+        model="test-model",
+        system_prompt_id=None,
+        settings_json="{}",
+    )
+
+
+def install_alternating_stream(monkeypatch):
+    """Even calls request one read_file call; odd calls answer with text."""
+    state = {"n": 0}
+
+    async def fake(
+        messages, model="", tools=None, temperature=None, max_tokens=None, stop_event=None
+    ):
+        n = state["n"]
+        state["n"] += 1
+        if stop_event is not None and stop_event.is_set():
+            return
+        if n % 2 == 0:
+            yield ModelEvent(
+                kind=ModelEventKind.TOOL_CALL_DELTA,
+                delta=ToolCallDelta(
+                    index=0,
+                    call_id=f"call-{n}",
+                    name="read_file",
+                    arguments_fragment=json.dumps({"path": "README.md"}),
+                ),
+            )
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="tool_calls")
+        else:
+            yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="done")
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    return state
+
+
+@pytest.fixture()
+def workspace(tmp_path):
+    (tmp_path / "README.md").write_text("# Workspace\nhello\n")
+    return tmp_path
+
+
+@pytest.mark.anyio
+async def test_repeated_turns_do_not_accumulate_run_state(monkeypatch, workspace):
+    install_alternating_stream(monkeypatch)
+    config = AgentConfig(
+        max_steps=5,
+        max_tool_calls=10,
+        approval_mode="ask",
+        enabled_tools=["read_file"],
+    )
+    session = make_session()
+    turns = 10
+
+    baseline_tasks = {t for t in asyncio.all_tasks() if not t.done()}
+    for i in range(turns):
+        cancel = asyncio.Event()
+        result = await run_agent(
+            session,
+            f"prompt {i}",
+            config,
+            None,
+            cancel,
+            workspace=workspace,
+        )
+        assert result.status == "completed", result.error
+        # Per-run state is released after every turn.
+        assert loop_mod._ACTIVE_RUNS == {}
+        # Each turn contributes exactly: user + assistant(tool_calls) +
+        # tool result + assistant(answer) = 4 messages.
+        assert len(session.messages) == 4 * (i + 1)
+        # No task accumulation beyond the baseline.
+        live = {t for t in asyncio.all_tasks() if not t.done()} - baseline_tasks
+        assert not live, f"tasks leaked after turn {i}: {live}"
+
+    # The persisted shape stays coherent: every assistant tool_calls group
+    # is answered.
+    answered = {m.tool_call_id for m in session.messages if m.role == "tool"}
+    for m in session.messages:
+        if m.role == "assistant" and m.metadata and m.metadata.get("tool_calls"):
+            assert {c["id"] for c in m.metadata["tool_calls"]} <= answered
+
+##############################################################################
 # FILE: tests/integration/test_ui_smoke.py
 ##############################################################################
 """Headless UI smoke tests for the migrated chat interface (spec §11, §15).
@@ -7342,7 +8200,7 @@ from memory.manager import MemoryStore
 from storage.database import initialize_database
 from storage.sessions import SessionStore
 from ui.chat import ChatApp, Prompt
-from ui.messages import AssistantMsg, ToolActivityMsg, UserMsg
+from ui.messages import AssistantMsg, SysMsg, ToolActivityMsg, UserMsg
 
 
 def make_host(tmp_path):
@@ -7652,6 +8510,120 @@ async def test_agent_command_requires_approval_and_deny_blocks(tmp_path, monkeyp
         )
         tool_msgs = [m for m in session.messages if m.role == "tool"]
         assert tool_msgs and "approval denied" in tool_msgs[0].content
+
+
+def _approval_run_setup(tmp_path, monkeypatch):
+    """Wire a fake model stream that requests one ``run_command`` call, so an
+    approval prompt appears in agent mode.  Returns ``(host, app)``; the
+    caller drives Pilot inside ``app.run_test()``.
+    """
+    import agent.loop as loop_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    async def fake(*args, **kwargs):
+        yield ModelEvent(
+            kind=ModelEventKind.TOOL_CALL_DELTA,
+            delta=ToolCallDelta(
+                index=0,
+                call_id="c1",
+                name="run_command",
+                arguments_fragment='{"command": "echo hi"}',
+            ),
+        )
+        yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="tool_calls")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    host.services.config.workspace.default_root = ws
+    return host, ChatApp(host)
+
+
+async def _submit_and_wait_for_approval(app, pilot):
+    """Enter agent mode, submit a prompt, and wait for the approval prompt."""
+    from ui.chat import ApprovalPrompt
+
+    prompt = app.query_one(Prompt)
+    prompt.text = "/agent"
+    prompt.post_message(Prompt.Submit())
+    await pilot.pause()
+    assert "run_command" in app._enabled_tool_names()
+    prompt.text = "run echo hi"
+    prompt.post_message(Prompt.Submit())
+    approval_widget = None
+    for _ in range(200):
+        widgets = list(app.query(ApprovalPrompt))
+        if widgets:
+            approval_widget = widgets[0]
+            break
+        await pilot.pause()
+        await asyncio.sleep(0.01)
+    assert approval_widget is not None, "approval prompt was not shown"
+    return approval_widget
+
+
+@pytest.mark.anyio
+async def test_esc_during_pending_approval_dismisses_prompt(tmp_path, monkeypatch):
+    """Review #40: Esc during a pending approval cancels the run, removes the
+    approval prompt, and leaves the session coherent (no orphaned tool_calls).
+    """
+    from ui.chat import ApprovalPrompt
+
+    host, app = _approval_run_setup(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await _submit_and_wait_for_approval(app, pilot)
+        await pilot.press("escape")
+        for _ in range(400):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        assert not app.generating
+        assert not list(app.query(ApprovalPrompt)), "approval prompt was not dismissed"
+
+    # Whatever rollback/closing happened, the persisted session must not
+    # contain an assistant tool_call group without matching tool results.
+    session = host.services.store.load_session(
+        host.services.store.get_last_session_id()
+    )
+    answered = {m.tool_call_id for m in session.messages if m.role == "tool"}
+    for m in session.messages:
+        if m.role == "assistant" and m.metadata and m.metadata.get("tool_calls"):
+            call_ids = {c["id"] for c in m.metadata["tool_calls"]}
+            assert call_ids <= answered
+
+
+@pytest.mark.anyio
+async def test_ctrl_q_during_pending_approval_does_not_hang(tmp_path, monkeypatch):
+    """Review #5: Ctrl+Q (the built-in quit binding) during a pending approval
+    must not hang or leak: the app exits cleanly, and the cleanup the
+    production shutdown path runs resolves the pending decision as a denial
+    and cancels the run task.
+    """
+    host, app = _approval_run_setup(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        widget = await _submit_and_wait_for_approval(app, pilot)
+        future = widget.decision_future
+        assert future is not None and not future.done()
+        await pilot.press("ctrl+q")
+        await pilot.pause()
+
+    # The production shutdown path (shutdown_application) runs cleanup after
+    # the Textual app exits; replicate that here.
+    await app.cleanup()
+    assert future.done()
+    assert future.result() is False  # a pending approval resolves as denial
+    assert not app._pending_approvals
+    assert app._task is None or app._task.done() or app._task.cancelled()
+
 
 @pytest.mark.anyio
 async def test_write_file_approval_shows_diff_and_approve_writes(tmp_path, monkeypatch):
@@ -8054,6 +9026,209 @@ async def test_server_disconnect_after_partial_content_keeps_answer(tmp_path, mo
         )
         assert [m.role for m in session.messages] == ["user", "assistant"]
 
+
+@pytest.mark.anyio
+async def test_reload_replays_tool_activity_and_skips_blank_bubble(tmp_path):
+    """Review #3: reloading a session must replay tool activity as widgets
+    and must not render a blank assistant bubble for a tool-call-only
+    message (the tool activity below already shows what happened)."""
+    host = make_host(tmp_path)
+    store = host.services.store
+    session = store.create_session(title="tool replay")
+    store.save_message(session.id, ChatMessage.create("user", "read the file"))
+    store.save_message(
+        session.id,
+        ChatMessage.create(
+            "assistant",
+            "",
+            metadata={
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                    }
+                ]
+            },
+        ),
+    )
+    store.save_message(
+        session.id,
+        ChatMessage.create(
+            "tool",
+            "file body",
+            tool_call_id="c1",
+            metadata={"name": "read_file", "ok": True},
+        ),
+    )
+    store.save_message(session.id, ChatMessage.create("assistant", "Here is the file."))
+
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()  # on_mount restores + renders the last session
+        await pilot.pause()
+
+        # The tool message replays as a tool-activity widget.
+        activities = list(app.query(ToolActivityMsg))
+        assert len(activities) == 1
+        # The blank tool-call-only assistant message is skipped; only the
+        # final answer renders as an assistant bubble.
+        assistants = list(app.query(AssistantMsg))
+        assert len(assistants) == 1
+        assert assistants[0].answer.strip() == "Here is the file."
+        # The user message renders too.
+        assert len(list(app.query(UserMsg))) == 1
+
+
+@pytest.mark.anyio
+async def test_load_and_sessions_commands_with_tool_messages(tmp_path):
+    """Test gap: /load and /sessions must work on a session containing tool
+    messages — tool_call_id round-trips through storage, the tool activity
+    replays, and no blank tool-call bubble renders."""
+    host = make_host(tmp_path)
+    store = host.services.store
+
+    # Session with tool activity (created first).
+    tool_session = store.create_session(title="tool chat")
+    store.save_message(tool_session.id, ChatMessage.create("user", "read it"))
+    store.save_message(
+        tool_session.id,
+        ChatMessage.create(
+            "assistant",
+            "",
+            metadata={
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                    }
+                ]
+            },
+        ),
+    )
+    store.save_message(
+        tool_session.id,
+        ChatMessage.create(
+            "tool", "file body", tool_call_id="c1",
+            metadata={"name": "read_file", "ok": True},
+        ),
+    )
+    store.save_message(tool_session.id, ChatMessage.create("assistant", "done"))
+    # A later plain session: it becomes the restored ("last") one.
+    plain_session = store.create_session(title="plain chat")
+    store.save_message(plain_session.id, ChatMessage.create("user", "hi"))
+    store.save_message(plain_session.id, ChatMessage.create("assistant", "hello"))
+
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        # on_mount restores the most recent session (the plain one).
+        assert app.session is not None and app.session.id == plain_session.id
+
+        prompt = app.query_one(Prompt)
+        prompt.text = "/sessions"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = [m.message_text for m in app.query(SysMsg)]
+        assert any("tool chat" in t for t in notices)
+        assert any("plain chat" in t for t in notices)
+
+        # /load N switches to the tool session and replays its activity.
+        summaries = store.list_sessions(limit=15)
+        idx = next(i for i, s in enumerate(summaries, 1) if s.id == tool_session.id)
+        prompt.text = f"/load {idx}"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        await pilot.pause()
+
+        assert app.session.id == tool_session.id
+        activities = list(app.query(ToolActivityMsg))
+        assert len(activities) == 1
+        assistants = list(app.query(AssistantMsg))
+        assert len(assistants) == 1 and assistants[0].answer.strip() == "done"
+        assert len(list(app.query(UserMsg))) == 1
+
+    # tool_call_id round-trips through storage.
+    reloaded = store.load_session(tool_session.id)
+    tool_msgs = [m for m in reloaded.messages if m.role == "tool"]
+    assert tool_msgs and tool_msgs[0].tool_call_id == "c1"
+
+
+@pytest.mark.anyio
+async def test_regen_removes_whole_tool_turn(tmp_path, monkeypatch):
+    """Review #35: regenerating must remove the *entire* last turn (tool
+    activity included), not just the final assistant bubble, so no tool
+    message is orphaned in the persisted history or the transcript."""
+
+    async def fake_stream(*args, **kwargs):
+        yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="regenerated answer")
+        yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "stream_chat_completion", fake_stream)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    store = host.services.store
+    session = store.create_session(title="regen tool turn")
+    store.save_message(session.id, ChatMessage.create("user", "do a thing"))
+    store.save_message(
+        session.id,
+        ChatMessage.create(
+            "assistant",
+            "",
+            metadata={
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                    }
+                ]
+            },
+        ),
+    )
+    store.save_message(
+        session.id,
+        ChatMessage.create(
+            "tool", "file body", tool_call_id="c1",
+            metadata={"name": "read_file", "ok": True},
+        ),
+    )
+    store.save_message(session.id, ChatMessage.create("assistant", "old answer"))
+
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        # Sanity: the session loaded with the full tool turn.
+        assert [m.role for m in app.session.messages] == [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+        ]
+
+        await app.action_regen()
+        for _ in range(200):  # wait for the regenerated answer to settle
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        await pilot.pause()
+
+        # The whole turn (assistant tool-call + tool result + old answer) is
+        # gone; a fresh assistant answer to the same user prompt remains.
+        assert [m.role for m in app.session.messages] == ["user", "assistant"]
+        assert app.session.messages[-1].content == "regenerated answer"
+        # And the persisted history matches — no orphaned tool message.
+        persisted = store.load_session(app.session.id)
+        assert [m.role for m in persisted.messages] == ["user", "assistant"]
+
 ##############################################################################
 # FILE: tests/sandbox/__init__.py
 ##############################################################################
@@ -8123,7 +9298,13 @@ from sandbox.bubblewrap import (
     validate_sandbox_environment,
     validate_workspace_path,
 )
-from sandbox.profiles import WORKSPACE_MOUNT_POINT, get_sandbox_profile
+from sandbox.profiles import (
+    DEFAULT_RLIMIT_AS_BYTES,
+    WORKSPACE_MOUNT_POINT,
+    SandboxProfile,
+    all_profile_names,
+    get_sandbox_profile,
+)
 
 BWRAP_ON_PATH = shutil.which("bwrap") is not None
 
@@ -8278,6 +9459,44 @@ class TestBuildBwrapArgv:
             build_bwrap_argv(
                 profile, tmp_path / "missing", tmp_path, ["/usr/bin/true"], {}
             )
+
+    # -- RAM-first memory limit (#18) -------------------------------------
+
+    def test_workspace_profile_declares_memory_limit(self):
+        # RAM-first: the default profile bounds virtual address space so a
+        # runaway allocation cannot exhaust host RAM.
+        profile = get_sandbox_profile("workspace")
+        assert profile.rlimit_as == DEFAULT_RLIMIT_AS_BYTES
+        assert profile.rlimit_as > 0
+
+    def test_all_profiles_declare_memory_limit(self):
+        for name in all_profile_names():
+            profile = get_sandbox_profile(name)
+            assert profile.rlimit_as is not None and profile.rlimit_as > 0
+
+    def test_memory_limit_is_passed_to_prlimit(self, workspace):
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        if shutil.which("prlimit") is None:
+            pytest.skip("prlimit not on PATH; rlimits documented as not applied")
+        sep = argv.index("--")
+        command_part = argv[sep + 1 :]
+        # prlimit wraps the command and carries the --as virtual-memory cap.
+        assert command_part[0].endswith("prlimit")
+        assert f"--as={DEFAULT_RLIMIT_AS_BYTES}" in command_part
+
+    def test_memory_limit_disabled_when_none(self, workspace):
+        profile = SandboxProfile(name="nomem-test", rlimit_as=None)
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        assert not any(t.startswith("--as=") for t in argv)
+
+    def test_nonpositive_memory_limit_rejected(self):
+        with pytest.raises(ValueError):
+            SandboxProfile(name="bad-mem", rlimit_as=0)
 
 
 # ---------------------------------------------------------------------------
@@ -8907,6 +10126,63 @@ class TestLifecycle:
         assert all(t.spec().risk == "high" for t in tools)
         assert all(not t.spec().parallel_safe for t in tools)
 
+
+class _FakeRequest:
+    def __init__(self, url: str, resource_type: str = "document"):
+        self.url = url
+        self.resource_type = resource_type
+
+
+class _FakeRoute:
+    """Stands in for a Playwright Route; records abort/continue decisions.
+
+    The Playwright engine is not installed offline, so the guard's decision
+    logic is exercised here with a fake route (the real ``page.route`` wiring
+    is verified only when an engine is present).
+    """
+
+    def __init__(self, url: str, resource_type: str = "document"):
+        self.request = _FakeRequest(url, resource_type)
+        self.aborted = False
+        self.continued = False
+
+    async def abort(self, **kwargs):
+        self.aborted = True
+
+    async def continue_(self, **kwargs):
+        self.continued = True
+
+
+class TestNavigationGuard:
+    """#14: document navigations are re-validated against netpolicy, so a
+    link click / form submit / redirect cannot reach a non-public address."""
+
+    @pytest.mark.anyio
+    async def test_blocked_navigation_is_aborted(self):
+        worker = browser_mod.PlaywrightWorker()
+        route = _FakeRoute("http://127.0.0.1:8080/latest/meta-data")
+        await worker._guard_route(route)
+        assert route.aborted
+        assert not route.continued
+
+    @pytest.mark.anyio
+    async def test_allowed_navigation_is_continued(self):
+        worker = browser_mod.PlaywrightWorker()
+        route = _FakeRoute("https://example.com/page")
+        await worker._guard_route(route)
+        assert route.continued
+        assert not route.aborted
+
+    @pytest.mark.anyio
+    async def test_subresource_is_not_revalidated(self):
+        # Sub-resources pass through even on a non-public host; re-resolving
+        # every asset URL would be slow and is not the navigational vector.
+        worker = browser_mod.PlaywrightWorker()
+        route = _FakeRoute("http://127.0.0.1/asset.js", resource_type="script")
+        await worker._guard_route(route)
+        assert route.continued
+        assert not route.aborted
+
 ##############################################################################
 # FILE: tests/unit/test_config_loader.py
 ##############################################################################
@@ -9072,6 +10348,82 @@ allowed_roots = []
         "workspace.allowed_roots",
     } <= errored
 
+
+def test_skill_root_inside_workspace_warns(tmp_path):
+    # Review #25: a skill root inside the workspace is agent-writable, so
+    # validate_config must flag the skill-injection risk.
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    text = f"""
+[workspace]
+default_root = "{ws}"
+allowed_roots = ["{ws}"]
+
+[skills]
+enabled = true
+roots = ["{ws / 'skills'}"]
+"""
+    issues = validate_config(load_config(write_toml(tmp_path, text)))
+    assert any(
+        i.field == "skills.roots" and "skill injection" in i.message for i in issues
+    )
+
+
+def test_skill_root_outside_workspace_not_flagged(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    text = f"""
+[workspace]
+default_root = "{ws}"
+allowed_roots = ["{ws}"]
+
+[skills]
+enabled = true
+roots = ["{tmp_path / 'elsewhere'}"]
+"""
+    issues = validate_config(load_config(write_toml(tmp_path, text)))
+    assert not any(
+        i.field == "skills.roots" and "skill injection" in i.message for i in issues
+    )
+
+def test_terminal_enabled_without_sandbox_warns(tmp_path):
+    # Review #45 + #46: run_command fails closed when [sandbox].enabled is
+    # false, so tools.terminal = true can never actually run — warn about
+    # the inconsistent combination instead of pretending it works.
+    text = """
+[tools]
+terminal = true
+
+[sandbox]
+enabled = false
+"""
+    issues = validate_config(load_config(write_toml(tmp_path, text)))
+    assert any(
+        i.field == "tools.terminal" and i.severity == "warning" for i in issues
+    )
+
+
+def test_missing_skill_root_warns(tmp_path):
+    # Review #45: a non-existent skill root is not fatal (discovery just
+    # matches nothing there) but the user should know.
+    text = f"""
+[skills]
+enabled = true
+roots = ["{tmp_path / 'nope'}"]
+"""
+    issues = validate_config(load_config(write_toml(tmp_path, text)))
+    assert any(
+        i.field == "skills.roots" and "does not exist" in i.message for i in issues
+    )
+
+
+def test_local_agent_workspace_env_override(tmp_path, monkeypatch):
+    # Review #48: LOCAL_AGENT_WORKSPACE overrides workspace.default_root.
+    ws = tmp_path / "env-ws"
+    monkeypatch.setenv("LOCAL_AGENT_WORKSPACE", str(ws))
+    config = load_config(write_toml(tmp_path, ""))
+    assert config.workspace.default_root == ws
+
 ##############################################################################
 # FILE: tests/unit/test_context_compaction.py
 ##############################################################################
@@ -9236,6 +10588,53 @@ def test_build_model_messages_budget_adds_marker_and_bounds():
     history = [m for m in out if m.role != "system"]
     assert len(history) == MIN_RECENT_MESSAGES
     assert len(session.messages) == 12
+
+# ---------- review #31: fixed prompt overhead counts against the budget ----------
+
+
+def _tiny_history_session() -> Session:
+    # 10 short messages (~4 tokens each, ~40 total); the trailing
+    # min_recent window is 8 of them.
+    return make_session([msg("user", "hi") for _ in range(10)])
+
+
+def test_system_prompt_reserves_from_budget():
+    # History alone fits the budget; a 200-char system prompt pushes the
+    # projection over it, so compaction must kick in (review #31: skills
+    # and notes live in the system prompt and count too).
+    session = _tiny_history_session()
+    out_plain = build_model_messages(session, "", budget=100)
+    assert len([m for m in out_plain if m.role != "system"]) == 10
+    assert not any("compacted" in m.content for m in out_plain)
+
+    out_sys = build_model_messages(session, "S" * 200, budget=100)
+    history = [m for m in out_sys if m.role != "system"]
+    assert len(history) == MIN_RECENT_MESSAGES  # < 10: older messages dropped
+    assert len(out_sys[0].content) == 200  # system prompt kept intact
+    assert any("compacted" in m.content for m in out_sys)
+    assert len(session.messages) == 10  # session untouched
+
+
+def test_tool_specs_reserve_from_budget():
+    session = _tiny_history_session()
+    out_plain = build_model_messages(session, "", budget=100)
+    assert len([m for m in out_plain if m.role != "system"]) == 10
+
+    out_specs = build_model_messages(session, "", budget=100, tool_specs_chars=100_000)
+    history = [m for m in out_specs if m.role != "system"]
+    assert len(history) == MIN_RECENT_MESSAGES
+    assert any("compacted" in m.content for m in out_specs)
+
+
+def test_fixed_overhead_alone_exceeds_budget_keeps_recent_window():
+    # Budget smaller than the system prompt alone: the bounded recent
+    # window is kept (nothing older), not the whole history.
+    session = _tiny_history_session()
+    out = build_model_messages(session, "S" * 100_000, budget=100)
+    history = [m for m in out if m.role != "system"]
+    assert len(history) == MIN_RECENT_MESSAGES
+    assert any("compacted" in m.content for m in out)
+    assert len(session.messages) == 10
 
 ##############################################################################
 # FILE: tests/unit/test_contracts.py
@@ -9477,6 +10876,19 @@ class TestAtomicWrite:
             atomic_write_text(target, "updated\n")
         assert target.read_text() == "original\n"  # original untouched
         assert list(tmp_path.iterdir()) == [target]  # temp file cleaned up
+
+    def test_refuses_symlink_target(self, tmp_path):
+        # Review #17: atomic_write_text must not clobber a symlink target.
+        # Callers resolve paths first, so this is defense in depth.
+        real = tmp_path / "real.txt"
+        real.write_text("original\n")
+        link = tmp_path / "link.txt"
+        link.symlink_to(real)
+        with pytest.raises(OSError):
+            atomic_write_text(link, "new content\n")
+        assert link.is_symlink()  # the symlink itself is untouched
+        assert real.read_text() == "original\n"  # and its target too
+        assert {p.name for p in tmp_path.iterdir()} == {"real.txt", "link.txt"}
 
 
 class TestWriteFileTool:
@@ -10188,6 +11600,77 @@ async def _run_editing(registry, calls, workspace, policy=None):
         context=ToolContext(session_id="s1", workspace=workspace),
     )
 
+class TestStateFingerprint:
+    """Review #20: editing tools expose a state fingerprint so the agent
+    loop can detect file drift between approval preview and execution."""
+
+    @pytest.mark.anyio
+    async def test_write_file_fingerprint_tracks_content(self, workspace):
+        tool = WriteFileTool()
+        c = ctx(workspace)
+        fp_absent = await tool.state_fingerprint({"path": "fresh.txt"}, c)
+        assert fp_absent is not None and fp_absent.endswith("absent")
+        (workspace / "fresh.txt").write_text("v1\n")
+        fp_v1 = await tool.state_fingerprint({"path": "fresh.txt"}, c)
+        assert fp_v1 != fp_absent
+        (workspace / "fresh.txt").write_text("v2\n")
+        fp_v2 = await tool.state_fingerprint({"path": "fresh.txt"}, c)
+        assert fp_v2 != fp_v1
+        # Stable while nothing changes.
+        assert await tool.state_fingerprint({"path": "fresh.txt"}, c) == fp_v2
+
+    @pytest.mark.anyio
+    async def test_edit_file_fingerprint_changes_on_external_edit(self, workspace):
+        tool = EditFileTool()
+        c = ctx(workspace)
+        args = {"path": "src/main.py", "old_text": "a", "new_text": "b"}
+        fp1 = await tool.state_fingerprint(args, c)
+        assert fp1 is not None
+        (workspace / "src" / "main.py").write_text("print('changed')\n")
+        fp2 = await tool.state_fingerprint(args, c)
+        assert fp1 != fp2
+
+    @pytest.mark.anyio
+    async def test_apply_patch_fingerprint_covers_targets(self, workspace):
+        tool = ApplyPatchTool()
+        c = ctx(workspace)
+        patch = (
+            "--- a/src/main.py\n+++ b/src/main.py\n"
+            "@@ -1,2 +1,2 @@\n-print('hello')\n+print('hi')\n print('world')\n"
+        )
+        fp1 = await tool.state_fingerprint({"patch": patch}, c)
+        assert fp1 is not None
+        (workspace / "src" / "main.py").write_text("print('hello')\nprint('world')\nprint('extra')\n")
+        fp2 = await tool.state_fingerprint({"patch": patch}, c)
+        assert fp1 != fp2
+        # A malformed patch yields None (skips the check; execute reports it).
+        assert await tool.state_fingerprint({"patch": "garbage"}, c) is None
+
+    @pytest.mark.anyio
+    async def test_state_drift_during_approval_blocks_write(self, workspace):
+        """End to end (review #20): the file changes while the approval is
+        pending; the approved write must not overwrite the new content."""
+        registry = _registry_with_editing()
+        target = workspace / "drift.txt"
+
+        async def handler(request):
+            # External modification while the prompt is on screen.
+            target.write_text("user's new content\n")
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(handler)
+        try:
+            results = await _run_editing(
+                registry,
+                [ToolCall("w1", "write_file", {"path": "drift.txt", "content": "model overwrite"})],
+                workspace,
+            )
+        finally:
+            set_approval_handler(None)
+        assert not results[0].ok
+        assert results[0].error_code == "state_changed"
+        assert target.read_text() == "user's new content\n"
+
 ##############################################################################
 # FILE: tests/unit/test_filesystem_tools.py
 ##############################################################################
@@ -10383,6 +11866,21 @@ class TestSearchFiles:
         assert not result.ok
         assert result.error_code == "cancelled"
 
+    @pytest.mark.anyio
+    async def test_query_starting_with_dash_is_searched_literally(self, workspace):
+        """A query beginning with '-' must be searched literally.  Without the
+        `--` terminator, ripgrep would parse e.g. "-TODO" as the file-type flag
+        (-T ODO) and silently return no matches.  With ripgrep installed this
+        exercises the rg backend; the python fallback is literal either way.
+        """
+        (workspace / "notes.txt").write_text("TODO: -TODO needs a fix\n- dashed line\n")
+        tool = SearchFilesTool()
+        result = await tool.execute({"query": "-TODO", "_call_id": "c1"}, ctx(workspace))
+        assert result.ok
+        assert "notes.txt" in result.content
+        assert "-TODO" in result.content
+        assert result.metadata["matches"] >= 1
+
 
 class TestDefaultTools:
     def test_step2_set(self):
@@ -10393,6 +11891,235 @@ class TestDefaultTools:
             assert spec.risk == "low"
             assert spec.group == "filesystem"
             assert spec.parallel_safe is True
+
+##############################################################################
+# FILE: tests/unit/test_fuzz.py
+##############################################################################
+"""Seeded randomized fuzz tests (review test gap: fuzz/property tests for
+``_parse_patch`` and ``validate_tool_arguments``).
+
+hypothesis is not installable offline, so these use stdlib ``random`` with
+fixed seeds.  The contracts checked are the ones that matter for robustness:
+
+* ``_parse_patch`` either raises :class:`PatchError` or returns a list of
+  parsed files — it never crashes with an unexpected exception and never
+  loops forever.
+* ``validate_tool_arguments`` always returns ``ValidatedArguments`` — when
+  ``ok`` is true the arguments satisfy the registered schema subset; it
+  never raises and never loops forever (nested structures are depth-capped).
+
+Inputs are kept small so even pathological cases terminate quickly.
+"""
+from __future__ import annotations
+
+import random
+import string
+
+import pytest
+
+from tools.editing import PatchError, _parse_patch
+from tools.protocol import ToolSpec
+from tools.registry import validate_tool_arguments
+
+_SEEDS = list(range(25))
+
+_VALID_PATCH = """\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,2 +1,3 @@
+ line one
+-line two
++line two (edited)
++line three
+"""
+
+_PATCH_LINES = [
+    "--- a/x.txt",
+    "+++ b/x.txt",
+    "--- /dev/null",
+    "+++ b/new.txt",
+    "@@ -1,2 +1,3 @@",
+    "@@ -0,0 +1,1 @@",
+    "@@ -1 +1 @@",
+    "+added",
+    "-removed",
+    " context",
+    "diff --git a/x b/x",
+    "index 1234567..89abcde 100644",
+    "old mode 100644",
+    "new mode 100755",
+    "",
+    "---",
+    "+++",
+    "@@",
+    "\t",
+]
+
+
+def _random_text(rng: random.Random, max_len: int = 120) -> str:
+    alphabet = string.printable.replace("\x0b", "").replace("\x0c", "")
+    return "".join(rng.choice(alphabet) for _ in range(rng.randint(0, max_len)))
+
+
+def _random_patch(rng: random.Random) -> str:
+    n_lines = rng.randint(0, 20)
+    return "\n".join(rng.choice(_PATCH_LINES) for _ in range(n_lines))
+
+
+def _mutated_patch(rng: random.Random) -> str:
+    """Valid patch, then random mutations: line drops, swaps, char flips."""
+    lines = _VALID_PATCH.splitlines()
+    for _ in range(rng.randint(1, 5)):
+        op = rng.random()
+        if op < 0.3 and lines:
+            del lines[rng.randrange(len(lines))]
+        elif op < 0.5 and lines:
+            i, j = rng.randrange(len(lines)), rng.randrange(len(lines))
+            lines[i], lines[j] = lines[j], lines[i]
+        elif op < 0.7 and lines:
+            i = rng.randrange(len(lines))
+            lines[i] = _random_text(rng, 40)
+        else:
+            lines.insert(rng.randrange(len(lines) + 1), rng.choice(_PATCH_LINES))
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize("seed", _SEEDS)
+def test_parse_patch_contracts(seed):
+    rng = random.Random(seed)
+    for _ in range(40):
+        kind = rng.random()
+        if kind < 0.34:
+            patch = _random_text(rng)
+        elif kind < 0.67:
+            patch = _random_patch(rng)
+        else:
+            patch = _mutated_patch(rng)
+        try:
+            result = _parse_patch(patch)
+        except PatchError:
+            continue  # rejection is a valid outcome
+        # A successful parse must return a list of parsed files.
+        assert isinstance(result, list)
+        assert len(patch) < 10_000
+
+
+@pytest.mark.parametrize("seed", _SEEDS)
+def test_parse_patch_valid_patch_still_parses(seed):
+    # Sanity: the mutations above never affect the known-good patch itself.
+    del seed
+    result = _parse_patch(_VALID_PATCH)
+    assert isinstance(result, list) and len(result) == 1
+
+
+# ---------------------------------------------------------------------------
+# validate_tool_arguments
+# ---------------------------------------------------------------------------
+
+_FUZZ_SPEC = ToolSpec(
+    name="fuzz_tool",
+    description="Spec for argument fuzzing.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 10},
+            "mode": {"type": "string", "enum": ["fast", "slow"]},
+            "count": {"type": "integer", "minimum": 0, "maximum": 5},
+            "ratio": {"type": "number"},
+            "flag": {"type": "boolean"},
+            "items": {"type": "array"},
+            "meta": {"type": "object"},
+            "path": {"type": "string", "format": "path"},
+        },
+        "required": ["name"],
+    },
+    risk="low",
+    group="filesystem",
+)
+
+_VALUE_POOL = [
+    "x", "", "a" * 50, None, True, False, 0, 5, -1, 3.5, "fast", "slow",
+    [], ["a", 1], {}, {"k": "v"}, "../etc/passwd", "/abs/path", "a" * 5,
+    2**62, float("inf"), "nested", {"deep": {"deeper": {"deepest": {"x": 1}}}},
+]
+
+
+def _random_arguments(rng: random.Random) -> dict:
+    args: dict = {}
+    for key, _prop in _FUZZ_SPEC.parameters["properties"].items():
+        if rng.random() < 0.7:  # sometimes omit fields (required ones too)
+            args[key] = rng.choice(_VALUE_POOL)
+    if rng.random() < 0.3:
+        args[rng.choice(["unknown_field", "extra", "path2"])] = rng.choice(_VALUE_POOL)
+    return args
+
+
+def _check_conforming(args: dict) -> bool:
+    """Independent shallow check of the ok=True contract."""
+    props = _FUZZ_SPEC.parameters["properties"]
+    required = _FUZZ_SPEC.parameters["required"]
+    if not all(k in props for k in args):
+        return False
+    if not all(k in args for k in required):
+        return False
+    checks = {
+        "string": lambda v: isinstance(v, str),
+        "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+        "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+        "boolean": lambda v: isinstance(v, bool),
+        "array": lambda v: isinstance(v, list),
+        "object": lambda v: isinstance(v, dict),
+    }
+    for key, value in args.items():
+        checker = checks.get(props[key].get("type", ""))
+        if checker is not None and not checker(value):
+            return False
+    return True
+
+
+@pytest.mark.parametrize("seed", _SEEDS)
+def test_validate_tool_arguments_never_crashes(seed):
+    rng = random.Random(seed)
+    for _ in range(60):
+        args = _random_arguments(rng)
+        result = validate_tool_arguments(_FUZZ_SPEC, args)
+        assert result.ok or result.errors
+        if result.ok:
+            assert _check_conforming(args), f"ok=True but non-conforming: {args!r}"
+        else:
+            assert isinstance(result.errors, list) and result.errors
+            assert all(isinstance(e, str) for e in result.errors)
+
+
+@pytest.mark.parametrize("seed", _SEEDS)
+def test_validate_tool_arguments_non_mapping_rejected(seed):
+    rng = random.Random(seed)
+    for bad in [None, "string", 42, ["list"], object()]:
+        result = validate_tool_arguments(_FUZZ_SPEC, bad)  # type: ignore[arg-type]
+        assert not result.ok
+
+
+@pytest.mark.parametrize("seed", _SEEDS)
+def test_validate_tool_arguments_conforming_args_pass(seed):
+    # Random conforming arguments must validate ok.
+    rng = random.Random(seed)
+    for _ in range(20):
+        args = {
+            "name": "n" + "".join(rng.choices(string.ascii_letters, k=rng.randint(0, 9))),
+            "count": rng.randint(0, 5),
+            "flag": rng.random() < 0.5,
+            "ratio": rng.random(),
+            "items": [rng.randint(0, 9) for _ in range(rng.randint(0, 3))],
+            # meta has no nested schema: the strict validator rejects
+            # unknown fields at every depth, so only an empty object passes.
+            "meta": {},
+            "path": rng.choice(["a/b.txt", "./c.txt", "d/e/f.txt"]),
+        }
+        if rng.random() < 0.5:
+            args["mode"] = rng.choice(["fast", "slow"])
+        result = validate_tool_arguments(_FUZZ_SPEC, args)
+        assert result.ok, f"conforming args rejected: {result.errors}"
 
 ##############################################################################
 # FILE: tests/unit/test_http_tool.py
@@ -11285,6 +13012,7 @@ class TestHostnameResolution:
 from __future__ import annotations
 
 import json
+import stat
 
 from config_loader.loader import PermissionsConfig
 from permissions.policy import (
@@ -11325,6 +13053,15 @@ class TestClassify:
 
     def test_http_medium(self):
         assert classify_tool_action("http_fetch", {}) == "medium"
+
+    def test_http_non_idempotent_methods_high(self):
+        # Review #12: a non-idempotent method mutates remote state or can
+        # exfiltrate data through the request body -> high risk; GET/HEAD
+        # (and a missing method, which defaults to GET) stay medium.
+        assert classify_tool_action("http_fetch", {"method": "POST"}) == "high"
+        assert classify_tool_action("http_fetch", {"method": "post"}) == "high"
+        assert classify_tool_action("http_fetch", {"method": "GET"}) == "medium"
+        assert classify_tool_action("http_fetch", {"method": 42}) == "medium"
 
     def test_escalation_high(self):
         assert classify_tool_action("sudo_rm", {}) == "high"
@@ -11381,6 +13118,28 @@ class TestEvaluate:
         decision = evaluate_permission(ToolAction("run_command", {}, "high"), _policy())
         assert decision.decision == DECISION_ASK
 
+    def test_ask_before_commands_false_allows_command(self):
+        # Review #27: the knob is honored — with ask_before_commands false,
+        # command-like high-risk actions are allowed without asking.
+        policy = _policy(ask_before_commands=False)
+        decision = evaluate_permission(ToolAction("run_command", {}, "high"), policy)
+        assert decision.decision == DECISION_ALLOW
+
+    def test_ask_before_commands_false_still_denies_escalation(self):
+        # The privilege-escalation deny still wins over the knob.
+        policy = _policy(
+            ask_before_commands=False,
+            known_tools=frozenset({"sudo_run"}),
+        )
+        decision = evaluate_permission(ToolAction("sudo_run", {}, "high"), policy)
+        assert decision.decision == DECISION_DENY
+
+    def test_ask_before_commands_false_does_not_affect_browser(self):
+        # The knob is command-specific; browser high-risk still asks.
+        policy = _policy(ask_before_commands=False)
+        decision = evaluate_permission(ToolAction("browser_navigate", {}, "high"), policy)
+        assert decision.decision == DECISION_ASK
+
 
 class TestFromConfig:
     def test_maps_permissions_config(self):
@@ -11428,6 +13187,33 @@ class TestAuditLog:
         record_audit_event(ToolAction("read_file", {}, "low"), PermissionDecision(DECISION_ALLOW, "x"))
         assert list(tmp_path.iterdir()) == []
 
+    def test_embedded_secrets_scrubbed(self, tmp_path):
+        # Review #22: credentials embedded inside command strings are scrubbed
+        # too — key-based redaction alone misses them.
+        log = tmp_path / "audit.jsonl"
+        configure_audit_log(log)
+        try:
+            record_audit_event(
+                ToolAction(
+                    "run_command",
+                    {
+                        "command": (
+                            "curl -H 'Authorization: Bearer sk-abc123456789ABCDEFGHIJKLMNOP'"
+                            " https://example.invalid && export API_KEY="
+                            "ghp_abcdefghijklmnopqrstuvwxyz123456"
+                        )
+                    },
+                    "high",
+                ),
+                PermissionDecision(DECISION_ASK, "needs approval"),
+            )
+            line = log.read_text()
+            assert "sk-abc123456789ABCDEFGHIJKLMNOP" not in line
+            assert "ghp_abcdefghijklmnopqrstuvwxyz123456" not in line
+            assert "<redacted>" in line
+        finally:
+            configure_audit_log(None)
+
     def test_long_values_truncated(self, tmp_path):
         """Step 4: write/patch arguments carry full file content; audit
         records stay minimal by truncating long string values."""
@@ -11443,6 +13229,37 @@ class TestAuditLog:
             recorded = record["arguments"]["content"]
             assert "truncated" in recorded
             assert len(recorded) < 5000
+        finally:
+            configure_audit_log(None)
+
+    def test_audit_log_owner_only(self, tmp_path):
+        # Review #21: the audit log must be owner-only (0600).
+        log = tmp_path / "audit.jsonl"
+        configure_audit_log(log)
+        try:
+            record_audit_event(
+                ToolAction("write_file", {"path": "a.txt"}, "medium"),
+                PermissionDecision(DECISION_ASK, "x"),
+            )
+            assert stat.S_IMODE(log.stat().st_mode) == 0o600
+        finally:
+            configure_audit_log(None)
+
+    def test_rotates_past_size_cap(self, tmp_path, monkeypatch):
+        # Review #21: the log rotates past the size cap, keeping backups.
+        monkeypatch.setattr("permissions.policy._MAX_AUDIT_LOG_BYTES", 50)
+        log = tmp_path / "audit.jsonl"
+        configure_audit_log(log)
+        try:
+            for i in range(3):
+                record_audit_event(
+                    ToolAction(
+                        "write_file", {"path": f"f{i}.txt", "content": "x" * 500}, "medium"
+                    ),
+                    PermissionDecision(DECISION_ASK, "needs approval"),
+                )
+            assert (tmp_path / "audit.jsonl.1").exists()  # rotated at least once
+            assert log.exists()  # current log still being written
         finally:
             configure_audit_log(None)
 
@@ -11746,6 +13563,13 @@ class TestValidateArguments:
     def test_non_object_arguments(self, registry):
         result = validate_tool_arguments(self._spec(registry), "nope")  # type: ignore[arg-type]
         assert not result.ok
+
+def test_tool_registry_error_has_no_error_code():
+    # Review #42: the unused error_code class attribute was removed (nothing
+    # read it; tool results carry their own error_code); registry misuse
+    # still raises with a useful message.
+    assert not hasattr(ToolRegistryError, "error_code")
+    assert "duplicate" in str(ToolRegistryError("duplicate"))
 
 ##############################################################################
 # FILE: tests/unit/test_skills.py
@@ -12221,6 +14045,53 @@ def test_corrupt_database_is_recoverable_error(tmp_path):
     with pytest.raises(StorageError):
         initialize_database(p)
 
+
+def test_tool_call_id_roundtrips(store):
+    """Review #2: tool messages must keep their ``tool_call_id`` across
+    persistence, and assistant ``tool_calls`` must survive in metadata, so a
+    reloaded agent session can re-send coherent tool history to the provider.
+    """
+    from model.client import messages_to_provider
+
+    s = store.create_session()
+    assistant = ChatMessage.create(
+        "assistant",
+        "",
+        metadata={
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ]
+        },
+    )
+    tool = ChatMessage.create(
+        "tool", "file body", tool_call_id="call-1", metadata={"name": "read_file", "ok": True}
+    )
+    store.save_message(s.id, assistant)
+    store.save_message(s.id, tool)
+
+    loaded = store.load_session(s.id)
+    assert loaded.messages[0].metadata["tool_calls"][0]["id"] == "call-1"
+    assert loaded.messages[1].tool_call_id == "call-1"
+
+    # The reloaded history must serialize to a coherent provider request:
+    # the assistant carries tool_calls and the tool message its tool_call_id.
+    payload = messages_to_provider(loaded.messages)
+    assert payload[0].get("tool_calls", [{}])[0]["id"] == "call-1"
+    assert payload[1]["role"] == "tool"
+    assert payload[1]["tool_call_id"] == "call-1"
+
+
+def test_tool_call_id_null_for_plain_messages(store):
+    """Messages without a tool_call_id persist and reload as None (no crash)."""
+    s = store.create_session()
+    store.save_message(s.id, ChatMessage.create("user", "hi"))
+    loaded = store.load_session(s.id)
+    assert loaded.messages[0].tool_call_id is None
+
 ##############################################################################
 # FILE: tests/unit/test_streaming.py
 ##############################################################################
@@ -12286,13 +14157,8 @@ from sandbox.bubblewrap import SandboxCheck
 from tools.protocol import ToolContext
 from tools.terminal import (
     RunCommandTool,
-    close_command_session,
     default_terminal_tools,
     reset_sandbox_check_cache,
-    send_command_input,
-    set_sessions_enabled,
-    sessions_enabled,
-    start_command_session,
 )
 
 BWRAP_ON_PATH = shutil.which("bwrap") is not None
@@ -12470,42 +14336,34 @@ class TestRealExecution:
         assert len(result.content) <= 500 + 200  # bounded with header overhead
 
 
-class TestCommandSessions:
-    def test_disabled_by_default(self):
-        assert sessions_enabled() is False
+
+
+class TestSandboxConfigKnobs:
+    """Review #46: [sandbox].enabled is honored by the terminal tool.
+
+    Disabling the sandbox disables the tool — it never means host
+    execution (the fail-closed guarantee is unchanged).
+    """
 
     @pytest.mark.anyio
-    async def test_start_rejected_when_disabled(self, workspace):
-        set_sessions_enabled(False)
-        with pytest.raises(PermissionError):
-            await start_command_session(context=_ctx(workspace))
+    async def test_disabled_sandbox_rejects_without_running(self, workspace):
+        result = await RunCommandTool().execute(
+            {"command": "echo hi", "_call_id": "c1"},
+            _ctx(workspace, sandbox_enabled=False),
+        )
+        assert not result.ok
+        assert result.error_code == "denied"
+        assert "[sandbox].enabled" in result.content
 
     @pytest.mark.anyio
-    async def test_session_lifecycle_when_enabled(self, workspace):
-        set_sessions_enabled(True)
-        try:
-            session = await start_command_session(context=_ctx(workspace))
-            assert session.session_id
-            assert session.workspace == workspace
-            # Bounded input is accepted for a live session.
-            res = await send_command_input(session.session_id, "echo hi")
-            assert res.ok
-            # Closing an existing session returns True ...
-            assert await close_command_session(session.session_id) is True
-            # ... and a missing session returns False.
-            assert await close_command_session(session.session_id) is False
-        finally:
-            set_sessions_enabled(False)
-
-    @pytest.mark.anyio
-    async def test_unknown_session_rejected(self):
-        set_sessions_enabled(True)
-        try:
-            res = await send_command_input("no-such-session", "x")
-            assert not res.ok
-            assert res.error_code == "not_found"
-        finally:
-            set_sessions_enabled(False)
+    async def test_enabled_sandbox_proceeds_to_validation(self, workspace):
+        # With sandbox_enabled unset/true the tool proceeds past the knob
+        # (it still fails closed later if the sandbox is unavailable).
+        result = await RunCommandTool().execute(
+            {"command": "echo hi", "_call_id": "c1"},
+            _ctx(workspace),
+        )
+        assert result.error_code != "denied" or "[sandbox].enabled" not in result.content
 
 ##############################################################################
 # FILE: tools/__init__.py
@@ -12529,6 +14387,11 @@ RAM/safety design:
   ``run_command``/sandbox precedent).
 - Destinations go through :mod:`tools.netpolicy`: http/https only, no
   file:/data:/browser-internal schemes, public addresses only.
+- Every document navigation is re-checked by a request-route guard (not just
+  the initial ``browser_open`` URL), so link clicks, form submits, and
+  top-level redirects cannot reach non-public addresses (SSRF).  Sub-resources
+  are passed through; re-resolving every image/script URL would be slow and is
+  not the vector guarded here.
 - Extracted page text is bounded and labelled untrusted; page content is
   never executed or interpreted as instructions.
 """
@@ -12605,7 +14468,30 @@ class PlaywrightWorker(BrowserWorker):
     async def _ensure_page(self):
         if self._page is None:
             self._page = await self._context.new_page()
+            # SSRF guard: re-validate every navigation against the shared
+            # netpolicy before it reaches the network.  See _guard_route.
+            await self._page.route("**/*", self._guard_route)
         return self._page
+
+    async def _guard_route(self, route) -> None:
+        """Abort navigations to non-public destinations before they are made.
+
+        Only ``document`` requests (real page navigations — link clicks, form
+        submissions, top-level redirects) are re-validated; sub-resources are
+        passed through.  A blocked navigation is aborted before any network
+        connection is made.  NOTE: the Playwright wiring (``page.route``,
+        ``route.continue_``/``abort``, ``request.resource_type``) is not
+        exercised offline because no browser engine is installed; the guard's
+        decision logic is unit-tested with a fake route.
+        """
+        request = route.request
+        if getattr(request, "resource_type", None) == "document":
+            try:
+                await check_destination(request.url)
+            except BlockedDestinationError:
+                await route.abort()
+                return
+        await route.continue_()
 
     async def open(self, url: str, wait_until: str) -> str:
         page = await self._ensure_page()
@@ -12971,6 +14857,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import hashlib
 import os
 import re
 import stat
@@ -13051,6 +14938,12 @@ def atomic_write_text(path: Path, content: str) -> None:
     files), then ``os.replace``s over the target.  On any failure the
     target is untouched and the temp file is removed.  The parent
     directory is fsynced best-effort so the rename itself is durable.
+
+    Review #17: the target is ``lstat``-checked immediately before the
+    replace and a symlink is refused (callers resolve the path first, so
+    this is defense in depth against a post-resolution swap).  Hardlinks
+    need no check: ``os.replace`` swaps the directory entry, leaving the
+    shared inode and every other hardlink untouched.
     """
     data = content.encode("utf-8")
     directory = path.parent
@@ -13067,6 +14960,17 @@ def atomic_write_text(path: Path, content: str) -> None:
         except OSError:
             mode = _NEW_FILE_MODE
         os.chmod(tmp_path, mode)
+        # Defense in depth (review #17): refuse to clobber a symlink target.
+        # Best-effort (check-then-replace), but callers resolve the path first
+        # so this only trips on a post-resolution swap.  A missing target is a
+        # new file and is allowed.  Hardlinks are safe without a check: the
+        # replace below swaps the directory entry, not the shared inode.
+        try:
+            target_mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            target_mode = None
+        if target_mode is not None and stat.S_ISLNK(target_mode):
+            raise OSError(f"refusing to replace a symlink: {path}")
         os.replace(tmp_path, path)
         tmp_path = None  # consumed by the replace
         try:
@@ -13114,6 +15018,26 @@ def _read_text_file(resolved: Path, path_raw: str, name: str, call_id: str) -> t
         return data.decode("utf-8"), None
     except UnicodeDecodeError:
         return "", _error(call_id, name, f"{path_raw} is not valid UTF-8 text", "binary_file")
+
+
+def _state_fingerprint(resolved: Path | None) -> str:
+    """Stable fingerprint of one target's on-disk state (review #20).
+
+    Streaming SHA-256 (truncated) of the file bytes, or a fixed marker when
+    the file does not exist.  Unreadable files get a stable marker too, so
+    the fingerprint never changes spuriously between the pre-approval and
+    pre-execution checks.
+    """
+    if resolved is None or not resolved.exists():
+        return "absent"
+    digest = hashlib.sha256()
+    try:
+        with resolved.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65_536), b""):
+                digest.update(chunk)
+    except OSError:
+        return "unreadable"
+    return digest.hexdigest()[:16]
 
 
 def _resolve_for_write(context: ToolContext, path_raw: str, name: str, call_id: str) -> tuple[Path, ToolResult | None]:
@@ -13225,6 +15149,19 @@ class WriteFileTool(Tool):
             header = "new file" if not (resolved.exists()) else "overwrite"
             return _bound_preview(f"[write_file: {header}]\n{diff}")
         except Exception:  # noqa: BLE001 — preview is best-effort
+            return None
+
+    async def state_fingerprint(
+        self, arguments: Mapping[str, object], context: ToolContext
+    ) -> str | None:
+        """Fingerprint of the target's current content (review #20)."""
+        try:
+            path_raw = str(arguments.get("path", ""))
+            if not path_raw:
+                return None
+            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            return f"{path_raw}\x00{_state_fingerprint(resolved)}"
+        except Exception:  # noqa: BLE001 — best-effort; None skips the check
             return None
 
 
@@ -13357,6 +15294,19 @@ class EditFileTool(Tool):
             diff = render_diff(content, updated, fromfile=path_raw, tofile=path_raw)
             return _bound_preview(f"[edit_file: {count} match(es)]\n{diff}" if diff else f"[edit_file {path_raw}: no change]")
         except Exception:  # noqa: BLE001 — preview is best-effort
+            return None
+
+    async def state_fingerprint(
+        self, arguments: Mapping[str, object], context: ToolContext
+    ) -> str | None:
+        """Fingerprint of the target's current content (review #20)."""
+        try:
+            path_raw = str(arguments.get("path", ""))
+            if not path_raw:
+                return None
+            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            return f"{path_raw}\x00{_state_fingerprint(resolved)}"
+        except Exception:  # noqa: BLE001 — best-effort; None skips the check
             return None
 
 
@@ -13760,6 +15710,33 @@ class ApplyPatchTool(Tool):
         except Exception:  # noqa: BLE001 — preview is best-effort
             return None
 
+    async def state_fingerprint(
+        self, arguments: Mapping[str, object], context: ToolContext
+    ) -> str | None:
+        """Fingerprint of every patch target's current content (review #20)."""
+        try:
+            path_raw = str(arguments.get("path", ".") or ".")
+            patch = str(arguments.get("patch", ""))
+            if not patch.strip():
+                return None
+            base = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            files = _parse_patch(patch)
+            parts: list[str] = []
+            for pf in files:
+                raw = pf.new_path or pf.old_path
+                if not raw:
+                    continue
+                try:
+                    resolved = _validate_patch_target(base, raw, kind="fingerprint")
+                except PatchError:
+                    resolved = None
+                parts.append(f"{raw}\x00{_state_fingerprint(resolved)}")
+            if not parts:
+                return None
+            return hashlib.sha256("\x01".join(sorted(parts)).encode()).hexdigest()[:16]
+        except Exception:  # noqa: BLE001 — best-effort; None skips the check
+            return None
+
 
 def default_editing_tools() -> list[Tool]:
     """The step-4 file modification tool set."""
@@ -14101,12 +16078,18 @@ class SearchFilesTool(Tool):
             "300",
             "--max-filesize",
             str(_MAX_FILE_SIZE_FOR_SEARCH),
+            # Ignore any ripgrep config file so results are deterministic and
+            # cannot be altered by the environment the agent runs in.
+            "--no-config",
             # Hidden files and .gitignore'd paths are skipped by default,
             # per spec: do not search hidden directories unless requested.
         ]
         if glob:
             argv += ["--glob", glob]
-        argv += [query, str(root)]
+        # `--` terminates option parsing: a query that begins with "-" (e.g.
+        # "-TODO" or "--flag") must be searched literally, not parsed as an
+        # rg option (without it, "-TODO" is read as the file-type flag -T ODO).
+        argv += ["--", query, str(root)]
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,
@@ -14776,6 +16759,24 @@ class Tool(abc.ABC):
         """
         return None
 
+    async def state_fingerprint(
+        self, arguments: Mapping[str, object], context: ToolContext
+    ) -> str | None:
+        """Optional hook (review #20, documented extension to the §5 protocol).
+
+        Return a short, stable fingerprint of the external state this call
+        would modify — e.g. a hash of the target file contents, or a fixed
+        marker for "does not exist".  The agent loop captures it when the
+        approval is presented (together with :meth:`preview_change`) and
+        re-checks it immediately before execution; if it changed, the
+        approved preview is stale and the call fails instead of writing.
+        This binds an approval to the file state, not just the arguments.
+
+        Must not mutate state or raise for expected failures (return
+        ``None`` to skip the check).  The default is no state binding.
+        """
+        return None
+
 ##############################################################################
 # FILE: tools/registry.py
 ##############################################################################
@@ -14798,9 +16799,11 @@ _MAX_ARGUMENTS = 64  # reject oversized argument objects
 
 
 class ToolRegistryError(HarnessError):
-    """Registry misuse (duplicate name, invalid spec)."""
+    """Registry misuse (duplicate name, invalid spec).
 
-    error_code = "tool_registry_error"
+    Review #42: the unused ``error_code`` class attribute was removed — no
+    caller reads it (tool results carry their own ``error_code``).
+    """
 
 
 @dataclass(slots=True)
@@ -15020,21 +17023,21 @@ concatenated into a host-side launcher command (there is no host shell at
 all).  The working directory is validated against the authorized workspace.
 
 If the sandbox is unavailable the tool fails closed — there is never a host
-execution fallback.  Output is bounded and returned as untrusted tool
-output; the agent loop delimits it in later model messages.
+execution fallback.  ``[sandbox].enabled = false`` disables the tool the
+same way (review #46); a disabled sandbox never means host execution.
+Output is bounded and returned as untrusted tool output; the agent loop
+delimits it in later model messages.
 
-Interactive command sessions (:func:`start_command_session` and friends) are
-provided for completeness but are disabled by default and are not exposed as
-model tools in this step.
+Interactive command sessions (spec §6.7 lists them as optional) were
+removed as misleading stubs (review #43): the disabled-by-default
+bookkeeping reported success without delivering input to any live shell.
+Reimplement them on top of :func:`supervise_process` when the feature is
+actually needed.
 """
 from __future__ import annotations
 
 import asyncio
 import os
-import time
-import uuid
-from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Mapping
 
 from sandbox.bubblewrap import (
@@ -15213,6 +17216,16 @@ class RunCommandTool(Tool):
         if context.cancel_event is not None and context.cancel_event.is_set():
             return _error(call_id, name, "cancelled", "cancelled")
 
+        # [sandbox].enabled is honored here (review #46): disabling the
+        # sandbox disables the terminal tool.  It never means "run on host".
+        if not context.extra.get("sandbox_enabled", True):
+            return _error(
+                call_id, name,
+                "terminal tool disabled: [sandbox].enabled is false "
+                "(commands never run outside the sandbox)",
+                "denied",
+            )
+
         # Validate cwd against the authorized workspace.
         try:
             cwd = validate_workspace_path(cwd_raw, context.workspace, must_exist=True)
@@ -15279,125 +17292,6 @@ def default_terminal_tools() -> list[Tool]:
     """The terminal tool set exposed to the agent (step 3: run_command)."""
     return [RunCommandTool()]
 
-
-# ---------------------------------------------------------------------------
-# Interactive command sessions (spec §6.7) — disabled by default, not exposed
-# as model tools in this step.
-# ---------------------------------------------------------------------------
-
-
-@dataclass(slots=True)
-class CommandSession:
-    """A managed, time-limited sandbox shell session tied to one workspace."""
-
-    session_id: str
-    workspace: Path
-    cwd: Path
-    profile: str
-    idle_timeout_seconds: float
-    created_at: float = field(default_factory=time.time)
-    last_activity: float = field(default_factory=time.time)
-
-
-# Module-level session registry.  Sessions are disabled unless explicitly
-# enabled by the caller via :func:`set_sessions_enabled`.
-_sessions_enabled = False
-_sessions: dict[str, CommandSession] = {}
-_sessions_lock = asyncio.Lock()
-
-
-def set_sessions_enabled(enabled: bool) -> None:
-    global _sessions_enabled
-    _sessions_enabled = bool(enabled)
-
-
-def sessions_enabled() -> bool:
-    return _sessions_enabled
-
-
-async def start_command_session(
-    cwd: str = ".",
-    profile: str = "workspace",
-    context: ToolContext | None = None,
-    idle_timeout_seconds: float = 300.0,
-) -> CommandSession:
-    """Start an explicitly requested interactive shell session inside
-    Bubblewrap.  Disabled by default; raises :class:`PermissionError` when
-    sessions are not enabled.  Sessions are isolated, time-limited, and tied
-    to one workspace.
-    """
-    if not _sessions_enabled:
-        raise PermissionError("interactive command sessions are disabled")
-    if context is None:
-        context = ToolContext(session_id="", workspace=Path.cwd())
-    resolved_cwd = validate_workspace_path(cwd, context.workspace, must_exist=True)
-    try:
-        sandbox_profile = get_sandbox_profile(profile)
-    except ValueError as exc:
-        raise ValueError(str(exc)) from exc
-    session = CommandSession(
-        session_id=uuid.uuid4().hex,
-        workspace=Path(context.workspace),
-        cwd=resolved_cwd,
-        profile=sandbox_profile.name,
-        idle_timeout_seconds=idle_timeout_seconds,
-    )
-    async with _sessions_lock:
-        _sessions[session.session_id] = session
-    return session
-
-
-async def send_command_input(session_id: str, input_text: str) -> ToolResult:
-    """Send bounded input to a managed sandbox shell session.  Unknown or
-    expired sessions are rejected.  (Full stdin streaming lands with the
-    interactive-session work; this validates and bounds the input.)
-    """
-    async with _sessions_lock:
-        session = _sessions.get(session_id)
-    if session is None:
-        return _error("", "send_command_input", f"unknown session: {session_id}", "not_found")
-    if time.time() - session.last_activity > session.idle_timeout_seconds:
-        await close_command_session(session_id)
-        return _error("", "send_command_input", "session expired (idle timeout)", "expired")
-    session.last_activity = time.time()
-    if len(input_text) > _MAX_COMMAND_CHARS:
-        return _error(
-            "", "send_command_input",
-            f"input exceeds the bounded limit ({_MAX_COMMAND_CHARS} chars)",
-            "invalid_arguments",
-        )
-    # Input is accepted and bounded; delivery to a live shell process is part
-    # of the interactive-session rollout.
-    return ToolResult(
-        tool_call_id="",
-        name="send_command_input",
-        content=f"input accepted for session {session_id} ({len(input_text)} chars)",
-        ok=True,
-    )
-
-
-async def close_command_session(session_id: str) -> bool:
-    """Terminate a managed sandbox shell session and reap its process.
-
-    Returns false if the session does not exist.  Any child processes are
-    terminated with the session.
-    """
-    async with _sessions_lock:
-        session = _sessions.pop(session_id, None)
-    if session is None:
-        return False
-    # Session bookkeeping dropped; the supervised shell (when live) is killed
-    # via its process group by the supervision layer.
-    return True
-
-
-async def close_all_sessions() -> None:
-    """Close every managed session (application shutdown)."""
-    async with _sessions_lock:
-        sessions = list(_sessions.values())
-        _sessions.clear()
-    del sessions
-
 ##############################################################################
 # FILE: ui/__init__.py
 ##############################################################################
@@ -15421,6 +17315,7 @@ run as background tasks posting :class:`StatusEvent`s.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import re
 import shutil
 import subprocess
@@ -15546,7 +17441,7 @@ class Prompt(TextArea):
 
 
 class ChatApp(App):
-    TITLE = "bchat"
+    TITLE = "local-agent"
     CSS = """
     #chat { padding: 0 2; }
     UserMsg { margin: 1 0 0 0; padding: 0 1; border-left: thick $accent; background: $boost; }
@@ -15631,10 +17526,17 @@ class ChatApp(App):
                 timeout=8,
             )
         if self.sandbox_check is not None and not self.sandbox_check.ok:
+            # Review #46: require_bwrap decides whether a missing sandbox is
+            # an error (bwrap is required) or a warning.  Either way the
+            # terminal tool fails closed per call — nothing runs on host.
             self.notify(
                 "Sandbox unavailable: terminal commands are disabled "
                 f"({self.sandbox_check.describe()}).",
-                severity="warning",
+                severity=(
+                    "error"
+                    if self.host.services.config.sandbox.require_bwrap
+                    else "warning"
+                ),
                 timeout=10,
             )
         self.set_status()
@@ -15674,6 +17576,11 @@ class ChatApp(App):
             if m.role == "user":
                 widgets.append(UserMsg(m.content))
             elif m.role == "assistant":
+                # A tool-call-only assistant message is not an answer; the
+                # tool activity below shows what happened.  Rendering it
+                # would produce a blank bubble.
+                if not m.content.strip() and m.metadata.get("tool_calls"):
+                    continue
                 widgets.append(
                     AssistantMsg(
                         {
@@ -15684,6 +17591,15 @@ class ChatApp(App):
                         }
                     )
                 )
+            elif m.role == "tool":
+                # Replay tool activity for reloaded sessions (live turns get
+                # the same widget via AgentActivityEvent).
+                name = str(m.metadata.get("name", "tool"))
+                ok = bool(m.metadata.get("ok", True))
+                error = str(m.metadata.get("error_code", "") or "")
+                activity = ToolActivityMsg(name, "")
+                activity.update_status("ok" if ok else "error", error=error or None)
+                widgets.append(activity)
         if widgets:
             await chat.mount_all(widgets)
         self.call_after_refresh(chat.scroll_end, animate=False)
@@ -16059,7 +17975,7 @@ class ChatApp(App):
         await self.say(f"Session deleted ({target.message_count} messages).")
 
     async def _export(self) -> None:
-        path = Path.home() / f"bchat-{datetime.now():%Y%m%d-%H%M%S}.md"
+        path = Path.home() / f"local-agent-{datetime.now():%Y%m%d-%H%M%S}.md"
         out = []
         for m in self.session.messages if self.session else []:
             if m.role == "user":
@@ -16073,6 +17989,11 @@ class ChatApp(App):
         await self.say(f"Exported to {path}")
 
     async def _load(self, arg: str) -> None:
+        # Review #36: /load must not swap the session mid-run (submit
+        # already blocks while generating; /load did not).
+        if self.generating:
+            self.notify("Still generating. Esc to stop.", severity="warning")
+            return
         try:
             summaries = self.store.list_sessions(limit=15)
         except StorageError as exc:
@@ -16214,10 +18135,14 @@ class ChatApp(App):
             future.set_result(event.approved)
 
     def _agent_config(self):
-        cfg = self.agent_cfg
-        cfg.enabled_tools = self._enabled_tool_names()
-        cfg.enabled_skills = list(self._enabled_skills)
-        return cfg
+        # Review #47: build a per-run copy instead of mutating the shared
+        # AgentConfig held by the application services (the UI must not
+        # leak this turn's tool/skill selection into the next reader).
+        return dataclasses.replace(
+            self.agent_cfg,
+            enabled_tools=self._enabled_tool_names(),
+            enabled_skills=list(self._enabled_skills),
+        )
 
     async def _begin_agent_generation(self) -> None:
         chat = self.query_one("#chat")
@@ -16275,6 +18200,7 @@ class ChatApp(App):
                 skill_auto_select=config.skills.auto_select,
                 tools_config=config.tools,
                 memory_store=self.host.services.memory,
+                sandbox_check=self.sandbox_check,
             )
         except asyncio.CancelledError:
             result = None
@@ -16516,18 +18442,28 @@ class ChatApp(App):
             or self.session.messages[-1].role != "assistant"
         ):
             return
-        last = self.session.messages.pop()
-        try:
-            self.store.delete_message(last.id)
-        except StorageError:
-            pass
-        msgs = list(self.query_one("#chat").query(AssistantMsg))
-        if msgs:
-            await msgs[-1].remove()
+        # Review #35: remove the *entire* last turn — every message after the
+        # last user message — not just the final assistant bubble.  Popping
+        # only the answer orphans the tool activity (and any intermediate
+        # assistant tool-call message) in both the persisted history and the
+        # on-screen transcript.  The user message itself is kept so the model
+        # regenerates an answer to the same prompt.
+        while self.session.messages and self.session.messages[-1].role != "user":
+            stale = self.session.messages.pop()
+            try:
+                self.store.delete_message(stale.id)
+            except StorageError:
+                pass
+        # Re-render so the transcript matches the cleaned history (this also
+        # drops the stale tool-activity widgets).
+        await self._render_session()
         await self.begin_generation()
 
     async def action_new(self) -> None:
-        if self.generating or self.session is None:
+        if self.generating:
+            self.notify("Still generating. Esc to stop.", severity="warning")
+            return
+        if self.session is None:
             return
         # The old session stays persisted in SQLite (discoverable via /load).
         self.session = self.store.create_session(model=self.model)
@@ -16591,6 +18527,7 @@ from __future__ import annotations
 import time
 
 from rich.text import Text
+from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.widgets import Collapsible, Markdown, Static
 
