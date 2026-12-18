@@ -44,8 +44,13 @@ _SECRET_VALUE_PATTERNS = (
 )
 
 
-def _scrub_secrets(text: str) -> str:
-    """Replace common credential shapes in ``text`` with ``<redacted>``."""
+def scrub_secrets(text: str) -> str:
+    """Replace common credential shapes in ``text`` with ``<redacted>``.
+
+    Public so the agent loop can apply the same redaction at the tool-output
+    boundary (spec §14: secrets are removed before persistence and before
+    tool results enter model context), not only in audit normalization.
+    """
     for pattern in _SECRET_VALUE_PATTERNS:
         if pattern.groups == 3:
             # key=value shape: keep the key and operator, redact the value.
@@ -115,7 +120,7 @@ def _normalize_arguments(arguments: Mapping[str, object]) -> dict:
         elif isinstance(value, str):
             # Review #22: scrub credential shapes embedded in the value
             # (command strings, file content), then truncate.
-            value = _scrub_secrets(value)
+            value = scrub_secrets(value)
             if len(value) > _AUDIT_MAX_VALUE_CHARS:
                 out[key] = value[:_AUDIT_MAX_VALUE_CHARS] + f"... [truncated; {len(value)} chars total]"
             else:

@@ -73,6 +73,7 @@ from permissions.policy import (
     classify_tool_action,
     evaluate_permission,
     record_audit_event,
+    scrub_secrets,
 )
 from storage.sessions import Session
 from tools.browser import default_browser_tools
@@ -213,23 +214,26 @@ def _policy_from_config(config: AgentConfig, registry: ToolRegistry) -> Permissi
     )
 
 
-def _cap_tool_results(results: list[ToolResult], context: ToolContext) -> list[ToolResult]:
-    """Apply the central per-result output cap (review #30).
+def _finalize_tool_results(results: list[ToolResult], context: ToolContext) -> list[ToolResult]:
+    """Redact secrets and apply the central per-result output cap.
 
-    ``max_tool_output_chars`` is only honoured by the terminal and http
-    tools today; this bounds every tool result here so read_file/list/search
-    and any future tool are limited too.  Results a tool already truncated
-    below the cap are left untouched.
+    Redaction (spec §14) runs first, on full content, so a credential shape
+    cannot survive by being split across the truncation boundary.  The cap
+    (review #30) then bounds each result and — review finding #3 — sets
+    ``truncated`` so the UI and message metadata agree with what was
+    actually cut.  ``max_tool_output_chars`` is only honoured by the
+    terminal and http tools today; centralising it here bounds every tool
+    result (read_file/list/search and any future tool) too.
     """
     max_chars = int(context.extra.get("max_output_chars") or 0)
-    if max_chars <= 0:
-        return results
     for result in results:
-        if len(result.content) > max_chars:
+        result.content = scrub_secrets(result.content)
+        if max_chars > 0 and len(result.content) > max_chars:
             result.content = (
                 result.content[:max_chars]
                 + f"\n\n[truncated: tool output exceeded {max_chars} characters]"
             )
+            result.truncated = True
     return results
 
 
@@ -381,7 +385,7 @@ async def execute_tool_calls(
         executable.append((index, call, tool, exec_args))
 
     if not executable:
-        return _cap_tool_results([r for r in results if r is not None], context)
+        return _finalize_tool_results([r for r in results if r is not None], context)
 
     async def run_one(index: int, call: ToolCall, tool, exec_args: dict) -> None:
         if emit is not None:
@@ -429,7 +433,7 @@ async def execute_tool_calls(
         for item in executable:
             await run_one(*item)
 
-    return _cap_tool_results([r for r in results if r is not None], context)
+    return _finalize_tool_results([r for r in results if r is not None], context)
 
 
 async def _execute_with_retry(call, tool, exec_args, context, timeout_seconds) -> ToolResult:

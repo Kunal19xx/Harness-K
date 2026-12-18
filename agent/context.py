@@ -44,6 +44,47 @@ _COMPACTION_MARKER = (
 )
 _MARKER_TOKENS = _estimate_text_tokens(_COMPACTION_MARKER)
 
+#: Delimiters wrapping untrusted tool output in the model-facing projection
+#: (review #23; spec §6.5 ToolResult: "Delimit it as tool output in
+#: subsequent model messages").  Storage keeps the raw content — only the
+#: projection is delimited.  The tokens are deliberately unusual, and any
+#: occurrence inside the content is defanged (a zero-width space breaks the
+#: token) so injected text cannot close the block early.
+_TOOL_OUTPUT_OPEN = "<|tool_output|>"
+_TOOL_OUTPUT_CLOSE = "<|/tool_output|>"
+_ZERO_WIDTH_SPACE = "\u200b"
+
+
+def _defang_delimiters(content: str) -> str:
+    """Break any delimiter occurrence inside ``content`` so it cannot escape."""
+    return content.replace(
+        _TOOL_OUTPUT_OPEN, _TOOL_OUTPUT_OPEN.replace("<", f"<{_ZERO_WIDTH_SPACE}", 1)
+    ).replace(
+        _TOOL_OUTPUT_CLOSE, _TOOL_OUTPUT_CLOSE.replace("<", f"<{_ZERO_WIDTH_SPACE}", 1)
+    )
+
+
+def _wrap_tool_output(content: str) -> str:
+    """Wrap tool output in explicit delimiters, defanging embedded markers."""
+    return f"{_TOOL_OUTPUT_OPEN}\n{_defang_delimiters(content)}\n{_TOOL_OUTPUT_CLOSE}"
+
+
+def _project_message(message: ChatMessage) -> ChatMessage:
+    """Return the model-facing copy of ``message``.
+
+    Tool output is wrapped in delimiters (review #23); a fresh ChatMessage is
+    built so the stored session message is never mutated.  Every other role
+    passes through unchanged.
+    """
+    if message.role != "tool" or not message.content:
+        return message
+    return ChatMessage.create(
+        "tool",
+        _wrap_tool_output(message.content),
+        tool_call_id=message.tool_call_id,
+        metadata=dict(message.metadata) if message.metadata else {},
+    )
+
 
 def _has_tool_calls(message: ChatMessage) -> bool:
     calls = message.metadata.get("tool_calls") if message.metadata else None
@@ -156,5 +197,5 @@ def build_model_messages(
                 )
             )
         history = kept
-    messages.extend(history)
+    messages.extend(_project_message(m) for m in history)
     return messages

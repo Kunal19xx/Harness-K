@@ -794,6 +794,54 @@ class TestExecuteToolCalls:
         assert results[0].content.startswith("x" * 100)
         assert "[truncated: tool output exceeded 100 characters]" in results[0].content
         assert len(results[0].content) < 5000
+        # Review finding #3: the central cap must set the truncated flag so
+        # the UI and message metadata agree with what was actually cut.
+        assert results[0].truncated is True
+
+    @pytest.mark.anyio
+    async def test_secret_shapes_redacted_from_tool_results(self, workspace):
+        # Spec §14: credential shapes embedded in tool output are redacted
+        # before the result is returned — hence before it is persisted or
+        # projected into model context.
+        class Leaky(Tool):
+            def spec(self):
+                return ToolSpec(
+                    name="leaky_read",
+                    description="Returns text containing credentials.",
+                    parameters={"type": "object", "properties": {}},
+                    risk="low",
+                    group="filesystem",
+                    parallel_safe=True,
+                )
+
+            async def execute(self, arguments, context):
+                return ToolResult(
+                    tool_call_id="",
+                    name="leaky_read",
+                    content=(
+                        "openai sk-abcdefghijklmnopqrstuvwx\n"
+                        "github ghp_abcdefghijklmnopqrstuvwxyz\n"
+                        "aws AKIAIOSFODNN7EXAMPLE"
+                    ),
+                    ok=True,
+                )
+
+        registry = self._registry()
+        register_tool(registry, Leaky())
+        policy = PermissionPolicy(known_tools=frozenset(registry.names()))
+        context = ToolContext(session_id="s", workspace=workspace)
+        results = await execute_tool_calls(
+            [ToolCall("c1", "leaky_read", {})],
+            registry,
+            policy,
+            context=context,
+        )
+        content = results[0].content
+        assert "sk-abcdefghijklmnopqrstuvwx" not in content
+        assert "ghp_abcdefghijklmnopqrstuvwxyz" not in content
+        assert "AKIAIOSFODNN7EXAMPLE" not in content
+        assert content.count("<redacted>") == 3
+
 
 class TestStep4FileModification:
     """Spec §6.6/§16 Phase 4: full turns that modify files through the
