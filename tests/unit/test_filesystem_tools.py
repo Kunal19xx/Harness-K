@@ -190,6 +190,21 @@ class TestSearchFiles:
         assert not result.ok
         assert result.error_code == "cancelled"
 
+    @pytest.mark.anyio
+    async def test_query_starting_with_dash_is_searched_literally(self, workspace):
+        """A query beginning with '-' must be searched literally.  Without the
+        `--` terminator, ripgrep would parse e.g. "-TODO" as the file-type flag
+        (-T ODO) and silently return no matches.  With ripgrep installed this
+        exercises the rg backend; the python fallback is literal either way.
+        """
+        (workspace / "notes.txt").write_text("TODO: -TODO needs a fix\n- dashed line\n")
+        tool = SearchFilesTool()
+        result = await tool.execute({"query": "-TODO", "_call_id": "c1"}, ctx(workspace))
+        assert result.ok
+        assert "notes.txt" in result.content
+        assert "-TODO" in result.content
+        assert result.metadata["matches"] >= 1
+
 
 class TestDefaultTools:
     def test_step2_set(self):

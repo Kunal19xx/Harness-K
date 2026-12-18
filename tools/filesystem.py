@@ -331,12 +331,18 @@ class SearchFilesTool(Tool):
             "300",
             "--max-filesize",
             str(_MAX_FILE_SIZE_FOR_SEARCH),
+            # Ignore any ripgrep config file so results are deterministic and
+            # cannot be altered by the environment the agent runs in.
+            "--no-config",
             # Hidden files and .gitignore'd paths are skipped by default,
             # per spec: do not search hidden directories unless requested.
         ]
         if glob:
             argv += ["--glob", glob]
-        argv += [query, str(root)]
+        # `--` terminates option parsing: a query that begins with "-" (e.g.
+        # "-TODO" or "--flag") must be searched literally, not parsed as an
+        # rg option (without it, "-TODO" is read as the file-type flag -T ODO).
+        argv += ["--", query, str(root)]
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,
