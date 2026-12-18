@@ -10,8 +10,9 @@ argument bug) is distinct from "Bug #8" (`finish_reason == "length"`). Items are
 by category below to avoid collisions.
 
 - Saved: 2026-12-18
-- Progress so far: suggested-order **steps 1–4 complete** (commits `8c4095c`, `1676aca`, `21b03bb`).
-- Offline suite: **510 passed, 10 skipped** (10 skips are the `LOCAL_AGENT_LIVE=1`-gated tests).
+- Progress so far: suggested-order **steps 1–4 complete** (commits `8c4095c`, `1676aca`, `21b03bb`)
+  plus the **security quick wins** (#17, #21, #25 — commit `289b9a1`).
+- Offline suite: **515 passed, 10 skipped** (10 skips are the `LOCAL_AGENT_LIVE=1`-gated tests).
 
 ---
 
@@ -29,10 +30,14 @@ by category below to avoid collisions.
 | Optimization #8 — `rg` literal `-` / injection | `--` before query + `--no-config` (`--max-count` skipped: already kills at limit) | `1676aca` |
 | Security #14 — browser navigation SSRF | `context.route` guard re-validates every `document` navigation via `check_destination` (partial: sub-resources pass through by design) | `21b03bb` |
 | Security #18 — sandbox memory limit | `rlimit_as` policy field + `prlimit --as` (partial: other bwrap hardening gaps remain) | `21b03bb` |
+| Security #21 — audit log hardening | owner-only `0600` + 5 MiB size cap + bounded rotation (`.1`–`.5`); writes stay best-effort | `289b9a1` |
+| Security #25 — skills-root workspace guard | `validate_config` warns when a skill root resolves inside a workspace root (skill-injection risk) | `289b9a1` |
+| Security #17 — atomic-write symlink guard | `lstat` before `os.replace` refuses a symlink target; hardlinks safe by design (documented) | `289b9a1` |
 
 Tests added alongside: orphaned-`tool_calls` stop/limit cases, `tool_call_id` round-trip + provider
 coherence, reload-with-tool-messages UI test, regen-whole-turn UI test, `rg` leading-`-` query,
-sandbox memory-limit argv, browser navigation-guard decision logic.
+sandbox memory-limit argv, browser navigation-guard decision logic, audit-log `0600` + rotation,
+skills-root overlap (in/out of workspace), atomic-write symlink refusal.
 
 ### Rejected (false positives — recorded in commit messages)
 
@@ -54,12 +59,77 @@ sandbox memory-limit argv, browser navigation-guard decision logic.
 
 - **Bugs:** #5 (Ctrl+Q during approval — test it), #7 (stream stop latency), **#8
   (`finish_reason == "length"` — confirmed real, not yet fixed)**, #11 (aggregate-chars message).
-- **Security:** #12, #13 (documented, unmitigated), #15, #16, #17, #19, #21, #22, #23, #24, #25.
+- **Security:** #12, #13 (documented, unmitigated), #15, #16, #19, #22, #23, #24.
 - **Functional:** #26–#29, #32, #33, #34, #36–#40, #42, #44, #45, #47–#49.
 - **Test gaps:** approval-vs-file-state drift (#20), `anyio_backend` pinned to asyncio, fuzz/property
   tests for `_parse_patch` / `validate_tool_arguments`, UI `/load`+`/sessions` with tool messages,
   memory-leak/RSS test across turns.
 - **Optimizations:** #1–#7, #9–#11.
+
+---
+
+## Arguments & decisions
+
+Rationale and trade-offs behind the work so far, so future sessions can rebuild the reasoning
+without re-deriving it.
+
+### Triage of the security gaps (#12–#25)
+
+Sorted into four tiers by cost/risk before any code was touched:
+
+1. **Quick wins** — small, self-contained, no behaviour ripple: **#21** (audit log), **#25**
+   (skills roots), **#17** (atomic-write symlink guard). **Done** in `289b9a1`.
+2. **Ripple-effect** — change an existing flow, need care + tests: **#12** (treat `http_request`
+   POST as high risk → approval flow), **#22** (regex secret scrubbing — false-positive risk on
+   file content), **#18 remainder** (bwrap `--new-session`, `--cap-drop ALL`, `--unshare-cgroup`,
+   seccomp; silent `prlimit` skip, `rlimit_fsize is None`).
+3. **Untrusted-content design** — defence-in-depth changes to how untrusted text reaches the model:
+   **#23** (wrap tool output in injection-proof delimiters), **#24** (move notes/skills out of the
+   `system` role into clearly-labelled untrusted context).
+4. **Architectural** — substantial, need a focused design discussion before coding: **#13**
+   (SSRF DNS-rebinding → custom `httpx` transport pinning IP + SNI), **#15** (run Chromium under
+   bwrap — the `"browser"` profile is currently dead code), **#19** (`workspace-network` egress
+   control).
+
+### Quick-win rationale & trade-offs
+
+- **#21 audit log.** Chose `os.open(..., 0o600)` + explicit `chmod` over `open()` + `chmod` so the
+  file is created owner-only with no world-readable window, and the `chmod` also repairs a
+  pre-existing looser log and defeats an unusual umask. Size cap + bounded rotation (5 backups)
+  instead of unbounded growth; a single record may overshoot the cap by one line, which is
+  acceptable. Rotation/write failures are swallowed so auditing can never break the loop.
+- **#25 skills roots.** A **warning**, not an error: an intentional nested layout (skills kept in
+  the workspace on purpose) should not hard-fail config loading. Paths are `.resolve()`d before the
+  containment check so a symlink cannot smuggle a root into the workspace. Only flags roots inside
+  `[workspace].allowed_roots`, the agent-writable region.
+- **#17 atomic write.** The symlink check is **defense in depth**, not the primary defence: every
+  caller resolves the target first, so the guard only trips on a post-resolution swap (best-effort
+  check-then-replace). Hardlinks are deliberately **not** checked — `os.replace` swaps the directory
+  entry, so the shared inode and all other hardlinks are untouched; adding a hardlink check would be
+  wrong (it would refuse legitimate writes).
+
+### Rejected review items (false positives)
+
+- **#4** — the `_finish_agent_turn` rollback is correct: `pre_count` is captured **after** the user
+  message is appended, so rollback deletes only post-prompt messages and restores the user prompt.
+  "Tools already wrote files" is a side-effect concern, not a rollback defect.
+- **#6** — `DEFAULT_BASE_URL = "http://127.0.0.1:800"` is not a typo for `8080`; it matches
+  `tests/integration/test_basalt_live.py` and `README.md`. Only legacy `bchat.py` uses `8080`.
+
+### Standing design constraints (from the spec / accepted decisions)
+
+- Sandbox argv stays a **list** (no host shell, no string concatenation); sandbox tools **fail
+  closed** with no host-exec fallback. Network tools fail closed like `run_command`/`bwrap`.
+- `[tools].http` / `[tools].browser` default **false**; browser is lazy + fail-closed
+  (`browser_unavailable`), mirroring the `bwrap` precedent.
+- Skills never execute code, grant tools, or change policy; skill text is labelled untrusted;
+  disabled manifests don't consume auto-select slots. Memory snippets are untrusted context, never
+  policy.
+- RAM-first: stream + truncate early, bounded pools, lazy browser worker, nothing lingers between
+  turns. Deviations from spec signatures are documented (README + HANDOVER).
+- **Spec §15:** do not claim unmeasured targets. **§17 rule 18:** never claim a security property is
+  tested without an explicit test — e.g. the browser navigation guard's real `page.route` wiring is
+  NOT claimed tested (no browser engine installed; only decision logic is unit-tested).
 
 ---
 
