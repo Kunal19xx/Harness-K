@@ -8,6 +8,7 @@ deny by default; the strictest matching rule wins.  Approval interaction
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,11 @@ _SECRET_KEY_MARKERS = ("token", "password", "cookie", "authorization", "secret",
 # Long argument values (file content, patch text) are truncated so audit
 # records stay minimal (spec §6.12).
 _AUDIT_MAX_VALUE_CHARS = 2_000
+# Audit log hardening (review #21): owner-only permissions, a size cap, and
+# bounded rotation so the log cannot grow without limit or leak to others.
+_AUDIT_LOG_MODE = 0o600
+_MAX_AUDIT_LOG_BYTES = 5 * 1024 * 1024  # rotate once the log passes ~5 MiB
+_AUDIT_LOG_BACKUPS = 5  # keep audit.log.1 .. audit.log.<BACKUPS>
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +172,26 @@ def configure_audit_log(path: Path | None) -> None:
     _audit_path = Path(path) if path is not None else None
 
 
+def _rotate_audit_log() -> None:
+    """Rotate ``audit.log`` past the size cap, keeping bounded backups.
+
+    ``audit.log`` -> ``audit.log.1`` -> ... -> ``audit.log.N`` (oldest dropped).
+    Best-effort: rotation failures never break the agent loop.
+    """
+    if _audit_path is None:
+        return
+    try:
+        if _audit_path.stat().st_size < _MAX_AUDIT_LOG_BYTES:
+            return
+        for i in range(_AUDIT_LOG_BACKUPS - 1, 0, -1):
+            src = _audit_path.with_name(f"{_audit_path.name}.{i}")
+            if src.exists():
+                src.replace(_audit_path.with_name(f"{_audit_path.name}.{i + 1}"))
+        _audit_path.replace(_audit_path.with_name(f"{_audit_path.name}.1"))
+    except OSError:
+        pass
+
+
 def record_audit_event(
     action: ToolAction,
     decision: PermissionDecision,
@@ -175,6 +201,10 @@ def record_audit_event(
 
     Records timestamp, tool, normalized (redacted) arguments, policy
     decision, and outcome.  Failures never break the agent loop.
+
+    Hardening (review #21): the log is created and appended owner-only
+    (0600), rotated once it passes the size cap, and kept to a bounded
+    number of backups so it cannot grow without limit.
     """
     if _audit_path is None:
         return
@@ -190,7 +220,16 @@ def record_audit_event(
             "error_code": getattr(result, "error_code", None),
         }
         _audit_path.parent.mkdir(parents=True, exist_ok=True)
-        with _audit_path.open("a", encoding="utf-8") as fh:
+        _rotate_audit_log()
+        # O_CREAT|O_APPEND with mode 0600 creates the log owner-only; the
+        # chmod below also repairs a pre-existing log with looser perms and
+        # defeats an unusual umask reducing the creation mode.
+        fd = os.open(str(_audit_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, _AUDIT_LOG_MODE)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, default=str, sort_keys=True) + "\n")
+        try:
+            os.chmod(_audit_path, _AUDIT_LOG_MODE)
+        except OSError:
+            pass
     except OSError:
         pass

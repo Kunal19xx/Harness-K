@@ -106,6 +106,12 @@ def atomic_write_text(path: Path, content: str) -> None:
     files), then ``os.replace``s over the target.  On any failure the
     target is untouched and the temp file is removed.  The parent
     directory is fsynced best-effort so the rename itself is durable.
+
+    Review #17: the target is ``lstat``-checked immediately before the
+    replace and a symlink is refused (callers resolve the path first, so
+    this is defense in depth against a post-resolution swap).  Hardlinks
+    need no check: ``os.replace`` swaps the directory entry, leaving the
+    shared inode and every other hardlink untouched.
     """
     data = content.encode("utf-8")
     directory = path.parent
@@ -122,6 +128,17 @@ def atomic_write_text(path: Path, content: str) -> None:
         except OSError:
             mode = _NEW_FILE_MODE
         os.chmod(tmp_path, mode)
+        # Defense in depth (review #17): refuse to clobber a symlink target.
+        # Best-effort (check-then-replace), but callers resolve the path first
+        # so this only trips on a post-resolution swap.  A missing target is a
+        # new file and is allowed.  Hardlinks are safe without a check: the
+        # replace below swaps the directory entry, not the shared inode.
+        try:
+            target_mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            target_mode = None
+        if target_mode is not None and stat.S_ISLNK(target_mode):
+            raise OSError(f"refusing to replace a symlink: {path}")
         os.replace(tmp_path, path)
         tmp_path = None  # consumed by the replace
         try:

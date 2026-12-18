@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import stat
 
 from config_loader.loader import PermissionsConfig
 from permissions.policy import (
@@ -160,5 +161,36 @@ class TestAuditLog:
             recorded = record["arguments"]["content"]
             assert "truncated" in recorded
             assert len(recorded) < 5000
+        finally:
+            configure_audit_log(None)
+
+    def test_audit_log_owner_only(self, tmp_path):
+        # Review #21: the audit log must be owner-only (0600).
+        log = tmp_path / "audit.jsonl"
+        configure_audit_log(log)
+        try:
+            record_audit_event(
+                ToolAction("write_file", {"path": "a.txt"}, "medium"),
+                PermissionDecision(DECISION_ASK, "x"),
+            )
+            assert stat.S_IMODE(log.stat().st_mode) == 0o600
+        finally:
+            configure_audit_log(None)
+
+    def test_rotates_past_size_cap(self, tmp_path, monkeypatch):
+        # Review #21: the log rotates past the size cap, keeping backups.
+        monkeypatch.setattr("permissions.policy._MAX_AUDIT_LOG_BYTES", 50)
+        log = tmp_path / "audit.jsonl"
+        configure_audit_log(log)
+        try:
+            for i in range(3):
+                record_audit_event(
+                    ToolAction(
+                        "write_file", {"path": f"f{i}.txt", "content": "x" * 500}, "medium"
+                    ),
+                    PermissionDecision(DECISION_ASK, "needs approval"),
+                )
+            assert (tmp_path / "audit.jsonl.1").exists()  # rotated at least once
+            assert log.exists()  # current log still being written
         finally:
             configure_audit_log(None)

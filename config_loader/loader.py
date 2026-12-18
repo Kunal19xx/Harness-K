@@ -334,6 +334,32 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
     sk = config.skills
     if sk.enabled and not sk.roots:
         err("skills.roots", "at least one skill root is required when skills are enabled")
+    # Security (review #25): a skill root inside the workspace is agent-writable,
+    # so workspace file writes could plant or alter skills that are later loaded
+    # into the system prompt (skill injection).  Skill roots must live outside
+    # every workspace root.
+    resolved_workspace_roots: list[tuple[Path, Path]] = []
+    for wroot in w.allowed_roots:
+        try:
+            resolved_workspace_roots.append((wroot, wroot.resolve()))
+        except (OSError, RuntimeError):
+            resolved_workspace_roots.append((wroot, wroot))
+    for root in sk.roots:
+        try:
+            resolved_root = root.resolve()
+        except (OSError, RuntimeError):
+            resolved_root = root
+        for wroot, resolved_wroot in resolved_workspace_roots:
+            try:
+                resolved_root.relative_to(resolved_wroot)
+            except ValueError:
+                continue
+            warn(
+                "skills.roots",
+                f"skill root {root} is inside workspace root {wroot}; workspace "
+                "writes could plant or alter skills (skill injection)",
+            )
+            break
 
     for name in config.unknown_sections:
         warn("config", f"unknown section [{name}] ignored")

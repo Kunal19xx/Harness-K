@@ -89,6 +89,19 @@ class TestAtomicWrite:
         assert target.read_text() == "original\n"  # original untouched
         assert list(tmp_path.iterdir()) == [target]  # temp file cleaned up
 
+    def test_refuses_symlink_target(self, tmp_path):
+        # Review #17: atomic_write_text must not clobber a symlink target.
+        # Callers resolve paths first, so this is defense in depth.
+        real = tmp_path / "real.txt"
+        real.write_text("original\n")
+        link = tmp_path / "link.txt"
+        link.symlink_to(real)
+        with pytest.raises(OSError):
+            atomic_write_text(link, "new content\n")
+        assert link.is_symlink()  # the symlink itself is untouched
+        assert real.read_text() == "original\n"  # and its target too
+        assert {p.name for p in tmp_path.iterdir()} == {"real.txt", "link.txt"}
+
 
 class TestWriteFileTool:
     @pytest.mark.anyio

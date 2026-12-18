@@ -159,3 +159,41 @@ allowed_roots = []
         "permissions.approval_mode",
         "workspace.allowed_roots",
     } <= errored
+
+
+def test_skill_root_inside_workspace_warns(tmp_path):
+    # Review #25: a skill root inside the workspace is agent-writable, so
+    # validate_config must flag the skill-injection risk.
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    text = f"""
+[workspace]
+default_root = "{ws}"
+allowed_roots = ["{ws}"]
+
+[skills]
+enabled = true
+roots = ["{ws / 'skills'}"]
+"""
+    issues = validate_config(load_config(write_toml(tmp_path, text)))
+    assert any(
+        i.field == "skills.roots" and "skill injection" in i.message for i in issues
+    )
+
+
+def test_skill_root_outside_workspace_not_flagged(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    text = f"""
+[workspace]
+default_root = "{ws}"
+allowed_roots = ["{ws}"]
+
+[skills]
+enabled = true
+roots = ["{tmp_path / 'elsewhere'}"]
+"""
+    issues = validate_config(load_config(write_toml(tmp_path, text)))
+    assert not any(
+        i.field == "skills.roots" and "skill injection" in i.message for i in issues
+    )
