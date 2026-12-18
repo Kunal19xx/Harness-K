@@ -1,7 +1,9 @@
 # local-agent settings (spec §12).  Values shown are the documented
 # defaults; delete keys to fall back to them.  Never put secrets here.
-# Environment overrides: LOCAL_AGENT_BASE_URL (or legacy BCHAT_URL),
-# LOCAL_AGENT_DATA_DIR.
+# Environment overrides (win over every file layer):
+#   LOCAL_AGENT_BASE_URL (or legacy BCHAT_URL) -> model.base_url
+#   LOCAL_AGENT_WORKSPACE -> workspace.default_root
+#   LOCAL_AGENT_DATA_DIR -> app.data_dir
 
 [model]
 base_url = "http://127.0.0.1:800"

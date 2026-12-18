@@ -1,7 +1,8 @@
 # local-agent
 
-Local general-purpose agent harness around the `bchat` Textual chat UI,
-built to `local_agent_harness_spec.md` (in the parent directory).
+Local general-purpose agent harness around a Textual chat UI, built to
+`local_agent_harness_spec.md` (the single-file prototype it migrated from
+lives in `legacy/bchat.py`).
 
 - **Runtime:** Python 3.14, asyncio, Textual TUI
 - **Model:** Basalt (OpenAI-compatible streaming), `http://127.0.0.1:800`
@@ -14,7 +15,8 @@ built to `local_agent_harness_spec.md` (in the parent directory).
 
 - Python 3.14+ and a reachable **Basalt** (OpenAI-compatible) streaming
   server.  Default endpoint `http://127.0.0.1:800` (see
-  `config/settings.toml`); override with `LOCAL_AGENT_BASE_URL`.
+  `config/settings.toml`); override with `LOCAL_AGENT_BASE_URL` (and
+  `LOCAL_AGENT_WORKSPACE` for the workspace root).
 - **`bwrap`** (bubblewrap) on PATH for the `run_command` tool.  Without it
   the terminal tool fails closed (`sandbox_unavailable`) — nothing runs on
   the host.
@@ -72,7 +74,8 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"   # needs an index
 - Config: `./config/settings.toml`, or the path passed as `main.py` argv.
 - Data (sessions, notes, audit log): `~/.local/share/local-agent`
   (override: `LOCAL_AGENT_DATA_DIR`).
-- Workspace root: `~/Agents/workspace` (configurable under `[workspace]`).
+- Workspace root: `~/Agents/workspace` (configurable under `[workspace]`,
+  or override with `LOCAL_AGENT_WORKSPACE`).
 
 ## Build steps
 
@@ -246,5 +249,5 @@ LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:800 \
 ```
 
 Environment overrides: `LOCAL_AGENT_BASE_URL` (legacy `BCHAT_URL`),
-`LOCAL_AGENT_DATA_DIR`.  (`LOCAL_AGENT_MODEL` is only read by the opt-in
-live tests.)
+`LOCAL_AGENT_WORKSPACE` (workspace root), `LOCAL_AGENT_DATA_DIR`.
+(`LOCAL_AGENT_MODEL` is only read by the opt-in live tests.)

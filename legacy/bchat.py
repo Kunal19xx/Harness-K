@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""bchat: full terminal chat UI for a local Basalt (OpenAI-style streaming) server."""
+"""bchat: full terminal chat UI for a local Basalt (OpenAI-style streaming) server.
+
+LEGACY BASELINE — not part of the harness.  This single-file prototype was
+migrated into ``ui/`` + ``app/`` in build step 1 (spec §16 Phase 1) and is
+kept here only as the behavioural baseline the migrated UI must preserve
+(review #41).  It is not imported by the application, tests, or packaging;
+do not extend it.
+"""
 import json, os, re, shutil, socket, subprocess, threading, time, urllib.request
 from datetime import datetime
 from pathlib import Path

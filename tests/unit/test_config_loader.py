@@ -197,3 +197,41 @@ roots = ["{tmp_path / 'elsewhere'}"]
     assert not any(
         i.field == "skills.roots" and "skill injection" in i.message for i in issues
     )
+
+def test_terminal_enabled_without_sandbox_warns(tmp_path):
+    # Review #45 + #46: run_command fails closed when [sandbox].enabled is
+    # false, so tools.terminal = true can never actually run — warn about
+    # the inconsistent combination instead of pretending it works.
+    text = """
+[tools]
+terminal = true
+
+[sandbox]
+enabled = false
+"""
+    issues = validate_config(load_config(write_toml(tmp_path, text)))
+    assert any(
+        i.field == "tools.terminal" and i.severity == "warning" for i in issues
+    )
+
+
+def test_missing_skill_root_warns(tmp_path):
+    # Review #45: a non-existent skill root is not fatal (discovery just
+    # matches nothing there) but the user should know.
+    text = f"""
+[skills]
+enabled = true
+roots = ["{tmp_path / 'nope'}"]
+"""
+    issues = validate_config(load_config(write_toml(tmp_path, text)))
+    assert any(
+        i.field == "skills.roots" and "does not exist" in i.message for i in issues
+    )
+
+
+def test_local_agent_workspace_env_override(tmp_path, monkeypatch):
+    # Review #48: LOCAL_AGENT_WORKSPACE overrides workspace.default_root.
+    ws = tmp_path / "env-ws"
+    monkeypatch.setenv("LOCAL_AGENT_WORKSPACE", str(ws))
+    config = load_config(write_toml(tmp_path, ""))
+    assert config.workspace.default_root == ws

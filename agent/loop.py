@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Callable, Sequence
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from config_loader.loader import SandboxConfig, ToolsConfig
     from memory.manager import MemoryStore
+    from sandbox.bubblewrap import SandboxCheck
 
 from agent.context import build_model_messages
 from agent.prompts import (
@@ -628,15 +629,17 @@ async def run_agent(
     skill_auto_select: bool = False,
     tools_config: "ToolsConfig | None" = None,
     memory_store: "MemoryStore | None" = None,
+    sandbox_check: "SandboxCheck | None" = None,
 ) -> AgentResult:
     """Run one agent turn from user input to final assistant response.
 
     ``policy``, ``workspace``, ``sandbox_config``, ``skill_roots``,
-    ``skill_auto_select``, ``tools_config`` and ``memory_store`` are
-    documented extensions to the spec §6.3 signature (permission knobs,
-    the authorized root, sandbox profile selection, skill-root
-    configuration, the ``[tools]`` group toggles, and the user-managed
-    note store cannot be derived from :class:`AgentConfig` alone).
+    ``skill_auto_select``, ``tools_config``, ``memory_store`` and
+    ``sandbox_check`` are documented extensions to the spec §6.3
+    signature (permission knobs, the authorized root, sandbox profile
+    selection, skill-root configuration, the ``[tools]`` group toggles,
+    the user-managed note store, and the application's sandbox capability
+    probe cannot be derived from :class:`AgentConfig` alone).
     """
     state = AgentState.start(session.id)
     _ACTIVE_RUNS[state.run_id] = cancel_event
@@ -645,7 +648,7 @@ async def run_agent(
         return await _run_turn(
             session, user_input, config, emit, cancel_event, state, policy, workspace,
             sandbox_config, skill_roots, skill_auto_select, tools_config, turn_resources,
-            memory_store,
+            memory_store, sandbox_check,
         )
     finally:
         _ACTIVE_RUNS.pop(state.run_id, None)
@@ -694,6 +697,7 @@ async def _run_turn(
     tools_config: "ToolsConfig | None" = None,
     turn_resources: dict | None = None,
     memory_store: "MemoryStore | None" = None,
+    sandbox_check: "SandboxCheck | None" = None,
 ) -> AgentResult:
     registry = default_registry(tools_config)
     if policy is None:
@@ -712,6 +716,16 @@ async def _run_turn(
     if sandbox_config is not None and getattr(sandbox_config, "network", False):
         allowed_profiles.append("workspace-network")
     context.extra["allowed_profiles"] = tuple(allowed_profiles)
+    # Review #46: [sandbox].enabled is honored — disabling the sandbox
+    # disables the terminal tool (fail closed; never host execution).
+    context.extra["sandbox_enabled"] = (
+        bool(getattr(sandbox_config, "enabled", True)) if sandbox_config is not None else True
+    )
+    # Review #44: when the application probes sandbox capability at startup,
+    # its result is the single source of truth for this turn; the terminal
+    # tool's own cache remains only as a headless fallback.
+    if sandbox_check is not None:
+        context.extra["sandbox_check"] = sandbox_check
 
     # Ensure the user message is present exactly once (the UI may have
     # appended and persisted it already).

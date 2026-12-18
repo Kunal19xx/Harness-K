@@ -2,8 +2,8 @@
 
 Precedence: documented defaults < ``config/settings.toml`` < environment
 overrides (``LOCAL_AGENT_BASE_URL`` with legacy ``BCHAT_URL`` fallback,
-``LOCAL_AGENT_DATA_DIR``).  Only TOML data is read; no Python is evaluated
-and no expressions are interpreted.
+``LOCAL_AGENT_WORKSPACE``, ``LOCAL_AGENT_DATA_DIR``).  Only TOML data is read;
+no Python is evaluated and no expressions are interpreted.
 
 Error policy: :func:`load_config` raises :class:`errors.ConfigError` only
 for structural problems (unreadable/invalid TOML, wrong value types, a
@@ -30,6 +30,7 @@ DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "settings.toml"
 ENV_BASE_URL = "LOCAL_AGENT_BASE_URL"
 ENV_BASE_URL_LEGACY = "BCHAT_URL"
 ENV_DATA_DIR = "LOCAL_AGENT_DATA_DIR"
+ENV_WORKSPACE = "LOCAL_AGENT_WORKSPACE"
 
 VALID_PROFILES = frozenset({"workspace", "workspace-network", "browser"})
 VALID_MODES = frozenset({"chat", "agent"})
@@ -216,7 +217,8 @@ def _apply_section(raw: dict[str, typing.Any], name: str, target: object) -> Non
 def load_config(path: Path | None = None) -> AppConfig:
     """Load TOML configuration, merge documented defaults, and resolve paths.
 
-    Supports environment overrides for the endpoint and data directory.
+    Supports environment overrides for the endpoint, workspace root, and
+    data directory.
     Raises :class:`errors.ConfigError` for structural problems only.
     """
     cfg_path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
@@ -243,10 +245,13 @@ def load_config(path: Path | None = None) -> AppConfig:
         _apply_section(raw, name, target)
     config.unknown_sections = sorted(k for k in raw if k not in _SECTION_NAMES)
 
-    # Environment overrides (endpoint and data directory only).
+    # Environment overrides (endpoint, workspace root, data directory).
     env_url = os.environ.get(ENV_BASE_URL) or os.environ.get(ENV_BASE_URL_LEGACY)
     if env_url and env_url.strip():
         config.model.base_url = env_url.strip()
+    env_ws = os.environ.get(ENV_WORKSPACE)
+    if env_ws and env_ws.strip():
+        config.workspace.default_root = _expand(env_ws)
     env_dir = os.environ.get(ENV_DATA_DIR)
     if env_dir and env_dir.strip():
         config.app.data_dir = _expand(env_dir)
@@ -320,7 +325,17 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
     if w.default_root not in w.allowed_roots:
         warn("workspace.default_root", "default root is not listed in allowed_roots")
 
+    t = config.tools
     s = config.sandbox
+    # Review #45: the terminal tool honors [sandbox].enabled (review #46):
+    # with the sandbox off, run_command fails closed, so a terminal tool
+    # that is "enabled" in [tools] can never actually run.
+    if t.terminal and not s.enabled:
+        warn(
+            "tools.terminal",
+            "terminal tool is enabled but [sandbox].enabled is false; "
+            "run_command will be denied (there is no host fallback)",
+        )
     if s.default_profile not in VALID_PROFILES:
         err("sandbox.default_profile", f"must be one of: {', '.join(sorted(VALID_PROFILES))}")
     if s.network and s.default_profile == "workspace":
@@ -334,6 +349,12 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
     sk = config.skills
     if sk.enabled and not sk.roots:
         err("skills.roots", "at least one skill root is required when skills are enabled")
+    # Review #45: a missing skill root is not fatal (skills degrade to no
+    # matches) but the user should know nothing will be discovered there.
+    if sk.enabled:
+        for root in sk.roots:
+            if not root.exists():
+                warn("skills.roots", f"skill root does not exist: {root}")
     # Security (review #25): a skill root inside the workspace is agent-writable,
     # so workspace file writes could plant or alter skills that are later loaded
     # into the system prompt (skill injection).  Skill roots must live outside

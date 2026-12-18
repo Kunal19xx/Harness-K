@@ -7,21 +7,21 @@ concatenated into a host-side launcher command (there is no host shell at
 all).  The working directory is validated against the authorized workspace.
 
 If the sandbox is unavailable the tool fails closed — there is never a host
-execution fallback.  Output is bounded and returned as untrusted tool
-output; the agent loop delimits it in later model messages.
+execution fallback.  ``[sandbox].enabled = false`` disables the tool the
+same way (review #46); a disabled sandbox never means host execution.
+Output is bounded and returned as untrusted tool output; the agent loop
+delimits it in later model messages.
 
-Interactive command sessions (:func:`start_command_session` and friends) are
-provided for completeness but are disabled by default and are not exposed as
-model tools in this step.
+Interactive command sessions (spec §6.7 lists them as optional) were
+removed as misleading stubs (review #43): the disabled-by-default
+bookkeeping reported success without delivering input to any live shell.
+Reimplement them on top of :func:`supervise_process` when the feature is
+actually needed.
 """
 from __future__ import annotations
 
 import asyncio
 import os
-import time
-import uuid
-from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Mapping
 
 from sandbox.bubblewrap import (
@@ -200,6 +200,16 @@ class RunCommandTool(Tool):
         if context.cancel_event is not None and context.cancel_event.is_set():
             return _error(call_id, name, "cancelled", "cancelled")
 
+        # [sandbox].enabled is honored here (review #46): disabling the
+        # sandbox disables the terminal tool.  It never means "run on host".
+        if not context.extra.get("sandbox_enabled", True):
+            return _error(
+                call_id, name,
+                "terminal tool disabled: [sandbox].enabled is false "
+                "(commands never run outside the sandbox)",
+                "denied",
+            )
+
         # Validate cwd against the authorized workspace.
         try:
             cwd = validate_workspace_path(cwd_raw, context.workspace, must_exist=True)
@@ -265,122 +275,3 @@ class RunCommandTool(Tool):
 def default_terminal_tools() -> list[Tool]:
     """The terminal tool set exposed to the agent (step 3: run_command)."""
     return [RunCommandTool()]
-
-
-# ---------------------------------------------------------------------------
-# Interactive command sessions (spec §6.7) — disabled by default, not exposed
-# as model tools in this step.
-# ---------------------------------------------------------------------------
-
-
-@dataclass(slots=True)
-class CommandSession:
-    """A managed, time-limited sandbox shell session tied to one workspace."""
-
-    session_id: str
-    workspace: Path
-    cwd: Path
-    profile: str
-    idle_timeout_seconds: float
-    created_at: float = field(default_factory=time.time)
-    last_activity: float = field(default_factory=time.time)
-
-
-# Module-level session registry.  Sessions are disabled unless explicitly
-# enabled by the caller via :func:`set_sessions_enabled`.
-_sessions_enabled = False
-_sessions: dict[str, CommandSession] = {}
-_sessions_lock = asyncio.Lock()
-
-
-def set_sessions_enabled(enabled: bool) -> None:
-    global _sessions_enabled
-    _sessions_enabled = bool(enabled)
-
-
-def sessions_enabled() -> bool:
-    return _sessions_enabled
-
-
-async def start_command_session(
-    cwd: str = ".",
-    profile: str = "workspace",
-    context: ToolContext | None = None,
-    idle_timeout_seconds: float = 300.0,
-) -> CommandSession:
-    """Start an explicitly requested interactive shell session inside
-    Bubblewrap.  Disabled by default; raises :class:`PermissionError` when
-    sessions are not enabled.  Sessions are isolated, time-limited, and tied
-    to one workspace.
-    """
-    if not _sessions_enabled:
-        raise PermissionError("interactive command sessions are disabled")
-    if context is None:
-        context = ToolContext(session_id="", workspace=Path.cwd())
-    resolved_cwd = validate_workspace_path(cwd, context.workspace, must_exist=True)
-    try:
-        sandbox_profile = get_sandbox_profile(profile)
-    except ValueError as exc:
-        raise ValueError(str(exc)) from exc
-    session = CommandSession(
-        session_id=uuid.uuid4().hex,
-        workspace=Path(context.workspace),
-        cwd=resolved_cwd,
-        profile=sandbox_profile.name,
-        idle_timeout_seconds=idle_timeout_seconds,
-    )
-    async with _sessions_lock:
-        _sessions[session.session_id] = session
-    return session
-
-
-async def send_command_input(session_id: str, input_text: str) -> ToolResult:
-    """Send bounded input to a managed sandbox shell session.  Unknown or
-    expired sessions are rejected.  (Full stdin streaming lands with the
-    interactive-session work; this validates and bounds the input.)
-    """
-    async with _sessions_lock:
-        session = _sessions.get(session_id)
-    if session is None:
-        return _error("", "send_command_input", f"unknown session: {session_id}", "not_found")
-    if time.time() - session.last_activity > session.idle_timeout_seconds:
-        await close_command_session(session_id)
-        return _error("", "send_command_input", "session expired (idle timeout)", "expired")
-    session.last_activity = time.time()
-    if len(input_text) > _MAX_COMMAND_CHARS:
-        return _error(
-            "", "send_command_input",
-            f"input exceeds the bounded limit ({_MAX_COMMAND_CHARS} chars)",
-            "invalid_arguments",
-        )
-    # Input is accepted and bounded; delivery to a live shell process is part
-    # of the interactive-session rollout.
-    return ToolResult(
-        tool_call_id="",
-        name="send_command_input",
-        content=f"input accepted for session {session_id} ({len(input_text)} chars)",
-        ok=True,
-    )
-
-
-async def close_command_session(session_id: str) -> bool:
-    """Terminate a managed sandbox shell session and reap its process.
-
-    Returns false if the session does not exist.  Any child processes are
-    terminated with the session.
-    """
-    async with _sessions_lock:
-        session = _sessions.pop(session_id, None)
-    if session is None:
-        return False
-    # Session bookkeeping dropped; the supervised shell (when live) is killed
-    # via its process group by the supervision layer.
-    return True
-
-
-async def close_all_sessions() -> None:
-    """Close every managed session (application shutdown)."""
-    async with _sessions_lock:
-        sessions = list(_sessions.values())
-        _sessions.clear()
-    del sessions

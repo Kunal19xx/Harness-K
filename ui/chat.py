@@ -13,6 +13,7 @@ run as background tasks posting :class:`StatusEvent`s.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import re
 import shutil
 import subprocess
@@ -138,7 +139,7 @@ class Prompt(TextArea):
 
 
 class ChatApp(App):
-    TITLE = "bchat"
+    TITLE = "local-agent"
     CSS = """
     #chat { padding: 0 2; }
     UserMsg { margin: 1 0 0 0; padding: 0 1; border-left: thick $accent; background: $boost; }
@@ -223,10 +224,17 @@ class ChatApp(App):
                 timeout=8,
             )
         if self.sandbox_check is not None and not self.sandbox_check.ok:
+            # Review #46: require_bwrap decides whether a missing sandbox is
+            # an error (bwrap is required) or a warning.  Either way the
+            # terminal tool fails closed per call — nothing runs on host.
             self.notify(
                 "Sandbox unavailable: terminal commands are disabled "
                 f"({self.sandbox_check.describe()}).",
-                severity="warning",
+                severity=(
+                    "error"
+                    if self.host.services.config.sandbox.require_bwrap
+                    else "warning"
+                ),
                 timeout=10,
             )
         self.set_status()
@@ -665,7 +673,7 @@ class ChatApp(App):
         await self.say(f"Session deleted ({target.message_count} messages).")
 
     async def _export(self) -> None:
-        path = Path.home() / f"bchat-{datetime.now():%Y%m%d-%H%M%S}.md"
+        path = Path.home() / f"local-agent-{datetime.now():%Y%m%d-%H%M%S}.md"
         out = []
         for m in self.session.messages if self.session else []:
             if m.role == "user":
@@ -679,6 +687,11 @@ class ChatApp(App):
         await self.say(f"Exported to {path}")
 
     async def _load(self, arg: str) -> None:
+        # Review #36: /load must not swap the session mid-run (submit
+        # already blocks while generating; /load did not).
+        if self.generating:
+            self.notify("Still generating. Esc to stop.", severity="warning")
+            return
         try:
             summaries = self.store.list_sessions(limit=15)
         except StorageError as exc:
@@ -820,10 +833,14 @@ class ChatApp(App):
             future.set_result(event.approved)
 
     def _agent_config(self):
-        cfg = self.agent_cfg
-        cfg.enabled_tools = self._enabled_tool_names()
-        cfg.enabled_skills = list(self._enabled_skills)
-        return cfg
+        # Review #47: build a per-run copy instead of mutating the shared
+        # AgentConfig held by the application services (the UI must not
+        # leak this turn's tool/skill selection into the next reader).
+        return dataclasses.replace(
+            self.agent_cfg,
+            enabled_tools=self._enabled_tool_names(),
+            enabled_skills=list(self._enabled_skills),
+        )
 
     async def _begin_agent_generation(self) -> None:
         chat = self.query_one("#chat")
@@ -881,6 +898,7 @@ class ChatApp(App):
                 skill_auto_select=config.skills.auto_select,
                 tools_config=config.tools,
                 memory_store=self.host.services.memory,
+                sandbox_check=self.sandbox_check,
             )
         except asyncio.CancelledError:
             result = None
@@ -1140,7 +1158,10 @@ class ChatApp(App):
         await self.begin_generation()
 
     async def action_new(self) -> None:
-        if self.generating or self.session is None:
+        if self.generating:
+            self.notify("Still generating. Esc to stop.", severity="warning")
+            return
+        if self.session is None:
             return
         # The old session stays persisted in SQLite (discoverable via /load).
         self.session = self.store.create_session(model=self.model)

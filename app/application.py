@@ -114,13 +114,8 @@ async def shutdown_application(app: Application) -> None:
             await asyncio.wait_for(ui.cleanup(), timeout=5.0)
         except Exception:
             pass
-    # Close any managed sandbox shell sessions and drop the approval handler.
-    try:
-        from tools.terminal import close_all_sessions
-
-        await asyncio.wait_for(close_all_sessions(), timeout=2.0)
-    except Exception:
-        pass
+    # Drop the approval handler (review #43: the command-session stubs were
+    # removed, so there is nothing else to close here).
     try:
         from permissions.approval import set_approval_handler
 

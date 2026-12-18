@@ -17,13 +17,8 @@ from sandbox.bubblewrap import SandboxCheck
 from tools.protocol import ToolContext
 from tools.terminal import (
     RunCommandTool,
-    close_command_session,
     default_terminal_tools,
     reset_sandbox_check_cache,
-    send_command_input,
-    set_sessions_enabled,
-    sessions_enabled,
-    start_command_session,
 )
 
 BWRAP_ON_PATH = shutil.which("bwrap") is not None
@@ -201,39 +196,31 @@ class TestRealExecution:
         assert len(result.content) <= 500 + 200  # bounded with header overhead
 
 
-class TestCommandSessions:
-    def test_disabled_by_default(self):
-        assert sessions_enabled() is False
+
+
+class TestSandboxConfigKnobs:
+    """Review #46: [sandbox].enabled is honored by the terminal tool.
+
+    Disabling the sandbox disables the tool — it never means host
+    execution (the fail-closed guarantee is unchanged).
+    """
 
     @pytest.mark.anyio
-    async def test_start_rejected_when_disabled(self, workspace):
-        set_sessions_enabled(False)
-        with pytest.raises(PermissionError):
-            await start_command_session(context=_ctx(workspace))
+    async def test_disabled_sandbox_rejects_without_running(self, workspace):
+        result = await RunCommandTool().execute(
+            {"command": "echo hi", "_call_id": "c1"},
+            _ctx(workspace, sandbox_enabled=False),
+        )
+        assert not result.ok
+        assert result.error_code == "denied"
+        assert "[sandbox].enabled" in result.content
 
     @pytest.mark.anyio
-    async def test_session_lifecycle_when_enabled(self, workspace):
-        set_sessions_enabled(True)
-        try:
-            session = await start_command_session(context=_ctx(workspace))
-            assert session.session_id
-            assert session.workspace == workspace
-            # Bounded input is accepted for a live session.
-            res = await send_command_input(session.session_id, "echo hi")
-            assert res.ok
-            # Closing an existing session returns True ...
-            assert await close_command_session(session.session_id) is True
-            # ... and a missing session returns False.
-            assert await close_command_session(session.session_id) is False
-        finally:
-            set_sessions_enabled(False)
-
-    @pytest.mark.anyio
-    async def test_unknown_session_rejected(self):
-        set_sessions_enabled(True)
-        try:
-            res = await send_command_input("no-such-session", "x")
-            assert not res.ok
-            assert res.error_code == "not_found"
-        finally:
-            set_sessions_enabled(False)
+    async def test_enabled_sandbox_proceeds_to_validation(self, workspace):
+        # With sandbox_enabled unset/true the tool proceeds past the knob
+        # (it still fails closed later if the sandbox is unavailable).
+        result = await RunCommandTool().execute(
+            {"command": "echo hi", "_call_id": "c1"},
+            _ctx(workspace),
+        )
+        assert result.error_code != "denied" or "[sandbox].enabled" not in result.content
