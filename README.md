@@ -34,8 +34,12 @@ capability is enabled (spec §16, §17).
       preserved), strict workspace path authorization, all-or-nothing
       unified-diff application, and diff previews in the approval prompt
       (medium risk → Approve/Deny in ask mode).
-- [ ] **Step 5 — Skills + prompts (Phase 5)**: TOML manifests, on-demand
-      loading, ranking (§6.11), prompt composition (§6.4/§10).
+- [x] **Step 5 — Skills + prompts (Phase 5)**: TOML skill manifests
+      (`SKILL.toml`, strict schema), metadata-only discovery with root
+      precedence, lexical ranking (§6.11), on-demand bounded loading, and
+      composition of selected-skill instructions into the system prompt
+      (§6.4/§10); `/skills` command + status-line indicator.  Skills never
+      enable tools or change policy.
 - [ ] **Step 6 — Browser + HTTP (Phase 6)**: lazy browser worker, SSRF/
       redirect filtering (§6.9), restricted `http_request` (§6.10).
 - [ ] **Step 7 — Memory + polish (Phase 7)**: notes + FTS (§6.14), context
@@ -59,9 +63,10 @@ capability is enabled (spec §16, §17).
   state (spec §17).
 - Spec §6.3 signatures for `run_agent`/`execute_tool_calls` are extended
   with optional keyword parameters (`emit`, `policy`, `workspace`,
-  `context`, `timeout_seconds`) so the loop can stream UI events, receive
-  the permission policy and authorized root, and bound tool execution;
-  positional spec parameters are unchanged.
+  `context`, `timeout_seconds`, `sandbox_config`, `skill_roots`,
+  `skill_auto_select`) so the loop can stream UI events, receive the
+  permission policy and authorized root, bound tool execution, and resolve
+  skills; positional spec parameters are unchanged.
 - The permission policy and the interactive approval prompt are implemented
   (Step 3): high-risk actions show an in-UI Approve/Deny prompt, every
   decision is audited, and approval binds to the exact displayed action +
@@ -85,6 +90,16 @@ capability is enabled (spec §16, §17).
   deletions are rejected, absolute/traversal/symlink-escape targets are
   rejected, and the whole patch is validated and applied in memory before
   anything is written (all-or-nothing).
+- Skills (step 5) are instruction bundles, never executable plugins:
+  `SKILL.toml` uses a strict schema (unknown fields, traversal in
+  `entry_instruction`, and malformed tool references are rejected);
+  discovery reads metadata only; instruction loading is size-bounded and
+  root-contained (symlink escapes rejected).  A skill's `tools` list is
+  advisory display metadata — loading a skill never enables tools or
+  changes permission policy.  Root precedence: earlier `[skills].roots`
+  entries win on name collisions.  `[skills].auto_select` picks at most 3
+  lexical matches per turn; explicit `/skills` selection always wins.
+  Selection is per app session (in-memory).
 
 ## Development
 

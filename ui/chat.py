@@ -35,6 +35,7 @@ from model.client import list_models, stream_chat_completion
 from model.schemas import ChatMessage, ModelEvent, ModelEventKind
 from permissions.approval import ApprovalRequest, ApprovalResult, set_approval_handler
 from permissions.policy import PermissionPolicy
+from skills.discovery import discover_skills
 from storage.sessions import Session
 from ui.messages import AssistantMsg, SysMsg, ToolActivityMsg, UserMsg
 from ui.status import format_status
@@ -43,7 +44,7 @@ HELP = """Keys: Enter send | Ctrl+J newline | Esc stop | Ctrl+T fold/unfold all 
 Ctrl+Y copy reply | Ctrl+K copy code block (press again for earlier ones) | Ctrl+N new chat
 PgUp/PgDn scroll | Up/Down (in prompt) recall earlier prompts | Ctrl+Q quit
 Click a "thinking" bar to fold or unfold it. Hold Shift while dragging to select text with the mouse.
-Commands: /new  /load [n]  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /agent  /chat  /tools  /sandbox  /workspace  /permissions  /help"""
+Commands: /new  /load [n]  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /agent  /chat  /tools  /skills [name]  /sandbox  /workspace  /permissions  /help"""
 
 
 class ApprovalPrompt(Static):
@@ -193,6 +194,8 @@ class ChatApp(App):
         self.agent_cfg = app_cfg.agent
         self.tools_cfg = app_cfg.tools
         self.workspace = app_cfg.workspace.default_root
+        # Per-session skill selection (spec §11); toggled via /skills.
+        self._enabled_skills: list[str] = []
         self.agent_step = 0
         self.agent_tool_calls = 0
         self._activities: dict[str, ToolActivityMsg] = {}
@@ -308,6 +311,7 @@ class ChatApp(App):
                 agent_counters=(self.agent_step, self.agent_tool_calls)
                 if self.mode == "agent"
                 else None,
+                skills=self._enabled_skills or None,
             )
         )
 
@@ -400,6 +404,8 @@ class ChatApp(App):
         elif cmd == "tools":
             names = self._enabled_tool_names()
             await self.say("Enabled tools: " + (", ".join(names) if names else "none"))
+        elif cmd == "skills":
+            await self._skills_command(arg)
         elif cmd == "sandbox":
             check = self.sandbox_check
             if check is None:
@@ -428,6 +434,56 @@ class ChatApp(App):
         else:
             await self.say("Unknown command. /help lists them.")
         self.set_status()
+
+    async def _skills_command(self, arg: str) -> None:
+        """List discovered skills or toggle one's selection (spec §11).
+
+        Selection is per app session and in-memory; skills never change
+        permission policy or enable tools by themselves.
+        """
+        cfg = self.host.services.config.skills
+        if not cfg.enabled:
+            await self.say("Skills are disabled ([skills].enabled = false).")
+            return
+        discovered = discover_skills(cfg.roots)
+        if not arg:
+            if not discovered:
+                await self.say("No skills found in the configured roots.")
+                return
+            lines = []
+            for m in discovered:
+                mark = "[x]" if m.name in self._enabled_skills else "[ ]"
+                disabled = " (disabled in manifest)" if not m.enabled else ""
+                lines.append(f"{mark} {m.name} v{m.version}{disabled} — {m.description}")
+                if m.tags:
+                    lines.append(f"      tags: {', '.join(m.tags)}")
+                if m.tools:
+                    lines.append(
+                        f"      suggests tools: {', '.join(m.tools)} "
+                        "(enable them via config; skills never grant tools)"
+                    )
+            await self.say(
+                "Skills — /skills <name> toggles selection for agent runs:\n"
+                + "\n".join(lines)
+            )
+            return
+        manifest = next((m for m in discovered if m.name == arg), None)
+        if manifest is None:
+            await self.say(f"Unknown skill: {arg}")
+            return
+        if not manifest.enabled:
+            await self.say(f"Skill '{arg}' is disabled in its manifest.")
+            return
+        if arg in self._enabled_skills:
+            self._enabled_skills.remove(arg)
+            await self.say(f"Skill deselected: {arg}")
+        else:
+            self._enabled_skills.append(arg)
+            await self.say(
+                f"Skill selected: {arg} — its instructions join the agent "
+                "system prompt (below the safety policy; they cannot "
+                "override it)."
+            )
 
     async def _export(self) -> None:
         path = Path.home() / f"bchat-{datetime.now():%Y%m%d-%H%M%S}.md"
@@ -575,6 +631,7 @@ class ChatApp(App):
     def _agent_config(self):
         cfg = self.agent_cfg
         cfg.enabled_tools = self._enabled_tool_names()
+        cfg.enabled_skills = list(self._enabled_skills)
         return cfg
 
     async def _begin_agent_generation(self) -> None:
@@ -629,6 +686,8 @@ class ChatApp(App):
                 policy=policy,
                 workspace=self.workspace,
                 sandbox_config=config.sandbox,
+                skill_roots=config.skills.roots if config.skills.enabled else None,
+                skill_auto_select=config.skills.auto_select,
             )
         except asyncio.CancelledError:
             result = None

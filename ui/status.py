@@ -6,6 +6,8 @@ Context estimates are labelled approximate with a leading ``~``.
 """
 from __future__ import annotations
 
+from typing import Sequence
+
 from rich.text import Text
 
 
@@ -22,6 +24,7 @@ def format_status(
     autocollapse: bool = True,
     mode: str | None = None,
     agent_counters: tuple[int, int] | None = None,
+    skills: Sequence[str] | None = None,
 ) -> Text:
     dot = "●" if online else ("○" if online is False else "…")
     state = "online" if online else ("OFFLINE" if online is False else "connecting")
@@ -35,6 +38,8 @@ def format_status(
     parts.append("auto-fold on" if autocollapse else "auto-fold off")
     if mode:
         parts.append(f"mode: {mode}")
+    if skills:
+        parts.append(f"skills: {', '.join(skills)}")
     if agent_counters is not None:
         step, tool_calls = agent_counters
         parts.append(f"step {step} · tools {tool_calls}")

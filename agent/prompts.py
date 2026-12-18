@@ -1,9 +1,9 @@
 """Prompt composition and loading (spec §6.4, §10).
 
-Step 2 scope: file loading with a size bound and composition in the
-spec's precedence order (safety first; user prompts and skills cannot
-override safety policy).  Skill-context integration and history
-compaction arrive in steps 5 and 7.
+File loading with a size bound and composition in the spec's precedence
+order (safety first; user prompts and skills cannot override safety
+policy).  Selected-skill instructions are composed last (step 5); skill
+text is labelled untrusted.  History compaction arrives in step 7.
 """
 from __future__ import annotations
 
@@ -17,10 +17,19 @@ PROMPTS_DIR = PROJECT_ROOT / "config" / "prompts"
 
 @dataclass(frozen=True, slots=True)
 class SkillContext:
-    """One selected skill's instructions (fully wired in step 5)."""
+    """One selected skill's instructions plus advisory metadata.
+
+    ``version``/``description``/``suggested_tools``/``path`` come from the
+    skill manifest (spec §6.11); ``suggested_tools`` never grants or
+    enables tools — it is display metadata only.
+    """
 
     name: str
     instructions: str
+    version: str = ""
+    description: str = ""
+    suggested_tools: tuple[str, ...] = ()
+    path: Path | None = None
 
 
 def load_prompt(path: Path, max_chars: int = 30000) -> str:

@@ -1,0 +1,8 @@
+name = "code-review"
+version = "1.0.0"
+description = "Review code changes for bugs, clarity, and security issues."
+entry_instruction = "instructions.md"
+tools = ["read_file", "search_files"]
+tags = ["code", "review", "quality"]
+enabled = true
+max_instruction_chars = 8000

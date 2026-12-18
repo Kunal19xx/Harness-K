@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +28,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from config_loader.loader import SandboxConfig
 
 from agent.context import build_model_messages
-from agent.prompts import PROMPTS_DIR, compose_system_prompt, load_prompt
+from agent.prompts import PROMPTS_DIR, SkillContext, compose_system_prompt, load_prompt
 from agent.state import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -43,6 +44,13 @@ from agent.state import (
     StopDecision,
 )
 from errors import ModelProtocolError, ModelUnavailable
+from skills.discovery import discover_skills, rank_skills
+from skills.loader import load_selected_skills
+
+logger = logging.getLogger(__name__)
+
+#: How many skills ``[skills].auto_select`` may pick per turn (prompt bound).
+_AUTO_SELECT_LIMIT = 3
 from model.client import assemble_response, stream_chat_completion
 from model.schemas import ChatMessage, ModelEvent, ModelEventKind, ModelResponse
 from permissions.approval import request_approval
@@ -384,7 +392,40 @@ def _assistant_metadata(response: ModelResponse) -> dict:
     return metadata
 
 
-def _system_prompt_for(config: AgentConfig, session: Session, tool_names: Sequence[str]) -> str:
+def _skill_contexts(
+    config: AgentConfig,
+    user_input: str,
+    skill_roots: Sequence[Path] | None,
+    auto_select: bool,
+) -> list[SkillContext]:
+    """Resolve the skills selected for this turn (spec §6.11, §16 Phase 5).
+
+    Explicit ``config.enabled_skills`` wins.  When none are selected and
+    ``auto_select`` is on, the top lexical matches for the user input are
+    used (bounded by ``_AUTO_SELECT_LIMIT``).  Skills that fail to load
+    degrade to logged diagnostics — they never fail the turn, and they
+    never add tools (suggestion lists are display metadata only).
+    """
+    if not skill_roots:
+        return []
+    names = [n for n in config.enabled_skills if n.strip()]
+    if not names and auto_select:
+        discovered = discover_skills(skill_roots)
+        names = [m.name for m in rank_skills(user_input, discovered, limit=_AUTO_SELECT_LIMIT)]
+    if not names:
+        return []
+    contexts, diagnostics = load_selected_skills(names, skill_roots)
+    for diagnostic in diagnostics:
+        logger.warning("skill: %s", diagnostic)
+    return contexts
+
+
+def _system_prompt_for(
+    config: AgentConfig,
+    session: Session,
+    tool_names: Sequence[str],
+    skill_context: Sequence[SkillContext] = (),
+) -> str:
     def _load(name: str) -> str:
         try:
             return load_prompt(PROMPTS_DIR / name)
@@ -398,7 +439,7 @@ def _system_prompt_for(config: AgentConfig, session: Session, tool_names: Sequen
     return compose_system_prompt(
         base_prompt=base or "",
         user_prompt=None,
-        skill_context=[],
+        skill_context=skill_context,
         safety_policy=safety,
         tool_contract=tool_contract,
     )
@@ -413,12 +454,15 @@ async def run_agent(
     policy: PermissionPolicy | None = None,
     workspace: Path | None = None,
     sandbox_config: "SandboxConfig | None" = None,
+    skill_roots: Sequence[Path] | None = None,
+    skill_auto_select: bool = False,
 ) -> AgentResult:
     """Run one agent turn from user input to final assistant response.
 
-    ``policy``, ``workspace`` and ``sandbox_config`` are documented
-    extensions to the spec §6.3 signature (permission knobs, the authorized
-    root, and sandbox profile selection cannot be derived from
+    ``policy``, ``workspace``, ``sandbox_config``, ``skill_roots`` and
+    ``skill_auto_select`` are documented extensions to the spec §6.3
+    signature (permission knobs, the authorized root, sandbox profile
+    selection, and skill-root configuration cannot be derived from
     :class:`AgentConfig` alone).
     """
     state = AgentState.start(session.id)
@@ -426,7 +470,7 @@ async def run_agent(
     try:
         return await _run_turn(
             session, user_input, config, emit, cancel_event, state, policy, workspace,
-            sandbox_config,
+            sandbox_config, skill_roots, skill_auto_select,
         )
     finally:
         _ACTIVE_RUNS.pop(state.run_id, None)
@@ -442,6 +486,8 @@ async def _run_turn(
     policy: PermissionPolicy | None,
     workspace: Path | None,
     sandbox_config: "SandboxConfig | None" = None,
+    skill_roots: Sequence[Path] | None = None,
+    skill_auto_select: bool = False,
 ) -> AgentResult:
     registry = default_registry()
     if policy is None:
@@ -467,7 +513,8 @@ async def _run_turn(
 
     tool_names = [name for name in config.enabled_tools if registry.has(name)]
     specs = get_model_tool_specs(registry, set(tool_names)) or None
-    system_prompt = _system_prompt_for(config, session, tool_names)
+    skill_context = _skill_contexts(config, user_input, skill_roots, skill_auto_select)
+    system_prompt = _system_prompt_for(config, session, tool_names, skill_context)
     temperature = session.settings.get("temp")
     if not isinstance(temperature, (int, float)) or isinstance(temperature, bool):
         temperature = None

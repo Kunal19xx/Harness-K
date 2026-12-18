@@ -751,3 +751,153 @@ class TestStep4FileModification:
             set_approval_handler(None)
         assert result.status == "completed"
         assert (workspace / "code.py").read_text() == "x = 3\n"
+
+
+def make_skill_root(tmp_path, name="demo", instructions="SKILL-INSTRUCTIONS-XYZ", tools=()):
+    """Build a skill root directory with one valid skill."""
+    root = tmp_path / "skillroot"
+    d = root / name
+    d.mkdir(parents=True)
+    tools_toml = ""
+    if tools:
+        tools_toml = "tools = [" + ", ".join(f'"{t}"' for t in tools) + "]\n"
+    (d / "SKILL.toml").write_text(
+        f'name = "{name}"\n'
+        'version = "1.0.0"\n'
+        'description = "demo skill"\n'
+        'entry_instruction = "instructions.md"\n'
+        f"{tools_toml}"
+    )
+    (d / "instructions.md").write_text(instructions)
+    return root
+
+
+def install_recording_stream(monkeypatch, scripted):
+    """Like install_fake_stream but records the request arguments."""
+    recorded = {"messages": [], "tools": None}
+    state = {"n": 0}
+
+    async def fake(
+        messages, model="", tools=None, temperature=None, max_tokens=None, stop_event=None
+    ):
+        recorded["messages"] = list(messages)
+        recorded["tools"] = tools
+        i = min(state["n"], len(scripted) - 1)
+        state["n"] += 1
+        for ev in scripted[i]:
+            yield ev
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    return recorded
+
+
+class TestStep5Skills:
+    """Spec §6.11/§16 Phase 5: selected skills compose into the system
+    prompt; failures degrade gracefully; skills never grant tools."""
+
+    @pytest.mark.anyio
+    async def test_enabled_skill_instructions_join_system_prompt(self, monkeypatch, workspace, tmp_path):
+        root = make_skill_root(tmp_path)
+        recorded = install_recording_stream(monkeypatch, [content_events("done")])
+        session = make_session()
+        config = make_config(enabled_skills=["demo"])
+        result = await run_agent(
+            session,
+            "hello",
+            config,
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            skill_roots=[root],
+        )
+        assert result.status == "completed"
+        system_msg = recorded["messages"][0]
+        assert system_msg.role == "system"
+        assert "SKILL-INSTRUCTIONS-XYZ" in system_msg.content
+        assert "# Skill: demo" in system_msg.content
+
+    @pytest.mark.anyio
+    async def test_missing_skill_degrades_gracefully(self, monkeypatch, workspace, tmp_path):
+        root = make_skill_root(tmp_path)
+        recorded = install_recording_stream(monkeypatch, [content_events("done")])
+        session = make_session()
+        config = make_config(enabled_skills=["ghost"])
+        result = await run_agent(
+            session,
+            "hello",
+            config,
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            skill_roots=[root],
+        )
+        assert result.status == "completed"
+        assert "SKILL-INSTRUCTIONS-XYZ" not in recorded["messages"][0].content
+
+    @pytest.mark.anyio
+    async def test_auto_select_picks_relevant_skill(self, monkeypatch, workspace, tmp_path):
+        root = make_skill_root(
+            tmp_path,
+            name="code-review",
+            instructions="REVIEW-INSTRUCTIONS",
+        )
+        recorded = install_recording_stream(monkeypatch, [content_events("done")])
+        session = make_session()
+        config = make_config()  # no explicit selection
+        result = await run_agent(
+            session,
+            "please review my code changes",
+            config,
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            skill_roots=[root],
+            skill_auto_select=True,
+        )
+        assert result.status == "completed"
+        assert "REVIEW-INSTRUCTIONS" in recorded["messages"][0].content
+
+    @pytest.mark.anyio
+    async def test_auto_select_off_by_default(self, monkeypatch, workspace, tmp_path):
+        root = make_skill_root(tmp_path, name="code-review", instructions="REVIEW-INSTRUCTIONS")
+        recorded = install_recording_stream(monkeypatch, [content_events("done")])
+        session = make_session()
+        result = await run_agent(
+            session,
+            "please review my code changes",
+            make_config(),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            skill_roots=[root],
+            # skill_auto_select defaults to False
+        )
+        assert result.status == "completed"
+        assert "REVIEW-INSTRUCTIONS" not in recorded["messages"][0].content
+
+    @pytest.mark.anyio
+    async def test_skills_never_add_tools(self, monkeypatch, workspace, tmp_path):
+        root = make_skill_root(
+            tmp_path,
+            instructions="TOOL-SUGGESTION-MARKER",
+            tools=("run_command", "browse_web"),
+        )
+        recorded = install_recording_stream(monkeypatch, [content_events("done")])
+        session = make_session()
+        config = make_config(enabled_skills=["demo"])
+        result = await run_agent(
+            session,
+            "hello",
+            config,
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            skill_roots=[root],
+        )
+        assert result.status == "completed"
+        tool_names = {t.name for t in (recorded["tools"] or [])}
+        assert "run_command" not in tool_names
+        assert "browse_web" not in tool_names
+        # The skill instructions still appear, but only inside the
+        # (untrusted-labelled) skill section.
+        assert "TOOL-SUGGESTION-MARKER" in recorded["messages"][0].content

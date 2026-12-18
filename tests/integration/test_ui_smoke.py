@@ -396,3 +396,62 @@ async def test_write_file_approval_shows_diff_and_approve_writes(tmp_path, monke
         assert (ws / "out.txt").read_text() == "hello from agent\n"
         assistants = list(app.query(AssistantMsg))
         assert assistants and assistants[-1].answer == "written"
+
+
+@pytest.mark.anyio
+async def test_skills_command_lists_toggles_and_indicates(tmp_path, monkeypatch):
+    """Step 5: /skills discovers manifests, toggles per-session selection,
+    and the status line shows active skills (spec §11)."""
+    from ui.messages import SysMsg
+
+    root = tmp_path / "skills"
+    d = root / "demo"
+    d.mkdir(parents=True)
+    (d / "SKILL.toml").write_text(
+        'name = "demo"\nversion = "0.1.0"\ndescription = "demo skill"\n'
+        'entry_instruction = "instructions.md"\ntools = ["read_file"]\n'
+    )
+    (d / "instructions.md").write_text("body")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    host.services.config.skills.roots = [root]
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+
+        prompt.text = "/skills"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = [m.message_text for m in app.query(SysMsg)]
+        listing = next((t for t in notices if "demo" in t and "v0.1.0" in t), None)
+        assert listing is not None, "skill listing not rendered"
+        assert "demo skill" in listing
+        assert "read_file" in listing  # suggested-tools note
+
+        # Toggle selection on.
+        prompt.text = "/skills demo"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app._enabled_skills == ["demo"]
+        assert app._agent_config().enabled_skills == ["demo"]
+        status_text = str(app.query_one("#status").render())
+        assert "skills: demo" in status_text
+
+        # Toggle off.
+        prompt.text = "/skills demo"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app._enabled_skills == []
+
+        # Unknown skill is reported, not silently accepted.
+        prompt.text = "/skills ghost"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = [m.message_text for m in app.query(SysMsg)]
+        assert any("Unknown skill: ghost" in t for t in notices)
