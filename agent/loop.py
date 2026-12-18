@@ -624,7 +624,6 @@ def _system_prompt_for(
     session: Session,
     tool_names: Sequence[str],
     skill_context: Sequence[SkillContext] = (),
-    note_context: Sequence[NoteContext] = (),
 ) -> str:
     def _load(name: str) -> str:
         try:
@@ -642,7 +641,6 @@ def _system_prompt_for(
         skill_context=skill_context,
         safety_policy=safety,
         tool_contract=tool_contract,
-        note_context=note_context,
     )
 
 
@@ -770,7 +768,7 @@ async def _run_turn(
     tool_specs_chars = sum(len(json.dumps(spec, default=str)) for spec in specs) if specs else 0
     skill_context = _skill_contexts(config, user_input, skill_roots, skill_auto_select)
     note_context = _note_context(config, user_input, tools_config, memory_store)
-    system_prompt = _system_prompt_for(config, session, tool_names, skill_context, note_context)
+    system_prompt = _system_prompt_for(config, session, tool_names, skill_context)
     temperature = session.settings.get("temp")
     if not isinstance(temperature, (int, float)) or isinstance(temperature, bool):
         temperature = None
@@ -800,6 +798,7 @@ async def _run_turn(
             system_prompt,
             budget=config.max_context_tokens,
             tool_specs_chars=tool_specs_chars,
+            note_context=note_context,
         )
         stream_events: list[ModelEvent] = []
         usage: dict = {}

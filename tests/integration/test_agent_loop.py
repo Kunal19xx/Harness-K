@@ -1547,7 +1547,9 @@ class TestStep7Memory:
         return MemoryStore(db), db
 
     @pytest.mark.anyio
-    async def test_relevant_notes_join_system_prompt(self, monkeypatch, workspace, tmp_path):
+    async def test_relevant_notes_join_as_delimited_user_message(self, monkeypatch, workspace, tmp_path):
+        """Review #24: retrieved notes are a separate delimited user-role
+        message — untrusted context, never system policy, never in system."""
         store, db = self._memory_store(tmp_path)
         try:
             store.save_note("Deploy checklist", "Always run migrations first.", tags=("ops",))
@@ -1563,12 +1565,22 @@ class TestStep7Memory:
                 memory_store=store,
             )
             assert result.status == loop_mod.STATUS_COMPLETED
-            system = recorded["messages"][0]
+            messages = recorded["messages"]
+            # The system prompt no longer carries notes.
+            system = messages[0]
             assert system.role == "system"
-            assert "# User note: Deploy checklist" in system.content
-            assert "Always run migrations first." in system.content
-            # notes are labelled untrusted, never policy
-            assert "untrusted" in system.content
+            assert "Deploy checklist" not in system.content
+            assert "Always run migrations first." not in system.content
+            # Notes ride along as a delimited user-role message.
+            notes_msgs = [m for m in messages if "<|user_notes|>" in m.content]
+            assert len(notes_msgs) == 1
+            notes = notes_msgs[0]
+            assert notes.role == "user"
+            assert "Deploy checklist" in notes.content
+            assert "Always run migrations first." in notes.content
+            assert "<|/user_notes|>" in notes.content
+            # labelled untrusted, never policy / not the user's prompt
+            assert "untrusted" in notes.content
         finally:
             db.close()
 
@@ -1578,12 +1590,12 @@ class TestStep7Memory:
 
         store, db = self._memory_store(tmp_path)
         try:
-            store.save_note("Secret project", "codename Pelican")
+            store.save_note("Secret project", "SUP3RSECRET note token")
             recorded = install_recording_stream(monkeypatch, [content_events("done")])
             session = make_session()
             result = await run_agent(
                 session,
-                "codename Pelican?",
+                "what is the secret?",
                 make_config(),
                 lambda e: None,
                 asyncio.Event(),
@@ -1592,7 +1604,11 @@ class TestStep7Memory:
                 memory_store=store,
             )
             assert result.status == loop_mod.STATUS_COMPLETED
-            assert "User note" not in recorded["messages"][0].content
+            # No notes anywhere in the projection: not in the system prompt
+            # and no delimited notes message at all.
+            joined = "\n".join(m.content for m in recorded["messages"])
+            assert "SUP3RSECRET note token" not in joined
+            assert "<|user_notes|>" not in joined
         finally:
             db.close()
 
