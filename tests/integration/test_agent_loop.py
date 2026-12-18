@@ -583,6 +583,107 @@ class TestApprovalFlow:
         assert not DriftTool.executed
 
     @pytest.mark.anyio
+    async def test_state_binding_tool_fails_closed_when_fingerprint_unavailable(self, workspace):
+        """Review #2: a tool that binds state but cannot produce a fingerprint
+        must fail closed rather than write over unverified state."""
+        registry = ToolRegistry()
+
+        class UnverifiableWrite(Tool):
+            executed = False
+            state_binding = True  # declares it binds state ...
+
+            def spec(self):
+                return ToolSpec(
+                    name="write_file",
+                    description="Write a file.",
+                    parameters={
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                        "required": ["path", "content"],
+                    },
+                    risk="medium",
+                    group="filesystem",
+                )
+
+            async def state_fingerprint(self, arguments, context):
+                return None  # ... but fingerprinting is unavailable
+
+            async def execute(self, arguments, context):
+                UnverifiableWrite.executed = True
+                return ToolResult(tool_call_id="", name="write_file", content="written", ok=True)
+
+        register_tool(registry, UnverifiableWrite())
+        policy = PermissionPolicy(approval_mode="ask", known_tools=frozenset(registry.names()))
+
+        async def handler(request):
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(handler)
+        try:
+            result = await execute_tool_calls(
+                [ToolCall("c1", "write_file", {"path": "a.txt", "content": "x"})],
+                registry,
+                policy,
+            )
+        finally:
+            set_approval_handler(None)
+        # Fails closed before the approval prompt even appears.
+        assert not result[0].ok
+        assert result[0].error_code == "state_unverified"
+        assert not UnverifiableWrite.executed
+
+    @pytest.mark.anyio
+    async def test_non_binding_tool_with_none_fingerprint_is_not_failed_closed(self, workspace):
+        """Review #2: the fail-closed rule keys on the ``state_binding``
+        capability flag.  A tool that does not bind state proceeds even when
+        its fingerprint is None — the flag distinguishes 'should-bind-but-
+        failed' from 'does-not-bind'."""
+        registry = ToolRegistry()
+
+        class NonBindingMedium(Tool):
+            executed = False
+            # state_binding defaults to False — this tool does not bind.
+
+            def spec(self):
+                return ToolSpec(
+                    name="medium_write",
+                    description="A medium-risk action that does not bind state.",
+                    parameters={
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "required": ["x"],
+                    },
+                    risk="medium",
+                    group="filesystem",
+                )
+
+            async def state_fingerprint(self, arguments, context):
+                return None  # base behavior: no state to bind
+
+            async def execute(self, arguments, context):
+                NonBindingMedium.executed = True
+                return ToolResult(tool_call_id="", name="medium_write", content="done", ok=True)
+
+        register_tool(registry, NonBindingMedium())
+        policy = PermissionPolicy(approval_mode="ask", known_tools=frozenset(registry.names()))
+
+        async def handler(request):
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(handler)
+        try:
+            result = await execute_tool_calls(
+                [ToolCall("c1", "medium_write", {"x": "1"})],
+                registry,
+                policy,
+            )
+        finally:
+            set_approval_handler(None)
+        # Medium risk -> ASK in ask mode; approved; runs despite None fingerprint.
+        assert result[0].ok
+        assert NonBindingMedium.executed
+
+    @pytest.mark.anyio
     async def test_approval_timeout_denies(self, workspace):
         registry, policy = self._setup()
 

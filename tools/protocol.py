@@ -100,6 +100,16 @@ class Tool(abc.ABC):
     state.
     """
 
+    #: Whether this tool modifies external state and therefore must bind its
+    #: approval to a state fingerprint (review #2 / #20).  Tools that set
+    #: this True must supply a working :meth:`state_fingerprint`; if the loop
+    #: cannot obtain one (the hook raised or returned None), the call fails
+    #: closed instead of writing over unverified state.  The default False
+    #: means the tool does not bind, so a None fingerprint is expected and
+    #: harmless.  (Review finding #2: distinguishes "should-bind-but-failed"
+    #: from "does-not-bind" before failing closed on None.)
+    state_binding: bool = False
+
     @abc.abstractmethod
     def spec(self) -> ToolSpec:
         """Return the tool specification."""

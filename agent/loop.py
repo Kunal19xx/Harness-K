@@ -323,6 +323,28 @@ async def execute_tool_calls(
                 state_fp = await tool.state_fingerprint(validated.arguments, context)
             except Exception:  # noqa: BLE001 — fingerprinting is best-effort
                 state_fp = None
+            # Review #2: a tool that binds state (write/edit/patch) must have a
+            # fingerprint; if it could not be obtained, fail closed rather than
+            # write over unverified state.  A None fingerprint is benign only
+            # for tools that do not bind (state_binding False).
+            if state_fp is None and tool.state_binding:
+                record_audit_event(
+                    action,
+                    PermissionDecision(DECISION_DENY, "file state could not be verified"),
+                )
+                results[index] = _fail(
+                    call,
+                    "could not verify the file state for this approval; retry",
+                    "state_unverified",
+                )
+                if emit is not None:
+                    emit(
+                        ToolActivity(
+                            call.id, call.name, _preview_arguments(call), "denied",
+                            error="could not verify file state",
+                        )
+                    )
+                continue
             if emit is not None:
                 emit(
                     ToolActivity(
@@ -367,6 +389,10 @@ async def execute_tool_calls(
                 record_audit_event(action, PermissionDecision(DECISION_ALLOW, "approved by user"))
                 exec_args = dict(validated.arguments)
                 exec_args["_call_id"] = call.id
+                # Review #1: hand the approved fingerprint to the tool so it
+                # re-verifies immediately before writing (TOCTOU shrink).
+                if state_fp is not None:
+                    exec_args["_expect_fp"] = state_fp
                 executable.append((index, call, tool, exec_args))
             else:
                 code = "approval_timeout" if approval.timed_out else "approval_denied"

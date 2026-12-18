@@ -209,6 +209,38 @@ def _state_fingerprint(resolved: Path | None) -> str:
     return digest.hexdigest()[:16]
 
 
+async def _expect_fp_mismatch(
+    tool: Tool,
+    arguments: Mapping[str, object],
+    context: ToolContext,
+    call_id: str,
+    name: str,
+) -> ToolResult | None:
+    """Review #1: shrink the approval->write TOCTOU window.
+
+    When the loop approved a state-binding call it passed the fingerprint it
+    verified as ``_expect_fp``.  Re-computing it immediately before the write
+    and comparing closes most of the gap between the post-approval re-check
+    and the actual ``atomic_write_text`` (true closure would need a
+    compare-and-swap at write time, which atomic-replace cannot offer).  An
+    absent/None ``_expect_fp`` means there was nothing to bind (e.g. the auto
+    approve flow), so the call proceeds.  Returns an error result on mismatch,
+    else ``None``.
+    """
+    expect_fp = arguments.get("_expect_fp")
+    if expect_fp is None:
+        return None
+    current_fp = await tool.state_fingerprint(arguments, context)
+    if current_fp != expect_fp:
+        return _error(
+            call_id,
+            name,
+            "the file changed since the approval preview; review the current state and retry",
+            "state_changed",
+        )
+    return None
+
+
 def _resolve_for_write(context: ToolContext, path_raw: str, name: str, call_id: str) -> tuple[Path, ToolResult | None]:
     try:
         resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
@@ -226,6 +258,8 @@ def _resolve_for_write(context: ToolContext, path_raw: str, name: str, call_id: 
 
 class WriteFileTool(Tool):
     """Write text to an authorized workspace path (atomic, bounded)."""
+
+    state_binding = True  # review #2: approval binds to the target file state
 
     def spec(self) -> ToolSpec:
         return ToolSpec(
@@ -285,6 +319,11 @@ class WriteFileTool(Tool):
                     parent.mkdir(parents=True, exist_ok=True)
                 except OSError as exc:
                     return _error(call_id, name, f"cannot create parent directories: {exc}", "io_error")
+        # Review #1: re-verify the approved fingerprint immediately before
+        # the write, shrinking the approval->write TOCTOU window.
+        mismatch = await _expect_fp_mismatch(self, arguments, context, call_id, name)
+        if mismatch is not None:
+            return mismatch
         try:
             atomic_write_text(resolved, content)
         except OSError as exc:
@@ -341,6 +380,8 @@ class WriteFileTool(Tool):
 
 class EditFileTool(Tool):
     """Precise exact-match text replacement inside an authorized file."""
+
+    state_binding = True  # review #2: approval binds to the target file state
 
     def spec(self) -> ToolSpec:
         return ToolSpec(
@@ -413,6 +454,11 @@ class EditFileTool(Tool):
                 f"resulting content would exceed the {_MAX_CONTENT_BYTES}-byte limit",
                 "invalid_arguments",
             )
+        # Review #1: re-verify the approved fingerprint immediately before
+        # the write, shrinking the approval->write TOCTOU window.
+        mismatch = await _expect_fp_mismatch(self, arguments, context, call_id, name)
+        if mismatch is not None:
+            return mismatch
         try:
             atomic_write_text(resolved, updated)
         except OSError as exc:
@@ -760,6 +806,8 @@ def _build_new_texts(
 class ApplyPatchTool(Tool):
     """Apply a validated unified diff to authorized workspace files."""
 
+    state_binding = True  # review #2: approval binds to every patch target
+
     def spec(self) -> ToolSpec:
         return ToolSpec(
             name="apply_patch",
@@ -815,6 +863,10 @@ class ApplyPatchTool(Tool):
         except PatchError as exc:
             return _error(call_id, name, str(exc), "patch_error")
         # All targets validated and all hunks applied in memory; write now.
+        # Review #1: re-verify the approved fingerprint before any write.
+        mismatch = await _expect_fp_mismatch(self, arguments, context, call_id, name)
+        if mismatch is not None:
+            return mismatch
         written: list[str] = []
         for target, rel, new_text, _added, _removed in prepared:
             try:

@@ -882,3 +882,74 @@ class TestStateFingerprint:
         assert not results[0].ok
         assert results[0].error_code == "state_changed"
         assert target.read_text() == "user's new content\n"
+
+
+class TestExpectFingerprintToucou:
+    """Review #1: the loop hands the approved fingerprint to the tool as
+    ``_expect_fp``; the tool re-verifies it immediately before writing, so a
+    file that changes in the approval->write window is not overwritten."""
+
+    @pytest.mark.anyio
+    async def test_write_file_stale_expect_fp_fails_without_writing(self, workspace):
+        tool = WriteFileTool()
+        c = ctx(workspace)
+        (workspace / "target.txt").write_text("original\n")
+        result = await tool.execute(
+            {"path": "target.txt", "content": "overwrite", "_expect_fp": "stale0000000000"},
+            c,
+        )
+        assert not result.ok
+        assert result.error_code == "state_changed"
+        assert (workspace / "target.txt").read_text() == "original\n"
+
+    @pytest.mark.anyio
+    async def test_write_file_matching_expect_fp_writes(self, workspace):
+        tool = WriteFileTool()
+        c = ctx(workspace)
+        (workspace / "target.txt").write_text("original\n")
+        fp = await tool.state_fingerprint({"path": "target.txt"}, c)
+        result = await tool.execute(
+            {"path": "target.txt", "content": "overwrite\n", "_expect_fp": fp},
+            c,
+        )
+        assert result.ok
+        assert (workspace / "target.txt").read_text() == "overwrite\n"
+
+    @pytest.mark.anyio
+    async def test_write_file_without_expect_fp_proceeds(self, workspace):
+        # Auto-approve flow: no fingerprint was bound, so the write proceeds.
+        tool = WriteFileTool()
+        c = ctx(workspace)
+        result = await tool.execute({"path": "fresh.txt", "content": "new\n"}, c)
+        assert result.ok
+        assert (workspace / "fresh.txt").read_text() == "new\n"
+
+    @pytest.mark.anyio
+    async def test_edit_file_stale_expect_fp_fails_without_writing(self, workspace):
+        tool = EditFileTool()
+        c = ctx(workspace)
+        result = await tool.execute(
+            {
+                "path": "src/main.py",
+                "old_text": "print('hello')",
+                "new_text": "print('hi')",
+                "_expect_fp": "stale0000000000",
+            },
+            c,
+        )
+        assert not result.ok
+        assert result.error_code == "state_changed"
+        assert "print('hello')" in (workspace / "src" / "main.py").read_text()
+
+    @pytest.mark.anyio
+    async def test_apply_patch_stale_expect_fp_fails_without_writing(self, workspace):
+        tool = ApplyPatchTool()
+        c = ctx(workspace)
+        patch = (
+            "--- a/src/main.py\n+++ b/src/main.py\n"
+            "@@ -1,2 +1,2 @@\n-print('hello')\n+print('hi')\n print('world')\n"
+        )
+        result = await tool.execute({"patch": patch, "_expect_fp": "stale0000000000"}, c)
+        assert not result.ok
+        assert result.error_code == "state_changed"
+        assert "print('hello')" in (workspace / "src" / "main.py").read_text()
