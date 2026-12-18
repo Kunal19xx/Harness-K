@@ -55,6 +55,8 @@ class AgentConfig:
     tool_timeout_seconds: float = 30.0
     max_tool_output_chars: int = 20_000
     max_context_tokens: int | None = None
+    # Spec §6.14: token budget for retrieved memory notes per turn.
+    max_memory_context_tokens: int = 1000
     approval_mode: str = "ask"
     enabled_tools: list[str] = field(default_factory=list)
     enabled_skills: list[str] = field(default_factory=list)

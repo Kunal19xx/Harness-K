@@ -1156,3 +1156,134 @@ class TestStep6Network:
         # No resources at all: no-op, no error.
         await _release_turn_resources({})
         await _release_turn_resources({"context": ToolContext(session_id="s", workspace=workspace)})
+
+
+class TestStep7Memory:
+    """Spec §6.14/§16 Phase 7: user-managed notes retrieve into the
+    system prompt as bounded, untrusted context (gated by the [tools]
+    memory toggle), retrieval failures degrade, and budget-aware
+    compaction bounds the model context without touching the session."""
+
+    @staticmethod
+    def _memory_store(tmp_path):
+        from memory.manager import MemoryStore
+        from storage.database import initialize_database
+
+        db = initialize_database(tmp_path / "data" / "mem.db")
+        return MemoryStore(db), db
+
+    @pytest.mark.anyio
+    async def test_relevant_notes_join_system_prompt(self, monkeypatch, workspace, tmp_path):
+        store, db = self._memory_store(tmp_path)
+        try:
+            store.save_note("Deploy checklist", "Always run migrations first.", tags=("ops",))
+            recorded = install_recording_stream(monkeypatch, [content_events("done")])
+            session = make_session()
+            result = await run_agent(
+                session,
+                "how do I deploy?",
+                make_config(),
+                lambda e: None,
+                asyncio.Event(),
+                workspace=workspace,
+                memory_store=store,
+            )
+            assert result.status == loop_mod.STATUS_COMPLETED
+            system = recorded["messages"][0]
+            assert system.role == "system"
+            assert "# User note: Deploy checklist" in system.content
+            assert "Always run migrations first." in system.content
+            # notes are labelled untrusted, never policy
+            assert "untrusted" in system.content
+        finally:
+            db.close()
+
+    @pytest.mark.anyio
+    async def test_memory_toggle_off_skips_notes(self, monkeypatch, workspace, tmp_path):
+        from config_loader.loader import ToolsConfig
+
+        store, db = self._memory_store(tmp_path)
+        try:
+            store.save_note("Secret project", "codename Pelican")
+            recorded = install_recording_stream(monkeypatch, [content_events("done")])
+            session = make_session()
+            result = await run_agent(
+                session,
+                "codename Pelican?",
+                make_config(),
+                lambda e: None,
+                asyncio.Event(),
+                workspace=workspace,
+                tools_config=ToolsConfig(memory=False),
+                memory_store=store,
+            )
+            assert result.status == loop_mod.STATUS_COMPLETED
+            assert "User note" not in recorded["messages"][0].content
+        finally:
+            db.close()
+
+    @pytest.mark.anyio
+    async def test_no_store_is_the_plain_path(self, monkeypatch, workspace):
+        recorded = install_recording_stream(monkeypatch, [content_events("done")])
+        session = make_session()
+        result = await run_agent(
+            session, "hi", make_config(), lambda e: None, asyncio.Event(), workspace=workspace
+        )
+        assert result.status == loop_mod.STATUS_COMPLETED
+        assert "User note" not in recorded["messages"][0].content
+
+    @pytest.mark.anyio
+    async def test_retrieval_failure_degrades_to_no_notes(self, monkeypatch, workspace, tmp_path):
+        store, db = self._memory_store(tmp_path)
+        try:
+            store.save_note("Note", "content")
+
+            def boom(*args, **kwargs):
+                raise RuntimeError("memory on fire")
+
+            monkeypatch.setattr(store, "fts_search", boom)
+            monkeypatch.setattr(store, "lexical_search", boom)
+            recorded = install_recording_stream(monkeypatch, [content_events("done")])
+            session = make_session()
+            result = await run_agent(
+                session,
+                "content",
+                make_config(),
+                lambda e: None,
+                asyncio.Event(),
+                workspace=workspace,
+                memory_store=store,
+            )
+            assert result.status == loop_mod.STATUS_COMPLETED
+            assert "User note" not in recorded["messages"][0].content
+        finally:
+            db.close()
+
+    @pytest.mark.anyio
+    async def test_compaction_bounds_model_context(self, monkeypatch, workspace):
+        from model.schemas import ChatMessage
+
+        recorded = install_recording_stream(monkeypatch, [content_events("done")])
+        session = make_session()
+        # a long history: 12 large exchanges, far over a tiny budget
+        for i in range(12):
+            session.messages.append(
+                ChatMessage.create("user", "q" * 4000 + str(i))
+            )
+            session.messages.append(
+                ChatMessage.create("assistant", "a" * 4000 + str(i))
+            )
+        session.messages.append(ChatMessage.create("user", "final question"))
+        before = len(session.messages)
+        config = make_config(max_context_tokens=200)
+        result = await run_agent(
+            session, "final question", config, lambda e: None, asyncio.Event(), workspace=workspace
+        )
+        assert result.status == loop_mod.STATUS_COMPLETED
+        # model context is bounded and records the compaction
+        contents = [m.content for m in recorded["messages"]]
+        assert any("compacted" in c for c in contents)
+        assert len(recorded["messages"]) < before + 3
+        # the canonical session is never truncated
+        assert len(session.messages) == before + 1  # + the turn's assistant reply
+        assert session.messages[-2].content == "final question"

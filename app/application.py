@@ -19,6 +19,7 @@ from permissions.policy import configure_audit_log
 from sandbox.bubblewrap import SandboxCheck, validate_sandbox_environment
 from storage.database import Database, initialize_database
 from storage.sessions import SessionStore
+from memory.manager import MemoryStore
 
 if TYPE_CHECKING:
     from ui.chat import ChatApp
@@ -29,6 +30,9 @@ class Services:
     config: AppConfig
     db: Database
     store: SessionStore
+    # User-managed memory notes (spec §6.14, step 7).  Cheap to construct:
+    # SQLite DDL only; no model, browser, or shell workers.
+    memory: MemoryStore | None = None
     # Sandbox capability check, probed once at startup.  ``None`` until the
     # probe completes; the terminal tool fails closed if it is not ok.
     sandbox_check: SandboxCheck | None = None
@@ -74,7 +78,7 @@ async def create_application(config_path: Path | None = None) -> Application:
     sandbox_check = await asyncio.to_thread(validate_sandbox_environment)
     return Application(
         services=Services(
-            config=config, db=db, store=store, sandbox_check=sandbox_check
+            config=config, db=db, store=store, memory=MemoryStore(db), sandbox_check=sandbox_check
         ),
         config_path=config_path,
         warnings=[i for i in issues if i.severity == "warning"],

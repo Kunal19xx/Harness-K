@@ -44,7 +44,7 @@ HELP = """Keys: Enter send | Ctrl+J newline | Esc stop | Ctrl+T fold/unfold all 
 Ctrl+Y copy reply | Ctrl+K copy code block (press again for earlier ones) | Ctrl+N new chat
 PgUp/PgDn scroll | Up/Down (in prompt) recall earlier prompts | Ctrl+Q quit
 Click a "thinking" bar to fold or unfold it. Hold Shift while dragging to select text with the mouse.
-Commands: /new  /load [n]  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /agent  /chat  /tools  /skills [name]  /sandbox  /workspace  /permissions  /help"""
+Commands: /new  /load [n]  /sessions del N  /rename <title>  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /agent  /chat  /tools  /skills [name]  /notes [add|edit|del|search]  /sandbox  /workspace  /permissions  /help"""
 
 
 class ApprovalPrompt(Static):
@@ -312,6 +312,7 @@ class ChatApp(App):
                 if self.mode == "agent"
                 else None,
                 skills=self._enabled_skills or None,
+                notes=self._note_count(),
             )
         )
 
@@ -406,6 +407,12 @@ class ChatApp(App):
             await self.say("Enabled tools: " + (", ".join(names) if names else "none"))
         elif cmd == "skills":
             await self._skills_command(arg)
+        elif cmd == "notes":
+            await self._notes_command(arg)
+        elif cmd == "rename":
+            await self._rename_command(arg)
+        elif cmd == "sessions":
+            await self._sessions_command(arg)
         elif cmd == "sandbox":
             check = self.sandbox_check
             if check is None:
@@ -484,6 +491,164 @@ class ChatApp(App):
                 "system prompt (below the safety policy; they cannot "
                 "override it)."
             )
+
+    async def _notes_command(self, arg: str) -> None:
+        """User-managed memory notes (spec §6.14).
+
+        Notes are created, edited, and deleted by the user only; agent
+        runs retrieve relevant ones as bounded, untrusted context.  The
+        agent never writes notes autonomously.
+        """
+        memory = self.host.services.memory
+        cfg = self.host.services.config.tools
+        if memory is None or not cfg.memory:
+            await self.say("Memory is disabled ([tools].memory = false).")
+            return
+        sub, _, rest = arg.partition(" ")
+        rest = rest.strip()
+        try:
+            if sub in ("", "list"):
+                notes = memory.list_notes(limit=20)
+                if not notes:
+                    await self.say(
+                        "No notes yet.  /notes add <title> | <content> creates one; "
+                        "relevant notes join agent runs as untrusted context."
+                    )
+                    return
+                lines = []
+                for note in notes:
+                    stamp = datetime.fromtimestamp(note.updated_at).strftime("%Y%m%d-%H%M%S")
+                    tags = f"  [{', '.join(note.tags)}]" if note.tags else ""
+                    lines.append(f"{note.id[:8]}  {stamp}  {note.title[:60]}{tags}")
+                await self.say(
+                    "Notes (newest first) — /notes add|edit|del|search:\n" + "\n".join(lines)
+                )
+            elif sub == "add":
+                title, sep, content = rest.partition("|")
+                note = memory.save_note(title.strip(), content.strip() if sep else "")
+                await self.say(f"Note saved: {note.id[:8]}  {note.title}")
+            elif sub == "edit":
+                note_id, _, remainder = rest.partition("|")
+                note_id = note_id.strip()
+                target = self._find_note(memory, note_id)
+                if target is None:
+                    await self.say(f"Unknown note id: {note_id or '(empty)'}")
+                    return
+                if "|" in remainder:
+                    new_title, _, new_content = remainder.partition("|")
+                    updated = memory.update_note(
+                        target.id, title=new_title.strip(), content=new_content.strip()
+                    )
+                else:
+                    updated = memory.update_note(target.id, content=remainder.strip())
+                await self.say(f"Note updated: {updated.id[:8]}  {updated.title}")
+            elif sub == "del":
+                target = self._find_note(memory, rest.strip())
+                if target is None:
+                    await self.say(f"Unknown note id: {rest.strip() or '(empty)'}")
+                    return
+                memory.delete_note(target.id)
+                await self.say(f"Note deleted: {target.id[:8]}  {target.title}")
+            elif sub == "search":
+                from memory.retrieval import search_notes
+
+                notes = search_notes(memory, rest, limit=5)
+                if not notes:
+                    await self.say("No notes match." if rest.strip() else "Usage: /notes search <query>")
+                    return
+                lines = []
+                for note in notes:
+                    excerpt = note.content.strip().replace("\n", " ")[:200]
+                    lines.append(f"{note.id[:8]}  {note.title}  {excerpt}")
+                await self.say("Matching notes:\n" + "\n".join(lines))
+            else:
+                await self.say("Usage: /notes [add <title> | <content> | edit <id> | ... | del <id> | search <query>]")
+        except (ValueError, StorageError) as exc:
+            await self.say(getattr(exc, "user_message", None) or str(exc))
+
+    @staticmethod
+    def _find_note(memory, id_prefix: str):
+        """Resolve a note by full id or unique id prefix (as listed)."""
+        if not id_prefix:
+            return None
+        matches = [n for n in memory.list_notes(limit=200) if n.id.startswith(id_prefix)]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    def _note_count(self) -> int | None:
+        """Note count for the status bar: agent mode only, memory gated.
+
+        ``COUNT(*)`` on a small user-managed table is cheap; chat mode
+        never queries it (spec §4: idle/chat startup stays lightweight).
+        """
+        if self.mode != "agent":
+            return None
+        memory = self.host.services.memory
+        if memory is None or not self.host.services.config.tools.memory:
+            return None
+        try:
+            return memory.count_notes()
+        except StorageError:
+            return None
+
+    async def _rename_command(self, arg: str) -> None:
+        """Rename the current session (step 7 session management)."""
+        if self.session is None:
+            await self.say("No session to rename.")
+            return
+        if not arg:
+            await self.say("Usage: /rename <title>")
+            return
+        try:
+            self.store.rename_session(self.session.id, arg)
+        except (ValueError, StorageError) as exc:
+            await self.say(getattr(exc, "user_message", None) or str(exc))
+            return
+        await self.say(f"Session renamed: {arg}")
+
+    async def _sessions_command(self, arg: str) -> None:
+        """List saved sessions or delete one (step 7 session management).
+
+        ``/sessions`` lists; ``/sessions del N`` deletes the Nth entry.
+        Deleting the open session starts a fresh one — the history of
+        every other session stays discoverable via /load.
+        """
+        sub, _, rest = arg.partition(" ")
+        if sub and sub != "del":
+            await self.say("Usage: /sessions  or  /sessions del N")
+            return
+        try:
+            summaries = self.store.list_sessions(limit=15)
+        except StorageError as exc:
+            await self.say(exc.user_message)
+            return
+        if not sub:
+            if not summaries:
+                await self.say("No saved sessions yet.")
+                return
+            lines = []
+            for i, s in enumerate(summaries, 1):
+                stamp = datetime.fromtimestamp(s.updated_at).strftime("%Y%m%d-%H%M%S")
+                current = " (open)" if self.session is not None and s.id == self.session.id else ""
+                lines.append(f"{i}. {stamp}  {(s.title or '(untitled)')[:60]}  ({s.message_count} msgs){current}")
+            await self.say("Saved sessions — /sessions del N deletes:\n" + "\n".join(lines))
+            return
+        if not rest.isdigit() or not (1 <= int(rest) <= len(summaries)):
+            await self.say("Usage: /sessions del N  (N from /sessions)")
+            return
+        target = summaries[int(rest) - 1]
+        try:
+            self.store.delete_session(target.id)
+        except StorageError as exc:
+            await self.say(exc.user_message)
+            return
+        if self.session is not None and target.id == self.session.id:
+            self.session = self.store.create_session(model=self.model)
+            self.ctx_used, self.last_tps = 0, 0.0
+            await self.query_one("#chat").remove_children()
+            self._persist_settings()
+        await self.say(f"Session deleted ({target.message_count} messages).")
 
     async def _export(self) -> None:
         path = Path.home() / f"bchat-{datetime.now():%Y%m%d-%H%M%S}.md"
@@ -701,6 +866,7 @@ class ChatApp(App):
                 skill_roots=config.skills.roots if config.skills.enabled else None,
                 skill_auto_select=config.skills.auto_select,
                 tools_config=config.tools,
+                memory_store=self.host.services.memory,
             )
         except asyncio.CancelledError:
             result = None

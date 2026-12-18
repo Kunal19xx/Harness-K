@@ -45,8 +45,11 @@ capability is enabled (spec §16, §17).
       destination filtering, plus a lazy isolated browser worker
       (§6.9) that fails closed without an engine.  Both groups are gated
       by `[tools].http`/`[tools].browser` (off by default).
-- [ ] **Step 7 — Memory + polish (Phase 7)**: notes + FTS (§6.14), context
-      compaction, session management, UI indicators, performance profiling.
+- [x] **Step 7 — Memory + polish (Phase 7)**: user-managed notes with
+      SQLite FTS5 (lexical fallback) and bounded, untrusted retrieval into
+      the system prompt (§6.14), budget-aware context compaction (§8),
+      session rename/list/delete + `/notes` UI commands, status-line note
+      counter, and measured performance smoke tests (§15).
 
 ## Documented deviations from the spec layout
 
@@ -56,9 +59,11 @@ capability is enabled (spec §16, §17).
   `model/schemas.py`, `ToolCall`/`ToolResult`/`ToolSpec` in
   `tools/protocol.py`, `AgentConfig`/`AgentState` in `agent/state.py`
   ("small modules may be consolidated", §3).
-- `AgentConfig` gains three optional fields with spec §8 defaults
+- `AgentConfig` gains optional fields with spec §8 defaults
   (`max_aggregate_tool_output_chars`, `max_repeated_identical_calls`,
-  `approval_timeout_seconds`); §5 field order and semantics are unchanged.
+  `approval_timeout_seconds`) plus `max_memory_context_tokens` (step 7,
+  §6.14 retrieval budget, default 1000); §5 field order and semantics are
+  unchanged.
 - `[permissions].approval_mode` is authoritative and synced into
   `AgentConfig.approval_mode` at load time.
 - Spec §6.13 lists session-store free functions; they are implemented as
@@ -67,10 +72,10 @@ capability is enabled (spec §16, §17).
 - Spec §6.3 signatures for `run_agent`/`execute_tool_calls` are extended
   with optional keyword parameters (`emit`, `policy`, `workspace`,
   `context`, `timeout_seconds`, `sandbox_config`, `skill_roots`,
-  `skill_auto_select`, `tools_config`) so the loop can stream UI events,
+  `skill_auto_select`, `tools_config`, `memory_store`) so the loop can stream UI events,
   receive the permission policy and authorized root, bound tool execution,
-  resolve skills, and gate network tools; positional spec parameters are
-  unchanged.
+  resolve skills, gate network tools, and retrieve user notes; positional
+  spec parameters are unchanged.
 - The permission policy and the interactive approval prompt are implemented
   (Step 3): high-risk actions show an in-UI Approve/Deny prompt, every
   decision is audited, and approval binds to the exact displayed action +
@@ -124,6 +129,31 @@ capability is enabled (spec §16, §17).
   `browser_unavailable` when no engine (Playwright) is installed — nothing
   falls back to the host.  Browser actions are high risk and route through
   the approval prompt in `ask` mode.
+- Memory notes (step 7) are **app-level, user-managed** state: they are
+  created/edited/deleted through `/notes` (never by the model), stored in
+  the application SQLite database (migration 2), and retrieved per agent
+  turn only when `[tools].memory` is on.  Retrieved snippets are bounded
+  by `max_memory_context_tokens` and composed into the system prompt as
+  labelled-untrusted user content — never as policy.  Spec §6.14 lists
+  free functions; they are methods on `MemoryStore` (injected `Database`)
+  plus `memory/retrieval.py` helpers, for the same no-global-state reason
+  as `SessionStore`.
+- Search uses **FTS5 external-content tables** with sync triggers when the
+  SQLite build supports FTS5, and a bounded lexical `LIKE` fallback
+  otherwise; FTS query terms are quoted (no syntax injection) and
+  OR-joined with bm25 ranking.  An empty query retrieves nothing — memory
+  is never dumped wholesale into a prompt.
+- Context compaction (step 7) projects the session history through
+  `compact_history` **for the model request only**: the canonical session
+  in the store is never truncated.  Drops happen from the front in whole
+  groups (an assistant tool-call message is never separated from its tool
+  results), the trailing 8-message window is always kept, and a marker
+  system message records how much was omitted.  Compaction is opt-in via
+  `AgentConfig.max_context_tokens` (default `None` = off).
+- Performance targets are **measured, not claimed** (§15): startup RSS,
+  tool latency, and per-turn resource release are asserted with generous
+  ceilings in `tests/integration/test_performance.py`; the measured
+  numbers are recorded in HANDOVER.md.
 
 ## Development
 

@@ -26,9 +26,16 @@ from typing import TYPE_CHECKING, Callable, Sequence
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from config_loader.loader import SandboxConfig, ToolsConfig
+    from memory.manager import MemoryStore
 
 from agent.context import build_model_messages
-from agent.prompts import PROMPTS_DIR, SkillContext, compose_system_prompt, load_prompt
+from agent.prompts import (
+    PROMPTS_DIR,
+    NoteContext,
+    SkillContext,
+    compose_system_prompt,
+    load_prompt,
+)
 from agent.state import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -436,11 +443,50 @@ def _skill_contexts(
     return contexts
 
 
+def _note_context(
+    config: AgentConfig,
+    user_input: str,
+    tools_config: "ToolsConfig | None",
+    memory_store: "MemoryStore | None",
+) -> list[NoteContext]:
+    """Retrieve bounded user-note context for this turn (spec §6.14).
+
+    Gated by the ``[tools].memory`` toggle and the presence of a store;
+    retrieval is bounded by ``config.max_memory_context_tokens`` and the
+    results are labelled untrusted user content in the prompt (never
+    policy).  Any retrieval failure degrades to no notes — memory must
+    never fail the turn.
+    """
+    if memory_store is None:
+        return []
+    if tools_config is not None and not tools_config.memory:
+        return []
+    try:
+        from memory.retrieval import build_memory_context
+
+        snippets = build_memory_context(
+            memory_store, user_input, token_budget=config.max_memory_context_tokens
+        )
+        return [
+            NoteContext(
+                title=snippet.title,
+                snippet=snippet.snippet,
+                source_id=snippet.note_id,
+                tags=snippet.tags,
+            )
+            for snippet in snippets
+        ]
+    except Exception as exc:  # degrade, never fail the turn over memory
+        logger.warning("memory: retrieval failed: %s", exc)
+        return []
+
+
 def _system_prompt_for(
     config: AgentConfig,
     session: Session,
     tool_names: Sequence[str],
     skill_context: Sequence[SkillContext] = (),
+    note_context: Sequence[NoteContext] = (),
 ) -> str:
     def _load(name: str) -> str:
         try:
@@ -458,6 +504,7 @@ def _system_prompt_for(
         skill_context=skill_context,
         safety_policy=safety,
         tool_contract=tool_contract,
+        note_context=note_context,
     )
 
 
@@ -473,15 +520,16 @@ async def run_agent(
     skill_roots: Sequence[Path] | None = None,
     skill_auto_select: bool = False,
     tools_config: "ToolsConfig | None" = None,
+    memory_store: "MemoryStore | None" = None,
 ) -> AgentResult:
     """Run one agent turn from user input to final assistant response.
 
     ``policy``, ``workspace``, ``sandbox_config``, ``skill_roots``,
-    ``skill_auto_select`` and ``tools_config`` are documented extensions
-    to the spec §6.3 signature (permission knobs, the authorized root,
-    sandbox profile selection, skill-root configuration, and the
-    ``[tools]`` group toggles cannot be derived from
-    :class:`AgentConfig` alone).
+    ``skill_auto_select``, ``tools_config`` and ``memory_store`` are
+    documented extensions to the spec §6.3 signature (permission knobs,
+    the authorized root, sandbox profile selection, skill-root
+    configuration, the ``[tools]`` group toggles, and the user-managed
+    note store cannot be derived from :class:`AgentConfig` alone).
     """
     state = AgentState.start(session.id)
     _ACTIVE_RUNS[state.run_id] = cancel_event
@@ -490,6 +538,7 @@ async def run_agent(
         return await _run_turn(
             session, user_input, config, emit, cancel_event, state, policy, workspace,
             sandbox_config, skill_roots, skill_auto_select, tools_config, turn_resources,
+            memory_store,
         )
     finally:
         _ACTIVE_RUNS.pop(state.run_id, None)
@@ -537,6 +586,7 @@ async def _run_turn(
     skill_auto_select: bool = False,
     tools_config: "ToolsConfig | None" = None,
     turn_resources: dict | None = None,
+    memory_store: "MemoryStore | None" = None,
 ) -> AgentResult:
     registry = default_registry(tools_config)
     if policy is None:
@@ -565,7 +615,8 @@ async def _run_turn(
     tool_names = [name for name in config.enabled_tools if registry.has(name)]
     specs = get_model_tool_specs(registry, set(tool_names)) or None
     skill_context = _skill_contexts(config, user_input, skill_roots, skill_auto_select)
-    system_prompt = _system_prompt_for(config, session, tool_names, skill_context)
+    note_context = _note_context(config, user_input, tools_config, memory_store)
+    system_prompt = _system_prompt_for(config, session, tool_names, skill_context, note_context)
     temperature = session.settings.get("temp")
     if not isinstance(temperature, (int, float)) or isinstance(temperature, bool):
         temperature = None
@@ -590,7 +641,9 @@ async def _run_turn(
         if emit is not None:
             emit(AgentStep(state.step, state.tool_calls))
 
-        model_messages = build_model_messages(session, system_prompt)
+        model_messages = build_model_messages(
+            session, system_prompt, budget=config.max_context_tokens
+        )
         stream_events: list[ModelEvent] = []
         usage: dict = {}
         timings: dict = {}

@@ -140,6 +140,18 @@ class SessionStore:
         self._db.commit()
         return cur.rowcount > 0
 
+    def rename_session(self, session_id: str, title: str) -> bool:
+        """Set a session's display title (step 7 session management)."""
+        title = title.strip()
+        if not title:
+            raise ValueError("session title must not be empty")
+        cur = self._db.execute(
+            "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+            (title, time.time(), session_id),
+        )
+        self._db.commit()
+        return cur.rowcount > 0
+
     def get_last_session_id(self) -> str | None:
         summaries = self.list_sessions(limit=1)
         return summaries[0].id if summaries else None

@@ -13,6 +13,7 @@ import ui.chat as chat_module
 from app.application import Application, Services
 from config_loader.loader import load_config
 from model.schemas import ChatMessage, ModelEvent, ModelEventKind, ModelInfo, ToolCallDelta
+from memory.manager import MemoryStore
 from storage.database import initialize_database
 from storage.sessions import SessionStore
 from ui.chat import ChatApp, Prompt
@@ -25,7 +26,11 @@ def make_host(tmp_path):
     config = load_config()
     # Point config at the temp data dir without touching the user's real one.
     config.app.data_dir = tmp_path
-    return Application(services=Services(config=config, db=db, store=SessionStore(db)))
+    return Application(
+        services=Services(
+            config=config, db=db, store=SessionStore(db), memory=MemoryStore(db)
+        )
+    )
 
 
 def fake_events():
@@ -503,3 +508,141 @@ async def test_tools_command_lists_network_tools_when_enabled(tmp_path, monkeypa
         assert "http_request" in listing
         for name in ("browser_open", "browser_click", "browser_type", "browser_extract", "browser_close"):
             assert name in listing
+
+
+@pytest.mark.anyio
+async def test_notes_command_crud(tmp_path, monkeypatch):
+    """Step 7: /notes is user-managed memory CRUD (spec §6.14).  The agent
+    never writes notes; the user adds, edits, deletes, and searches."""
+    from ui.messages import SysMsg
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+
+        # Empty listing offers the add syntax.
+        prompt.text = "/notes"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = [m.message_text for m in app.query(SysMsg)]
+        assert any("No notes yet" in t for t in notices)
+
+        # Add a note (title | content).
+        prompt.text = "/notes add Deploy checklist | Always run migrations first."
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notes = host.services.memory.list_notes()
+        assert len(notes) == 1
+        assert notes[0].title == "Deploy checklist"
+        assert notes[0].content == "Always run migrations first."
+
+        # Listing shows it with an id prefix.
+        prompt.text = "/notes"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = [m.message_text for m in app.query(SysMsg)]
+        assert any(notes[0].id[:8] in t and "Deploy checklist" in t for t in notices)
+
+        # Search finds it.
+        prompt.text = "/notes search migrations"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = [m.message_text for m in app.query(SysMsg)]
+        assert any("Matching notes" in t for t in notices)
+
+        # Edit by id prefix.
+        prompt.text = f"/notes edit {notes[0].id[:8]} | Run migrations then smoke test."
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        updated = host.services.memory.get_note(notes[0].id)
+        assert updated.content == "Run migrations then smoke test."
+        assert updated.title == "Deploy checklist"  # title unchanged
+
+        # Delete by id prefix.
+        prompt.text = f"/notes del {notes[0].id[:8]}"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert host.services.memory.count_notes() == 0
+
+
+@pytest.mark.anyio
+async def test_notes_disabled_when_memory_off(tmp_path, monkeypatch):
+    """/notes reports the toggle when [tools].memory is false."""
+    from ui.messages import SysMsg
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    host.services.config.tools.memory = False
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        prompt.text = "/notes add x | y"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = [m.message_text for m in app.query(SysMsg)]
+        assert any("Memory is disabled" in t for t in notices)
+        assert host.services.memory.count_notes() == 0
+
+
+@pytest.mark.anyio
+async def test_rename_and_sessions_management(tmp_path, monkeypatch):
+    """Step 7: /rename retitles the open session; /sessions lists and
+    deletes saved sessions (spec §16 Phase 7 session management)."""
+    from ui.messages import SysMsg
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+
+        # Rename the open session.
+        open_id = app.session.id
+        prompt.text = "/rename My important chat"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert host.services.store.load_session(open_id).title == "My important chat"
+
+        # Listing marks the open session.
+        prompt.text = "/sessions"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = [m.message_text for m in app.query(SysMsg)]
+        assert any("My important chat" in t and "(open)" in t for t in notices)
+
+        # Delete a *different* session: the open one is untouched.
+        other_id = host.services.store.create_session(title="disposable").id
+        summaries = host.services.store.list_sessions(limit=15)
+        idx = next(i for i, s in enumerate(summaries, 1) if s.id == other_id)
+        prompt.text = f"/sessions del {idx}"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app.session.id == open_id  # still open
+        with pytest.raises(Exception):
+            host.services.store.load_session(other_id)
+
+        # Deleting the open session starts a fresh one.
+        summaries = host.services.store.list_sessions(limit=15)
+        idx = next(i for i, s in enumerate(summaries, 1) if s.id == open_id)
+        prompt.text = f"/sessions del {idx}"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app.session.id != open_id
+        assert host.services.store.load_session(app.session.id) is not None

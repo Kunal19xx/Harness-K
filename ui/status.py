@@ -25,6 +25,7 @@ def format_status(
     mode: str | None = None,
     agent_counters: tuple[int, int] | None = None,
     skills: Sequence[str] | None = None,
+    notes: int | None = None,
 ) -> Text:
     dot = "●" if online else ("○" if online is False else "…")
     state = "online" if online else ("OFFLINE" if online is False else "connecting")
@@ -40,6 +41,8 @@ def format_status(
         parts.append(f"mode: {mode}")
     if skills:
         parts.append(f"skills: {', '.join(skills)}")
+    if notes is not None:
+        parts.append(f"notes: {notes}")
     if agent_counters is not None:
         step, tool_calls = agent_counters
         parts.append(f"step {step} · tools {tool_calls}")
