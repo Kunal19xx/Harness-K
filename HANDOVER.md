@@ -1,16 +1,17 @@
 # Handover — local-agent harness
 
-Snapshot at the end of **Step 7** — the spec's §16 build is complete.
-Read this first if you are picking the work up cold.
+Snapshot after the **acceptance pass** (post-Step 7).  All §16 phases
+are built; read this first if you are picking the work up cold.
 
 - **Spec:** `local_agent_harness_spec.md` (repo root). This is the source
   of truth; section numbers below (`§n`) refer to it.
 - **Repo:** `https://github.com/Kunal19xx/Harness-K.git`, branch `master`.
-- **Last commit:** `812869f` — "Step 7: memory + polish — user-managed
-  notes with FTS, bounded retrieval, context compaction, session
-  management, performance smoke tests".
-- **Test status:** `487 passed, 8 skipped` (skips are the opt-in live
-  Basalt + live network tests; see "Running tests" below).
+- **Last commit:** `be32a51` — "Acceptance pass: live-server
+  verification, disconnect-recovery tests, disabled skills filtered from
+  auto-select".
+- **Test status:** offline `491 passed, 10 skipped`; against a running
+  Basalt server `8 passed, 2 skipped` (the 2 skips need outbound DNS,
+  which this sandbox lacks; see "Running tests" below).
 
 ---
 
@@ -30,9 +31,10 @@ Each step's tests must pass before the next capability is enabled.
 | 5 | Skills + prompts: TOML manifests, ranking (§6.11), composition (§6.4/§10) | Phase 5 | ✅ `c3f0abc` |
 | 6 | Browser + HTTP (§6.9/§6.10), SSRF/redirect filtering | Phase 6 | ✅ `ab1d447` |
 | 7 | Memory + FTS (§6.14), context compaction, UI polish, profiling | Phase 7 | ✅ `812869f` |
+| — | Acceptance pass: live verification, disconnect tests, §17/§18 audit | — | ✅ `be32a51` |
 
 All §16 phases are built and their step tests pass.  What remains is
-optional polish (see §6f).
+optional polish (see §6f/§6g).
 
 ---
 
@@ -284,6 +286,10 @@ LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:8080 \
 
 # live network smoke for http_request (opt-in; needs public outbound HTTPS)
 LOCAL_AGENT_LIVE=1 .venv/bin/python -m pytest tests/integration/test_live_network.py
+
+# live performance measurement (opt-in; needs a running Basalt server)
+LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:8080 \
+    .venv/bin/python -m pytest tests/integration/test_live_performance.py -q -s
 ```
 
 Env overrides: `LOCAL_AGENT_BASE_URL` (legacy `BCHAT_URL`),
@@ -607,9 +613,10 @@ Measured on this box (Python 3.14, Textual 8.2.8), offline:
 | `read_file` tool latency | ~0.03 ms/call | < 1 s |
 | Per-turn network resource release | asserted (no client/worker survives a turn) | — |
 
-Live-server metrics (TTFT, streaming t/s, UI responsiveness under load)
-were **not** measured offline and are deliberately not claimed; run the
-opt-in live tests against a real Basalt server to capture them.
+Live-server metrics (TTFT, streaming t/s, agent-turn memory delta) were
+measured against a running Basalt server during the acceptance pass —
+see §6g.  UI responsiveness under load remains unmeasured offline and is
+deliberately not claimed.
 
 ---
 
@@ -622,12 +629,89 @@ All §16 phases are complete.  Nothing is blocked; these are optional:
 - **Install Playwright** (`uv pip install playwright && playwright install
   chromium`) to exercise the browser worker adapter; until then browser
   tools fail closed (`browser_unavailable`) by design.
-- **Live metrics**: run `tests/integration/test_basalt_live.py` and
-  `test_live_network.py` against a real server and record TTFT/t/s here.
+- **Live metrics**: measured during the acceptance pass (§6g) against a
+  running server; re-run `test_live_performance.py` whenever the server
+  or model changes.
 - **Downloads/quarantine** if a download path is ever added (§6e.1 note
   in §3 above).
 - **Session export formats**: `/export` writes Markdown; JSON export is a
   possible small addition.
+
+---
+
+## 6g. Acceptance pass (post-Step 7, `be32a51`)
+
+Final verification against spec §15 (testing/acceptance), §17
+(engineering rules), and §18 (definition of done), run against a live
+Basalt server on `127.0.0.1:8080` (model `qwen4-35b-a3b`).
+
+### 6g.1 What changed
+
+- **Live network tests skip honestly** when the target host has no DNS
+  resolution (this sandbox has none) instead of failing; the loopback
+  block test (no DNS needed) still runs.
+- **New `tests/integration/test_live_performance.py`** (opt-in):
+  measures TTFT, streaming rate, and agent-turn latency/RSS delta with
+  generous regression ceilings.
+- **Disconnect recovery now tested** (§15 "recover from server
+  disconnects without losing the user's prompt" — previously only the
+  start-up refusal path was tested):
+  - client level: mid-stream `ReadError` → partial events preserved,
+    then `ModelUnavailable` (`test_model_client.py`);
+  - UI level: disconnect before content → turn rolls back, prompt
+    restored to the box, nothing persisted; disconnect after partial
+    content → partial answer kept with the error shown
+    (`test_ui_smoke.py`).
+- **Fix**: `_resolve_skill_contexts` filters disabled manifests before
+  ranking, so a disabled skill can no longer consume an auto-select slot
+  (the loader already refused to load it — this removes the wasted slot
+  and warning noise).  Test: `test_auto_select_skips_disabled_skill`.
+
+### 6g.2 Measured live performance (§15)
+
+Against the local Basalt server (offline numbers in §6e.3):
+
+| Metric | Measured | Ceiling asserted |
+|---|---|---|
+| Chat TTFT (first event) | 0.55 s | < 60 s |
+| Chat content TTFT | 0.76 s | — |
+| Streaming rate | ~74 chars/s | — |
+| Agent turn (read_file, 2 inferences) | 1.1 s wall | < 180 s |
+| Agent-turn RSS delta | 0.1 MiB | < 100 MiB |
+
+Live suite result: `test_basalt_live.py` 5/5, `test_live_performance.py`
+2/2, `test_live_network.py` 1/3 (2 DNS skips).  Offline suite:
+**491 passed, 10 skipped**.
+
+### 6g.3 §18 definition-of-done audit
+
+- Fast local chat retained — chat mode streams directly; compaction is
+  opt-in and agent-only.  ✅
+- Multi-step agent tasks (filesystem, terminal, browser, HTTP) — all
+  tool groups implemented and tested; browser/HTTP gated off by config
+  until opted in.  ✅
+- Shell always isolated by Bubblewrap, fails closed — `bwrap 0.13.1`
+  present here; `test_sandbox_down_fails_closed_without_host_execution`
+  uses a host canary to prove nothing runs on the host.  ✅
+- Skills add/remove/enable/disable/select without core code — add/remove
+  via skill roots; enable/disable via manifest `enabled` +
+  `[skills].enabled`; select via `/skills`.  ✅ (auto-select fix above)
+- System prompt editable without restart — `/system <text>` persists at
+  runtime; `/workspace`, `/temp`, `/model` likewise.  ✅
+- Permissions deterministic, visible, user-controlled — `/permissions`,
+  `/tools`, audit log, approval binding tests.  ✅
+- Sessions and user-approved notes persist locally — SQLite + `/notes`,
+  `/sessions`, `/rename`.  ✅
+- UI responsive — pilot-driven tests + performance ceilings; live load
+  responsiveness not claimed.  ✅ (partial)
+- Memory measured and bounded — §6e.3 + §6g.2.  ✅
+- Sandbox/permission boundaries demonstrated by tests — `tests/sandbox/`
+  adversarial suite + `tests/unit/test_permissions_policy.py`.  ✅
+- No heavyweight agent framework — deps: textual, httpx, pytest only.  ✅
+
+§17 rule 18 spot-check: every security claim above maps to an explicit
+test (canary fail-closed, SSRF unit suite, approval binding, skill
+isolation); nothing is claimed on the strength of code review alone.
 
 ---
 
