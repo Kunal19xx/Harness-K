@@ -577,8 +577,10 @@ class ChatApp(App):
         The terminal tool is only listed when ``[tools].terminal`` is on and
         the sandbox is available; otherwise it fails closed.  The step-4
         editing tools share the ``filesystem`` switch and route through the
-        approval prompt (diff shown) in ask mode.  Browser/http/memory
-        groups register in later steps.
+        approval prompt (diff shown) in ask mode.  The step-6 HTTP tool and
+        browser tools follow ``[tools].http`` / ``[tools].browser`` (both
+        off by default); browser actions are high risk and always require
+        approval in ask mode.
         """
         names: list[str] = []
         if self.tools_cfg.filesystem:
@@ -592,6 +594,16 @@ class ChatApp(App):
             ]
         if self.tools_cfg.terminal:
             names.append("run_command")
+        if self.tools_cfg.http:
+            names.append("http_request")
+        if self.tools_cfg.browser:
+            names += [
+                "browser_open",
+                "browser_click",
+                "browser_type",
+                "browser_extract",
+                "browser_close",
+            ]
         return names
 
     async def handle_approval_request(self, request: ApprovalRequest) -> ApprovalResult:
@@ -688,6 +700,7 @@ class ChatApp(App):
                 sandbox_config=config.sandbox,
                 skill_roots=config.skills.roots if config.skills.enabled else None,
                 skill_auto_select=config.skills.auto_select,
+                tools_config=config.tools,
             )
         except asyncio.CancelledError:
             result = None

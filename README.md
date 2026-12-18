@@ -40,8 +40,11 @@ capability is enabled (spec §16, §17).
       composition of selected-skill instructions into the system prompt
       (§6.4/§10); `/skills` command + status-line indicator.  Skills never
       enable tools or change policy.
-- [ ] **Step 6 — Browser + HTTP (Phase 6)**: lazy browser worker, SSRF/
-      redirect filtering (§6.9), restricted `http_request` (§6.10).
+- [x] **Step 6 — Browser + HTTP (Phase 6)**: restricted `http_request`
+      (§6.10) with a streaming, RAM-bounded client and SSRF/redirect
+      destination filtering, plus a lazy isolated browser worker
+      (§6.9) that fails closed without an engine.  Both groups are gated
+      by `[tools].http`/`[tools].browser` (off by default).
 - [ ] **Step 7 — Memory + polish (Phase 7)**: notes + FTS (§6.14), context
       compaction, session management, UI indicators, performance profiling.
 
@@ -64,9 +67,10 @@ capability is enabled (spec §16, §17).
 - Spec §6.3 signatures for `run_agent`/`execute_tool_calls` are extended
   with optional keyword parameters (`emit`, `policy`, `workspace`,
   `context`, `timeout_seconds`, `sandbox_config`, `skill_roots`,
-  `skill_auto_select`) so the loop can stream UI events, receive the
-  permission policy and authorized root, bound tool execution, and resolve
-  skills; positional spec parameters are unchanged.
+  `skill_auto_select`, `tools_config`) so the loop can stream UI events,
+  receive the permission policy and authorized root, bound tool execution,
+  resolve skills, and gate network tools; positional spec parameters are
+  unchanged.
 - The permission policy and the interactive approval prompt are implemented
   (Step 3): high-risk actions show an in-UI Approve/Deny prompt, every
   decision is audited, and approval binds to the exact displayed action +
@@ -100,6 +104,26 @@ capability is enabled (spec §16, §17).
   entries win on name collisions.  `[skills].auto_select` picks at most 3
   lexical matches per turn; explicit `/skills` selection always wins.
   Selection is per app session (in-memory).
+- Network tools (step 6) are RAM-first and fail closed.  `http_request`
+  streams responses in fixed chunks and stops at a hard byte cap (the full
+  body is never buffered), follows at most a bounded number of redirects,
+  and re-validates the destination on **every** hop.  Only `GET`/`HEAD`/
+  `POST` are allowed; sensitive request headers (`Authorization`, `Cookie`,
+  …) are rejected.  A shared, bounded-pool `httpx.AsyncClient` and the
+  browser worker are cached on the per-turn `ToolContext` and released at
+  turn end, so no connection pool or browser process lingers between turns.
+- SSRF policy (§6.9/§6.10, §17 rule 12) allows `http`/`https` to **public**
+  destinations only: loopback, private (RFC1918/ULA), link-local (incl. the
+  cloud-metadata range), CGNAT, multicast, and reserved ranges are blocked;
+  hostnames with any non-public resolved record are rejected outright.
+  DNS-rebinding at connect time is a documented residual risk (per-hop
+  revalidation shrinks the window; full pinning is future work).
+- The browser worker (step 6) is lazy and isolated: it launches only when a
+  browser tool is first used in a turn, uses a fresh headless context (never
+  the user's profile or unrelated processes), and fails closed with
+  `browser_unavailable` when no engine (Playwright) is installed — nothing
+  falls back to the host.  Browser actions are high risk and route through
+  the approval prompt in `ask` mode.
 
 ## Development
 

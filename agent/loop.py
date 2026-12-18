@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Sequence
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from config_loader.loader import SandboxConfig
+    from config_loader.loader import SandboxConfig, ToolsConfig
 
 from agent.context import build_model_messages
 from agent.prompts import PROMPTS_DIR, SkillContext, compose_system_prompt, load_prompt
@@ -67,8 +67,10 @@ from permissions.policy import (
     record_audit_event,
 )
 from storage.sessions import Session
+from tools.browser import default_browser_tools
 from tools.editing import default_editing_tools
 from tools.filesystem import default_filesystem_tools
+from tools.http import default_http_tools
 from tools.protocol import ToolCall, ToolContext, ToolResult
 from tools.registry import (
     ToolRegistry,
@@ -110,10 +112,11 @@ class AgentStep:
     tool_calls: int
 
 
-def default_registry() -> ToolRegistry:
+def default_registry(tools_config: "ToolsConfig | None" = None) -> ToolRegistry:
     """Registry with the read-only filesystem tools (step 2), the
-    sandboxed terminal tool (step 3), and the file modification tools
-    (step 4).
+    sandboxed terminal tool (step 3), the file modification tools
+    (step 4), and — when enabled in ``[tools]`` — the HTTP (step 6)
+    and browser (step 6) tools.
 
     Registering a tool makes it *available*; whether the model actually sees
     it is decided by ``config.enabled_tools`` (derived from the ``[tools]``
@@ -121,7 +124,14 @@ def default_registry() -> ToolRegistry:
     unavailable, so registering it is safe.  The editing tools are medium
     risk: the permission policy routes them through approval in ``ask``
     mode, and each exposes a diff ``preview_change`` for the prompt.
+
+    ``tools_config`` defaults to the stock :class:`ToolsConfig` (http and
+    browser off), so a bare ``default_registry()`` never exposes network
+    tools to headless callers that did not opt in.
     """
+    from config_loader.loader import ToolsConfig
+
+    cfg = tools_config if tools_config is not None else ToolsConfig()
     registry = ToolRegistry()
     for tool in default_filesystem_tools():
         register_tool(registry, tool)
@@ -129,6 +139,12 @@ def default_registry() -> ToolRegistry:
         register_tool(registry, tool)
     for tool in default_editing_tools():
         register_tool(registry, tool)
+    if cfg.http:
+        for tool in default_http_tools():
+            register_tool(registry, tool)
+    if cfg.browser:
+        for tool in default_browser_tools():
+            register_tool(registry, tool)
     return registry
 
 
@@ -456,24 +472,55 @@ async def run_agent(
     sandbox_config: "SandboxConfig | None" = None,
     skill_roots: Sequence[Path] | None = None,
     skill_auto_select: bool = False,
+    tools_config: "ToolsConfig | None" = None,
 ) -> AgentResult:
     """Run one agent turn from user input to final assistant response.
 
-    ``policy``, ``workspace``, ``sandbox_config``, ``skill_roots`` and
-    ``skill_auto_select`` are documented extensions to the spec §6.3
-    signature (permission knobs, the authorized root, sandbox profile
-    selection, and skill-root configuration cannot be derived from
+    ``policy``, ``workspace``, ``sandbox_config``, ``skill_roots``,
+    ``skill_auto_select`` and ``tools_config`` are documented extensions
+    to the spec §6.3 signature (permission knobs, the authorized root,
+    sandbox profile selection, skill-root configuration, and the
+    ``[tools]`` group toggles cannot be derived from
     :class:`AgentConfig` alone).
     """
     state = AgentState.start(session.id)
     _ACTIVE_RUNS[state.run_id] = cancel_event
+    turn_resources: dict = {}
     try:
         return await _run_turn(
             session, user_input, config, emit, cancel_event, state, policy, workspace,
-            sandbox_config, skill_roots, skill_auto_select,
+            sandbox_config, skill_roots, skill_auto_select, tools_config, turn_resources,
         )
     finally:
         _ACTIVE_RUNS.pop(state.run_id, None)
+        await _release_turn_resources(turn_resources)
+
+
+async def _release_turn_resources(resources: dict) -> None:
+    """Close per-turn network resources (step 6).
+
+    The shared HTTP client and the browser worker are cached on the
+    turn's ``ToolContext`` so repeated calls in one turn reuse them
+    (bounded connection pool / single headless page).  Nothing may
+    survive the turn: RAM discipline means no idle pools or browser
+    processes between turns.
+    """
+    context = resources.get("context")
+    if context is None:
+        return
+    client = context.extra.pop("http_client", None)
+    if client is not None:
+        try:
+            await client.aclose()
+        except Exception:  # best-effort teardown
+            pass
+    worker = context.extra.pop("browser_worker", None)
+    if worker is None:
+        return
+    try:
+        await worker.close()
+    except Exception:  # best-effort teardown
+        pass
 
 
 async def _run_turn(
@@ -488,14 +535,18 @@ async def _run_turn(
     sandbox_config: "SandboxConfig | None" = None,
     skill_roots: Sequence[Path] | None = None,
     skill_auto_select: bool = False,
+    tools_config: "ToolsConfig | None" = None,
+    turn_resources: dict | None = None,
 ) -> AgentResult:
-    registry = default_registry()
+    registry = default_registry(tools_config)
     if policy is None:
         policy = _policy_from_config(config, registry)
     workspace = Path(workspace) if workspace is not None else Path.cwd()
     context = ToolContext(
         session_id=session.id, workspace=workspace, cancel_event=cancel_event
     )
+    if turn_resources is not None:
+        turn_resources["context"] = context
     # Sandbox knobs for the terminal tool (spec §6.7/§9).  The tool fails
     # closed on an unknown profile or an unavailable sandbox, so these only
     # widen what is permitted, never narrow safety.

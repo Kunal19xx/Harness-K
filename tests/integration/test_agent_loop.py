@@ -901,3 +901,258 @@ class TestStep5Skills:
         # The skill instructions still appear, but only inside the
         # (untrusted-labelled) skill section.
         assert "TOOL-SUGGESTION-MARKER" in recorded["messages"][0].content
+
+
+class TestStep6Network:
+    """Spec §6.9/§6.10/§16 Phase 6: HTTP and browser tools are gated by
+    the [tools] config, network destinations fail closed, approvals
+    follow the risk policy, and per-turn network resources are released
+    at turn end (RAM discipline)."""
+
+    HTTP_CONFIG_TOOLS = ["read_file", "list_directory", "search_files", "http_request"]
+    BROWSER_TOOLS = [
+        "browser_open",
+        "browser_click",
+        "browser_type",
+        "browser_extract",
+        "browser_close",
+    ]
+
+    @staticmethod
+    def _mock_http_client(handler=None):
+        import httpx
+
+        def default_handler(request):
+            return httpx.Response(200, text="mock body", headers={"content-type": "text/plain"})
+
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(handler or default_handler)
+        )
+
+    @pytest.mark.anyio
+    async def test_network_tools_hidden_by_default(self, monkeypatch, workspace):
+        from config_loader.loader import ToolsConfig
+
+        recorded = install_recording_stream(monkeypatch, [content_events("done")])
+        session = make_session()
+        result = await run_agent(
+            session,
+            "hi",
+            # http_request is *requested* in enabled_tools, but the [tools]
+            # gate (ToolsConfig() default = off) must keep it unregistered.
+            make_config(enabled_tools=self.HTTP_CONFIG_TOOLS),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            tools_config=ToolsConfig(),  # stock: http/browser off
+        )
+        assert result.status == "completed"
+        names = {t.name for t in (recorded["tools"] or [])}
+        assert "http_request" not in names
+        assert not names.intersection(self.BROWSER_TOOLS)
+
+    @pytest.mark.anyio
+    async def test_http_tool_exposed_when_enabled(self, monkeypatch, workspace):
+        from config_loader.loader import ToolsConfig
+
+        recorded = install_recording_stream(monkeypatch, [content_events("done")])
+        session = make_session()
+        await run_agent(
+            session,
+            "hi",
+            make_config(enabled_tools=self.HTTP_CONFIG_TOOLS),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            tools_config=ToolsConfig(http=True),
+        )
+        names = {t.name for t in (recorded["tools"] or [])}
+        assert "http_request" in names
+        assert not names.intersection(self.BROWSER_TOOLS)
+
+    @pytest.mark.anyio
+    async def test_browser_tools_exposed_when_enabled(self, monkeypatch, workspace):
+        from config_loader.loader import ToolsConfig
+
+        recorded = install_recording_stream(monkeypatch, [content_events("done")])
+        session = make_session()
+        await run_agent(
+            session,
+            "hi",
+            make_config(enabled_tools=self.BROWSER_TOOLS),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            tools_config=ToolsConfig(browser=True),
+        )
+        names = {t.name for t in (recorded["tools"] or [])}
+        assert names.intersection(self.BROWSER_TOOLS)
+        assert "http_request" not in names
+
+    @pytest.mark.anyio
+    async def test_http_blocked_destination_fails_closed(self, monkeypatch, workspace):
+        from config_loader.loader import ToolsConfig
+        import tools.http as http_mod
+
+        def exploding_factory():
+            raise AssertionError("client must not be created for blocked destinations")
+
+        monkeypatch.setattr(http_mod, "_default_client", exploding_factory)
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("http_request", {"url": "http://127.0.0.1:8080/admin"}),
+                content_events("blocked, moving on"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "fetch admin panel",
+            make_config(
+                enabled_tools=self.HTTP_CONFIG_TOOLS, approval_mode="auto"
+            ),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            tools_config=ToolsConfig(http=True),
+        )
+        assert result.status == "completed"
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is False
+        assert "not a public address" in tool_msg.content
+
+    @pytest.mark.anyio
+    async def test_http_success_through_loop(self, monkeypatch, workspace):
+        from config_loader.loader import ToolsConfig
+        import tools.http as http_mod
+
+        monkeypatch.setattr(
+            http_mod, "_default_client", lambda: self._mock_http_client()
+        )
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("http_request", {"url": "https://93.184.216.34/"}),
+                content_events("fetched"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "get the page",
+            make_config(
+                enabled_tools=self.HTTP_CONFIG_TOOLS, approval_mode="auto"
+            ),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            tools_config=ToolsConfig(http=True),
+        )
+        assert result.status == "completed"
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is True
+        assert "HTTP 200" in tool_msg.content
+        assert "mock body" in tool_msg.content
+
+    @pytest.mark.anyio
+    async def test_http_request_requires_approval_in_ask_mode(self, monkeypatch, workspace):
+        from config_loader.loader import ToolsConfig
+        import tools.http as http_mod
+
+        monkeypatch.setattr(
+            http_mod, "_default_client", lambda: self._mock_http_client()
+        )
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("http_request", {"url": "https://93.184.216.34/"}),
+                content_events("done"),
+            ],
+        )
+        session = make_session()
+        captured = {}
+
+        async def handler(request):
+            captured["request"] = request
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(handler)
+        try:
+            result = await run_agent(
+                session,
+                "get the page",
+                make_config(enabled_tools=self.HTTP_CONFIG_TOOLS),  # ask mode
+                lambda e: None,
+                asyncio.Event(),
+                workspace=workspace,
+                tools_config=ToolsConfig(http=True),
+            )
+        finally:
+            set_approval_handler(None)
+        assert result.status == "completed"
+        assert captured["request"].tool_name == "http_request"
+
+    @pytest.mark.anyio
+    async def test_browser_fails_closed_without_engine(self, monkeypatch, workspace):
+        from config_loader.loader import ToolsConfig
+        import tools.browser as browser_mod
+
+        monkeypatch.setattr(browser_mod, "engine_available", lambda: False)
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("browser_open", {"url": "https://93.184.216.34/"}),
+                content_events("no browser available"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "open the page",
+            make_config(enabled_tools=self.BROWSER_TOOLS, approval_mode="auto"),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            tools_config=ToolsConfig(browser=True),
+        )
+        assert result.status == "completed"
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is False
+        assert "engine" in tool_msg.content
+
+    @pytest.mark.anyio
+    async def test_turn_resources_released(self, workspace):
+        """The shared HTTP client and browser worker are closed when the
+        turn ends — nothing lingers between turns."""
+        from agent.loop import _release_turn_resources
+        from tools.protocol import ToolContext
+
+        class FakeClient:
+            def __init__(self):
+                self.closed = False
+
+            async def aclose(self):
+                self.closed = True
+
+        class FakeWorker:
+            def __init__(self):
+                self.closed = False
+
+            async def close(self):
+                self.closed = True
+
+        client, worker = FakeClient(), FakeWorker()
+        context = ToolContext(
+            session_id="s", workspace=workspace, extra={"http_client": client, "browser_worker": worker}
+        )
+        resources = {"context": context}
+        await _release_turn_resources(resources)
+        assert client.closed
+        assert worker.closed
+        assert "http_client" not in context.extra
+        assert "browser_worker" not in context.extra
+
+        # No resources at all: no-op, no error.
+        await _release_turn_resources({})
+        await _release_turn_resources({"context": ToolContext(session_id="s", workspace=workspace)})

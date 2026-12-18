@@ -131,12 +131,15 @@ def evaluate_permission(action: ToolAction, policy: PermissionPolicy) -> Permiss
         return PermissionDecision(DECISION_ASK, "workspace reads disabled by policy")
 
     if action.risk == "medium":
-        # Write/edit inside the workspace: ask on first use per session by
-        # default; ``auto`` mode approves without prompting.
+        # Write/edit inside the workspace and bounded HTTP requests: ask
+        # on first use per session by default; ``auto`` mode approves
+        # without prompting.  (Spec §6.10 asks for approval on
+        # non-idempotent methods; asking for all HTTP in ask mode is a
+        # documented, stricter deviation.)
         if policy.ask_before_workspace_writes:
             if policy.approval_mode == "auto":
                 return PermissionDecision(DECISION_ALLOW, "auto mode")
-            return PermissionDecision(DECISION_ASK, "workspace write requires approval")
+            return PermissionDecision(DECISION_ASK, "medium-risk action requires approval")
         return PermissionDecision(DECISION_ALLOW, "writes permitted by policy")
 
     # High risk: commands, browsers, privilege escalation.

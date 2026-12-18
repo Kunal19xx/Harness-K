@@ -455,3 +455,51 @@ async def test_skills_command_lists_toggles_and_indicates(tmp_path, monkeypatch)
         await pilot.pause()
         notices = [m.message_text for m in app.query(SysMsg)]
         assert any("Unknown skill: ghost" in t for t in notices)
+
+
+@pytest.mark.anyio
+async def test_tools_command_lists_network_tools_when_enabled(tmp_path, monkeypatch):
+    """/tools reflects the [tools] gate: http/browser names appear only
+    when their toggles are on (step 6)."""
+    monkeypatch.setattr(chat_module, "stream_chat_completion", fake_events())
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    # Off by default: network tools are not listed.
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        from ui.messages import SysMsg
+
+        prompt.text = "/tools"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = [m.message_text for m in app.query(SysMsg)]
+        listing = next(t for t in notices if "Enabled tools" in t)
+        assert "http_request" not in listing
+        assert "browser_open" not in listing
+
+    # Now enable both groups.
+    (tmp_path / "on").mkdir()
+    host2 = make_host(tmp_path / "on")
+    host2.services.config.tools.http = True
+    host2.services.config.tools.browser = True
+    app2 = ChatApp(host2)
+    async with app2.run_test() as pilot:
+        await pilot.pause()
+        prompt = app2.query_one(Prompt)
+        from ui.messages import SysMsg
+
+        prompt.text = "/tools"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = [m.message_text for m in app2.query(SysMsg)]
+        listing = next(t for t in notices if "Enabled tools" in t)
+        assert "http_request" in listing
+        for name in ("browser_open", "browser_click", "browser_type", "browser_extract", "browser_close"):
+            assert name in listing
