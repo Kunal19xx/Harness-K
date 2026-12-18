@@ -1,14 +1,15 @@
 # Handover — local-agent harness
 
-Snapshot at the end of **Step 6**. Read this first if you are picking the
-work up cold.
+Snapshot at the end of **Step 7** — the spec's §16 build is complete.
+Read this first if you are picking the work up cold.
 
 - **Spec:** `local_agent_harness_spec.md` (repo root). This is the source
   of truth; section numbers below (`§n`) refer to it.
 - **Repo:** `https://github.com/Kunal19xx/Harness-K.git`, branch `master`.
-- **Last commit:** `ab1d447` — "Step 6: browser + HTTP — restricted
-  http_request, SSRF/redirect filtering, lazy browser worker".
-- **Test status:** `448 passed, 8 skipped` (skips are the opt-in live
+- **Last commit:** `812869f` — "Step 7: memory + polish — user-managed
+  notes with FTS, bounded retrieval, context compaction, session
+  management, performance smoke tests".
+- **Test status:** `487 passed, 8 skipped` (skips are the opt-in live
   Basalt + live network tests; see "Running tests" below).
 
 ---
@@ -28,7 +29,10 @@ Each step's tests must pass before the next capability is enabled.
 | 4 | File modification: `write_file`/`edit_file`/`apply_patch`, atomic writes, diff approval | Phase 4 | ✅ `bd08fdc` |
 | 5 | Skills + prompts: TOML manifests, ranking (§6.11), composition (§6.4/§10) | Phase 5 | ✅ `c3f0abc` |
 | 6 | Browser + HTTP (§6.9/§6.10), SSRF/redirect filtering | Phase 6 | ✅ `ab1d447` |
-| **7** | **Memory + FTS (§6.14), context compaction, UI polish, profiling** | **Phase 7** | **← next** |
+| 7 | Memory + FTS (§6.14), context compaction, UI polish, profiling | Phase 7 | ✅ `812869f` |
+
+All §16 phases are built and their step tests pass.  What remains is
+optional polish (see §6f).
 
 ---
 
@@ -57,9 +61,10 @@ storage/
   sessions.py            # SessionStore (sessions/messages), Session, SessionSummary
 agent/
   state.py               # AgentConfig, AgentState, StopDecision, statuses (§5)
+                         #   + max_memory_context_tokens (step 7)
   loop.py                # run_agent, execute_tool_calls, should_continue, cancel_agent_run (§6.3/§8)
-  prompts.py             # compose_system_prompt, load_prompt (§6.4/§10)
-  context.py             # build_model_messages, estimate_message_tokens
+  prompts.py             # compose_system_prompt, load_prompt (§6.4/§10) + NoteContext (step 7)
+  context.py             # build_model_messages, compact_history, estimate_message_tokens (§8, step 7)
 tools/
   protocol.py            # ToolSpec, ToolCall, ToolResult, ToolContext, Tool base (§5)
                          #   + optional preview_change() hook (step 4 extension)
@@ -87,16 +92,16 @@ sandbox/
                          # validate_workspace_path, supervise_process (§6.8)
 skills/                  # manifest.py / discovery.py / loader.py (§6.11)
   code-review/             # example skill (SKILL.toml + instructions.md)
-memory/                  # ← EMPTY: Step 7 target
+memory/                  # manager.py (MemoryStore, MemoryNote) + retrieval.py (§6.14, step 7)
 workspaces/              # default workspace root placeholder (.gitkeep)
 tests/
   unit/                  # contracts, config, storage, streaming, model events,
                          # registry, filesystem + editing + terminal tools,
                          # permissions policy, skills, prompts, netpolicy +
-                         # http + browser tools (step 6)
+                         # http + browser tools, memory + compaction (step 7)
   sandbox/               # profiles, bubblewrap argv/supervision, adversarial isolation
-  integration/           # model client, UI smoke, agent loop, Basalt live +
-                         # live network (opt-in)
+  integration/           # model client, UI smoke, agent loop, performance smoke,
+                         # Basalt live + live network (opt-in)
 ```
 
 ---
@@ -189,6 +194,31 @@ These are deliberate; see the "Documented deviations" section of
 - **No download path exists (Step 6):** nothing in the HTTP or browser
   tools writes files to disk, so the spec's "download quarantine" has no
   surface to act on in v1; revisit if downloads are ever added.
+- **Memory notes are app-level and user-managed (Step 7):** notes are
+  created/edited/deleted only through `/notes` (the model never gets a
+  note-writing tool and never builds an inferred profile), stored in the
+  app SQLite db (migration 2: `notes` table), and retrieved per agent
+  turn only when `[tools].memory` is on.  Retrieved snippets are bounded
+  by `AgentConfig.max_memory_context_tokens` (default 1000, §6.14) and
+  composed into the system prompt as labelled-untrusted user content —
+  never policy.  §6.14 free functions became `MemoryStore` methods +
+  `memory/retrieval.py` helpers (same no-global-state rationale as
+  `SessionStore`).
+- **FTS5 external-content tables + lexical fallback (Step 7):** search
+  uses FTS5 (`content='notes'`, rowid sync triggers) when the SQLite
+  build supports it, else a bounded `LIKE` scan; FTS terms are quoted
+  (no syntax injection) and OR-joined with bm25 ranking; empty query
+  retrieves nothing.  Standalone (non-external) FTS5 tables were tried
+  first and rejected: their `'delete'` trigger command fails with
+  "SQL logic error" — external content is the documented pattern that
+  works.
+- **Compaction is a model-request projection only (Step 7):**
+  `compact_history` drops from the front in whole groups (assistant
+  tool-call messages are never separated from their tool results), keeps
+  a trailing 8-message window, and records an omission marker; the
+  canonical session in the store is never truncated.  Opt-in via
+  `AgentConfig.max_context_tokens` (default `None` = off) so chat-mode
+  baseline behaviour is untouched.
 
 ---
 
@@ -518,42 +548,86 @@ Shipped in `ab1d447`.  Spec refs: §6.9, §6.10, §16 Phase 6.
 
 ---
 
-## 6e. Step 7 — what to build next (memory + polish, Phase 7)
+## 6e. Step 7 — completed (memory + polish, Phase 7)
 
-Spec refs: §6.14 (`memory/manager.py`, `memory/retrieval.py`), §16
-Phase 7 (context budgeting/compaction, session management, exports,
-status indicators, performance profiling).  `memory/` is empty; this is
-the last capability step.
+Shipped in `812869f`.  Spec refs: §6.14, §8 step 4, §15, §16 Phase 7.
 
-- **Notes + FTS retrieval** — `save_note` / `search_notes` / 
-  `build_memory_context` per §6.14: user-created only (no autonomous
-  profiling, no inferred sensitive data), editable/deletable; SQLite FTS5
-  when available with a lexical fallback; snippets + ids only (never load
-  all notes into the prompt); token-budgeted retrieval whose results are
-  **not** system policy.  Notes live in the existing SQLite db
-  (`storage/database.py` migrations) or a bounded sibling store — decide
-  and document.  `[tools].memory` already exists (default true) but no
-  memory tools are registered yet; decide whether notes are tools,
-  UI commands (`/note`), or both — spec §6.14 reads as app-level API,
-  not necessarily model tools.
-- **Context budgeting + compaction** — bound history sent to the model
-  (`agent/context.py` already estimates tokens): summarize/evict oldest
-  turns past a budget, keep system prompt + recent turns intact; expose
-  the budget in config with §8-style defaults; test that compaction never
-  drops tool-result/assistant pairing.
-- **Session management + exports** — list/rename/delete sessions in the
-  UI (store already supports it), export transcript (Markdown/JSON),
-  status indicators for memory/compaction state.
-- **Performance profiling (§15)** — measure idle RSS, agent-mode delta,
-  tool-call latency, UI responsiveness during streaming; record numbers
-  in HANDOVER (spec: "do not claim unmeasured targets").  Chat-only mode
-  must have no browser process/worker; agent mode must not load unused
-  tools (registry gating from step 6 helps here).
-- **Tests first:** note CRUD + FTS/lexical fallback + snippet bounding,
-  retrieval respects budget and never leaks into policy position,
-  compaction keeps message pairing and bounds tokens, export round-trip,
-  profiling smoke (assert no browser worker exists in chat-only mode).
-- Keep the suite offline; anything needing the live Basalt stays opt-in.
+### 6e.1 What was built
+
+- **`memory/manager.py`** — `MemoryNote` (frozen dataclass) +
+  `MemoryStore`: `save_note`/`get_note`/`update_note`/`delete_note`/
+  `list_notes`/`count_notes` with size bounds (title 200, content 100 KB,
+  16 tags), newest-first bounded listing, and FTS5 external-content
+  search with sync triggers plus a bounded lexical `LIKE` fallback
+  (`fts_available` flag degrades gracefully).  Notes are user-managed;
+  the model has no note tools.
+- **`memory/retrieval.py`** — `search_notes` (FTS → lexical fallback;
+  empty query → nothing) and `build_memory_context` (token-budgeted
+  snippets, ≤ 8 results, ≤ 400 chars each, top result trimmed rather
+  than dropped, source ids attached).  Retrieved text is never policy.
+- **Wiring** — `compose_system_prompt` gains `note_context`
+  (`NoteContext`, composed after skills, labelled untrusted); `_note_context`
+  in the loop gates on `[tools].memory` + store presence and degrades to
+  no notes on any failure; `run_agent`/`_run_turn` gain `memory_store`
+  (documented §6.3 extension); `build_model_messages` applies
+  `compact_history` when `AgentConfig.max_context_tokens` is set and
+  injects an omission marker.
+- **Storage** — migration 2 (`notes` table + index, `SCHEMA_VERSION` 2);
+  `SessionStore.rename_session` added.
+- **UI** — `/notes [add|edit|del|search]` (id-prefix resolution),
+  `/rename <title>`, `/sessions [del N]` (deleting the open session
+  starts a fresh one), status-line `notes: N` counter in agent mode,
+  `Services.memory` constructed at startup (DDL only — no workers).
+
+### 6e.2 Verification
+
+- `tests/unit/test_memory.py` (16): CRUD + bounds, tags, FTS search +
+  injection-safety, lexical fallback + LIKE escaping, budgeted snippets,
+  empty-query behaviour, degradation.
+- `tests/unit/test_context_compaction.py` (12): no-op under budget,
+  front-drop to budget, recent window, tool-group orphan protection,
+  stray tool results, marker message, session-never-mutated.
+- `tests/integration/test_agent_loop.py` `TestStep7Memory` (5): notes
+  join the system prompt labelled untrusted, toggle-off skips them,
+  no-store plain path, retrieval failure degrades, compaction bounds the
+  model context while the session stays canonical.
+- `tests/integration/test_ui_smoke.py` (+3): `/notes` CRUD, memory-off
+  reporting, `/rename` + `/sessions` management.
+- `tests/integration/test_performance.py` (3): startup RSS ceiling, tool
+  latency, per-turn resource release.
+- Offline suite: **487 passed, 8 skipped**.
+
+### 6e.3 Measured performance (§15 — measured, not claimed)
+
+Measured on this box (Python 3.14, Textual 8.2.8), offline:
+
+| Metric | Value | Ceiling asserted |
+|---|---|---|
+| Idle RSS after chat startup | ~54 MiB (≈2.5 MiB growth over interpreter baseline) | < 200 MiB total, < 120 MiB growth |
+| `read_file` tool latency | ~0.03 ms/call | < 1 s |
+| Per-turn network resource release | asserted (no client/worker survives a turn) | — |
+
+Live-server metrics (TTFT, streaming t/s, UI responsiveness under load)
+were **not** measured offline and are deliberately not claimed; run the
+opt-in live tests against a real Basalt server to capture them.
+
+---
+
+## 6f. Where the repo stands / optional follow-ups
+
+All §16 phases are complete.  Nothing is blocked; these are optional:
+
+- **Enable network tools** if wanted: `[tools].http`/`[tools].browser`
+  in `config/settings.toml` (intentionally off until opted in).
+- **Install Playwright** (`uv pip install playwright && playwright install
+  chromium`) to exercise the browser worker adapter; until then browser
+  tools fail closed (`browser_unavailable`) by design.
+- **Live metrics**: run `tests/integration/test_basalt_live.py` and
+  `test_live_network.py` against a real server and record TTFT/t/s here.
+- **Downloads/quarantine** if a download path is ever added (§6e.1 note
+  in §3 above).
+- **Session export formats**: `/export` writes Markdown; JSON export is a
+  possible small addition.
 
 ---
 
