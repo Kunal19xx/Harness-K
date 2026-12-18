@@ -1,15 +1,16 @@
 # Handover — local-agent harness
 
-Snapshot after the **acceptance pass** and the post-acceptance **docs +
-review artifacts** (`830587e`).  All §16 phases are built; read this first
-if you are picking the work up cold.
+Snapshot after the **acceptance pass**, the post-acceptance **docs + review
+artifacts** (`830587e`), and the in-progress **code-review backlog**
+(`CODE_REVIEW.md`; quick-win security fixes landed).  All §16 phases are
+built; read this first if you are picking the work up cold.
 
 - **Spec:** `local_agent_harness_spec.md` (repo root). This is the source
   of truth; section numbers below (`§n`) refer to it.
 - **Repo:** `https://github.com/Kunal19xx/Harness-K.git`, branch `master`.
-- **Last commit:** `830587e` — "Docs: README how-to-use section +
-  all-in-one review copy of the source" (see §6h).
-- **Test status:** offline `491 passed, 10 skipped`; against a running
+- **Last commit:** `bf63a87` — "CODE_REVIEW: record security quick wins +
+  add Arguments & decisions section" (see §6i).
+- **Test status:** offline `515 passed, 10 skipped`; against a running
   Basalt server `8 passed, 2 skipped` (the 2 skips need outbound DNS,
   which this sandbox lacks; see "Running tests" below).
 
@@ -749,6 +750,79 @@ package folder alphabetically).  What a reviewer should know:
   banners, skipping `.venv`/`__pycache__`/the output itself); the
   throwaway generator was deliberately not committed.  If the file goes
   stale, regenerate it from the tree rather than hand-editing it.
+
+## 6i. Code-review backlog — progress (`8c4095c` … `bf63a87`)
+
+The user-submitted review is captured verbatim in **`CODE_REVIEW.md`** (commit
+`be1f73c`), which is now the **backlog source of truth**: a status header
+(done / rejected / remaining) + an "Arguments & decisions" section, followed by
+the verbatim review.  Read that file rather than re-deriving the list.  Note
+the **Optimizations** list restarts numbering at `#1`, so "Optimization #8"
+(the `rg` argument bug) ≠ "Bug #8" (`finish_reason == "length"`).
+
+Commits landing review work (newest first):
+
+- `bf63a87` — CODE_REVIEW: mark quick wins done + add Arguments & decisions.
+- `289b9a1` — **security quick wins** (#17, #21, #25), see §6i.1.
+- `be1f73c` — add `CODE_REVIEW.md` (verbatim review + status tracking).
+- `21b03bb` — suggested-order step 4: sandbox memory limit (#18) + browser
+  navigation SSRF guard (#14).
+- `1676aca` — fix `search_files` `rg` argument handling (literal `-` queries +
+  determinism; review "Optimization #8").
+- `8c4095c` — review fixes: coherent tool-call state (#1), `tool_call_id`
+  persistence (#2), agent-mode reload rendering (#3/#38), orphaned `tool_calls`
+  on stop paths (#9/#10), regen removes the whole last turn (#35).
+
+### 6i.1 Security quick wins (`289b9a1`)
+
+Tier-1 (small, no ripple) security gaps, one test each (spec §17 rule 18):
+
+- **#21 audit log** (`permissions/policy.py`): `record_audit_event` opens the
+  log `os.open(O_WRONLY|O_CREAT|O_APPEND, 0o600)` + `chmod 0o600` (owner-only
+  regardless of umask; repairs a pre-existing looser log), plus a 5 MiB size
+  cap with bounded rotation (`audit.log.1`…`.5`, oldest dropped).  Writes stay
+  best-effort (`OSError` swallowed) so auditing never breaks the loop.
+- **#25 skills roots** (`config_loader/loader.py`): `validate_config` **warns**
+  when a `[skills].roots` entry resolves inside a `[workspace].allowed_roots`
+  root — a skill root in the agent-writable workspace would let file writes
+  plant/alter skills injected into the system prompt (skill injection).
+  Warning not error; roots `.resolve()`d before the containment check.
+- **#17 atomic write** (`tools/editing.py`): `atomic_write_text` `lstat`s the
+  target right before `os.replace` and refuses a symlink.  Defense in depth
+  (callers resolve first).  Hardlinks deliberately unchecked — `os.replace`
+  swaps the directory entry, leaving the shared inode and other hardlinks
+  intact.
+
+Suite after these: **515 passed, 10 skipped** (was 510).
+
+### 6i.2 Rejected review items (false positives)
+
+- **#4** — `_finish_agent_turn` rollback is correct (`pre_count` captured after
+  the user message is appended; rollback deletes only post-prompt messages).
+- **#6** — `DEFAULT_BASE_URL = "http://127.0.0.1:800"` is not a typo for
+  `8080` (matches `test_basalt_live.py` + `README.md`; only `bchat.py` uses
+  `8080`).
+
+### 6i.3 Still open / next
+
+- **Suggested order:** step 5 = #20 (approval binds to args, not file state) +
+  #30 (central `max_tool_output_chars`); step 6 = #31 (compaction counts system
+  prompt + skills + notes + tool schemas); step 7 = #41/#43/#46 cleanup.
+- **Confirmed-real, unfixed:** Bug #8 (`finish_reason == "length"` is captured
+  in `model/client.py` but never consumed — a truncated stop is indistinguishable
+  from a normal one).
+- **Architectural security (need a design discussion first):** #13 (SSRF
+  DNS-rebinding → custom `httpx` transport pinning IP + SNI), #15 (run Chromium
+  under bwrap — the `"browser"` profile is dead code), #19 (`workspace-network`
+  egress control).
+- **Ripple-effect security:** #12 (`http_request` POST → high risk), #22
+  (regex secret scrubbing), #18 remainder (bwrap `--new-session`, `--cap-drop
+  ALL`, `--unshare-cgroup`, seccomp; silent `prlimit` skip).
+- **Untrusted-content design:** #23 (delimiter-wrap tool output), #24 (move
+  notes/skills out of the `system` role).
+- **`local_agent_all_in_one.py` is stale** relative to `8c4095c`…`bf63a87`;
+  regenerate from the tree (raw concatenation, generator kept out of repo)
+  rather than hand-editing — see §6h.2.
 
 ## 7. Conventions to keep
 
