@@ -17,7 +17,7 @@ from memory.manager import MemoryStore
 from storage.database import initialize_database
 from storage.sessions import SessionStore
 from ui.chat import ChatApp, Prompt
-from ui.messages import AssistantMsg, ToolActivityMsg, UserMsg
+from ui.messages import AssistantMsg, SysMsg, ToolActivityMsg, UserMsg
 
 
 def make_host(tmp_path):
@@ -895,6 +895,82 @@ async def test_reload_replays_tool_activity_and_skips_blank_bubble(tmp_path):
         assert assistants[0].answer.strip() == "Here is the file."
         # The user message renders too.
         assert len(list(app.query(UserMsg))) == 1
+
+
+@pytest.mark.anyio
+async def test_load_and_sessions_commands_with_tool_messages(tmp_path):
+    """Test gap: /load and /sessions must work on a session containing tool
+    messages — tool_call_id round-trips through storage, the tool activity
+    replays, and no blank tool-call bubble renders."""
+    host = make_host(tmp_path)
+    store = host.services.store
+
+    # Session with tool activity (created first).
+    tool_session = store.create_session(title="tool chat")
+    store.save_message(tool_session.id, ChatMessage.create("user", "read it"))
+    store.save_message(
+        tool_session.id,
+        ChatMessage.create(
+            "assistant",
+            "",
+            metadata={
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                    }
+                ]
+            },
+        ),
+    )
+    store.save_message(
+        tool_session.id,
+        ChatMessage.create(
+            "tool", "file body", tool_call_id="c1",
+            metadata={"name": "read_file", "ok": True},
+        ),
+    )
+    store.save_message(tool_session.id, ChatMessage.create("assistant", "done"))
+    # A later plain session: it becomes the restored ("last") one.
+    plain_session = store.create_session(title="plain chat")
+    store.save_message(plain_session.id, ChatMessage.create("user", "hi"))
+    store.save_message(plain_session.id, ChatMessage.create("assistant", "hello"))
+
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        # on_mount restores the most recent session (the plain one).
+        assert app.session is not None and app.session.id == plain_session.id
+
+        prompt = app.query_one(Prompt)
+        prompt.text = "/sessions"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = [m.message_text for m in app.query(SysMsg)]
+        assert any("tool chat" in t for t in notices)
+        assert any("plain chat" in t for t in notices)
+
+        # /load N switches to the tool session and replays its activity.
+        summaries = store.list_sessions(limit=15)
+        idx = next(i for i, s in enumerate(summaries, 1) if s.id == tool_session.id)
+        prompt.text = f"/load {idx}"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        await pilot.pause()
+
+        assert app.session.id == tool_session.id
+        activities = list(app.query(ToolActivityMsg))
+        assert len(activities) == 1
+        assistants = list(app.query(AssistantMsg))
+        assert len(assistants) == 1 and assistants[0].answer.strip() == "done"
+        assert len(list(app.query(UserMsg))) == 1
+
+    # tool_call_id round-trips through storage.
+    reloaded = store.load_session(tool_session.id)
+    tool_msgs = [m for m in reloaded.messages if m.role == "tool"]
+    assert tool_msgs and tool_msgs[0].tool_call_id == "c1"
 
 
 @pytest.mark.anyio
