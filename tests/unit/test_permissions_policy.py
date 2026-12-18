@@ -44,6 +44,15 @@ class TestClassify:
     def test_http_medium(self):
         assert classify_tool_action("http_fetch", {}) == "medium"
 
+    def test_http_non_idempotent_methods_high(self):
+        # Review #12: a non-idempotent method mutates remote state or can
+        # exfiltrate data through the request body -> high risk; GET/HEAD
+        # (and a missing method, which defaults to GET) stay medium.
+        assert classify_tool_action("http_fetch", {"method": "POST"}) == "high"
+        assert classify_tool_action("http_fetch", {"method": "post"}) == "high"
+        assert classify_tool_action("http_fetch", {"method": "GET"}) == "medium"
+        assert classify_tool_action("http_fetch", {"method": 42}) == "medium"
+
     def test_escalation_high(self):
         assert classify_tool_action("sudo_rm", {}) == "high"
         assert classify_tool_action("install_package", {}) == "high"
@@ -99,6 +108,28 @@ class TestEvaluate:
         decision = evaluate_permission(ToolAction("run_command", {}, "high"), _policy())
         assert decision.decision == DECISION_ASK
 
+    def test_ask_before_commands_false_allows_command(self):
+        # Review #27: the knob is honored — with ask_before_commands false,
+        # command-like high-risk actions are allowed without asking.
+        policy = _policy(ask_before_commands=False)
+        decision = evaluate_permission(ToolAction("run_command", {}, "high"), policy)
+        assert decision.decision == DECISION_ALLOW
+
+    def test_ask_before_commands_false_still_denies_escalation(self):
+        # The privilege-escalation deny still wins over the knob.
+        policy = _policy(
+            ask_before_commands=False,
+            known_tools=frozenset({"sudo_run"}),
+        )
+        decision = evaluate_permission(ToolAction("sudo_run", {}, "high"), policy)
+        assert decision.decision == DECISION_DENY
+
+    def test_ask_before_commands_false_does_not_affect_browser(self):
+        # The knob is command-specific; browser high-risk still asks.
+        policy = _policy(ask_before_commands=False)
+        decision = evaluate_permission(ToolAction("browser_navigate", {}, "high"), policy)
+        assert decision.decision == DECISION_ASK
+
 
 class TestFromConfig:
     def test_maps_permissions_config(self):
@@ -145,6 +176,33 @@ class TestAuditLog:
         configure_audit_log(None)
         record_audit_event(ToolAction("read_file", {}, "low"), PermissionDecision(DECISION_ALLOW, "x"))
         assert list(tmp_path.iterdir()) == []
+
+    def test_embedded_secrets_scrubbed(self, tmp_path):
+        # Review #22: credentials embedded inside command strings are scrubbed
+        # too — key-based redaction alone misses them.
+        log = tmp_path / "audit.jsonl"
+        configure_audit_log(log)
+        try:
+            record_audit_event(
+                ToolAction(
+                    "run_command",
+                    {
+                        "command": (
+                            "curl -H 'Authorization: Bearer sk-abc123456789ABCDEFGHIJKLMNOP'"
+                            " https://example.invalid && export API_KEY="
+                            "ghp_abcdefghijklmnopqrstuvwxyz123456"
+                        )
+                    },
+                    "high",
+                ),
+                PermissionDecision(DECISION_ASK, "needs approval"),
+            )
+            line = log.read_text()
+            assert "sk-abc123456789ABCDEFGHIJKLMNOP" not in line
+            assert "ghp_abcdefghijklmnopqrstuvwxyz123456" not in line
+            assert "<redacted>" in line
+        finally:
+            configure_audit_log(None)
 
     def test_long_values_truncated(self, tmp_path):
         """Step 4: write/patch arguments carry full file content; audit

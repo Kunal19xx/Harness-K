@@ -17,9 +17,11 @@ _MAX_ARGUMENTS = 64  # reject oversized argument objects
 
 
 class ToolRegistryError(HarnessError):
-    """Registry misuse (duplicate name, invalid spec)."""
+    """Registry misuse (duplicate name, invalid spec).
 
-    error_code = "tool_registry_error"
+    Review #42: the unused ``error_code`` class attribute was removed — no
+    caller reads it (tool results carry their own ``error_code``).
+    """
 
 
 @dataclass(slots=True)

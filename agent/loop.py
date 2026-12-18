@@ -909,16 +909,26 @@ async def _run_turn(
                 error=stop_reason,
             )
 
-        results = await execute_tool_calls(
-            calls,
-            registry,
-            policy,
-            max_parallel=config.max_parallel_tools,
-            timeout_seconds=config.tool_timeout_seconds,
-            context=context,
-            emit=emit,
-            approval_timeout_seconds=config.approval_timeout_seconds,
-        )
+        try:
+            results = await execute_tool_calls(
+                calls,
+                registry,
+                policy,
+                max_parallel=config.max_parallel_tools,
+                timeout_seconds=config.tool_timeout_seconds,
+                context=context,
+                emit=emit,
+                approval_timeout_seconds=config.approval_timeout_seconds,
+            )
+        except asyncio.CancelledError:
+            # Review #5/#40: cancelling mid-tool-batch — including while an
+            # approval is pending — must not leave the assistant's
+            # tool_calls unanswered in the session (providers reject that
+            # shape).  Close the group, then propagate: the UI treats a
+            # cancelled run as "stopped".
+            _close_open_tool_calls(session, "cancelled by user")
+            state.status = STATUS_CANCELLED
+            raise
         state.tool_calls += len(calls)
 
         for result in results:

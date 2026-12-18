@@ -191,3 +191,10 @@ class TestValidateArguments:
     def test_non_object_arguments(self, registry):
         result = validate_tool_arguments(self._spec(registry), "nope")  # type: ignore[arg-type]
         assert not result.ok
+
+def test_tool_registry_error_has_no_error_code():
+    # Review #42: the unused error_code class attribute was removed (nothing
+    # read it; tool results carry their own error_code); registry misuse
+    # still raises with a useful message.
+    assert not hasattr(ToolRegistryError, "error_code")
+    assert "duplicate" in str(ToolRegistryError("duplicate"))

@@ -328,6 +328,120 @@ async def test_agent_command_requires_approval_and_deny_blocks(tmp_path, monkeyp
         tool_msgs = [m for m in session.messages if m.role == "tool"]
         assert tool_msgs and "approval denied" in tool_msgs[0].content
 
+
+def _approval_run_setup(tmp_path, monkeypatch):
+    """Wire a fake model stream that requests one ``run_command`` call, so an
+    approval prompt appears in agent mode.  Returns ``(host, app)``; the
+    caller drives Pilot inside ``app.run_test()``.
+    """
+    import agent.loop as loop_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    async def fake(*args, **kwargs):
+        yield ModelEvent(
+            kind=ModelEventKind.TOOL_CALL_DELTA,
+            delta=ToolCallDelta(
+                index=0,
+                call_id="c1",
+                name="run_command",
+                arguments_fragment='{"command": "echo hi"}',
+            ),
+        )
+        yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="tool_calls")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    host.services.config.workspace.default_root = ws
+    return host, ChatApp(host)
+
+
+async def _submit_and_wait_for_approval(app, pilot):
+    """Enter agent mode, submit a prompt, and wait for the approval prompt."""
+    from ui.chat import ApprovalPrompt
+
+    prompt = app.query_one(Prompt)
+    prompt.text = "/agent"
+    prompt.post_message(Prompt.Submit())
+    await pilot.pause()
+    assert "run_command" in app._enabled_tool_names()
+    prompt.text = "run echo hi"
+    prompt.post_message(Prompt.Submit())
+    approval_widget = None
+    for _ in range(200):
+        widgets = list(app.query(ApprovalPrompt))
+        if widgets:
+            approval_widget = widgets[0]
+            break
+        await pilot.pause()
+        await asyncio.sleep(0.01)
+    assert approval_widget is not None, "approval prompt was not shown"
+    return approval_widget
+
+
+@pytest.mark.anyio
+async def test_esc_during_pending_approval_dismisses_prompt(tmp_path, monkeypatch):
+    """Review #40: Esc during a pending approval cancels the run, removes the
+    approval prompt, and leaves the session coherent (no orphaned tool_calls).
+    """
+    from ui.chat import ApprovalPrompt
+
+    host, app = _approval_run_setup(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await _submit_and_wait_for_approval(app, pilot)
+        await pilot.press("escape")
+        for _ in range(400):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        assert not app.generating
+        assert not list(app.query(ApprovalPrompt)), "approval prompt was not dismissed"
+
+    # Whatever rollback/closing happened, the persisted session must not
+    # contain an assistant tool_call group without matching tool results.
+    session = host.services.store.load_session(
+        host.services.store.get_last_session_id()
+    )
+    answered = {m.tool_call_id for m in session.messages if m.role == "tool"}
+    for m in session.messages:
+        if m.role == "assistant" and m.metadata and m.metadata.get("tool_calls"):
+            call_ids = {c["id"] for c in m.metadata["tool_calls"]}
+            assert call_ids <= answered
+
+
+@pytest.mark.anyio
+async def test_ctrl_q_during_pending_approval_does_not_hang(tmp_path, monkeypatch):
+    """Review #5: Ctrl+Q (the built-in quit binding) during a pending approval
+    must not hang or leak: the app exits cleanly, and the cleanup the
+    production shutdown path runs resolves the pending decision as a denial
+    and cancels the run task.
+    """
+    host, app = _approval_run_setup(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        widget = await _submit_and_wait_for_approval(app, pilot)
+        future = widget.decision_future
+        assert future is not None and not future.done()
+        await pilot.press("ctrl+q")
+        await pilot.pause()
+
+    # The production shutdown path (shutdown_application) runs cleanup after
+    # the Textual app exits; replicate that here.
+    await app.cleanup()
+    assert future.done()
+    assert future.result() is False  # a pending approval resolves as denial
+    assert not app._pending_approvals
+    assert app._task is None or app._task.done() or app._task.cancelled()
+
+
 @pytest.mark.anyio
 async def test_write_file_approval_shows_diff_and_approve_writes(tmp_path, monkeypatch):
     """Step 4: a write_file approval must render the diff preview in the

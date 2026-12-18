@@ -473,6 +473,62 @@ class TestApprovalFlow:
         assert not TestApprovalFlow.WriteTool.executed
 
     @pytest.mark.anyio
+    async def test_cancel_during_approval_closes_tool_calls(self, monkeypatch, workspace):
+        """Review #5/#40: cancelling the run task while an approval is pending
+        (the Esc / Ctrl+Q path) must not leave the assistant's tool_calls
+        unanswered in the session — the group is closed with a synthetic
+        cancelled result and the cancellation propagates."""
+        install_fake_stream(
+            monkeypatch,
+            [tool_call_events("write_file", {"path": "a.txt", "content": "x"})],
+        )
+        session = make_session()
+        config = make_config(approval_mode="ask", enabled_tools=["write_file"])
+        policy = PermissionPolicy(
+            approval_mode="ask", known_tools=frozenset(["write_file"])
+        )
+        started = asyncio.Event()
+
+        async def blocking_handler(request):
+            started.set()
+            await asyncio.sleep(3600)  # cancelled while pending
+            return ApprovalResult(approved=True)
+
+        set_approval_handler(blocking_handler)
+        try:
+            task = asyncio.create_task(
+                run_agent(
+                    session,
+                    "write a.txt",
+                    config,
+                    None,
+                    asyncio.Event(),
+                    policy=policy,
+                    workspace=workspace,
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            set_approval_handler(None)
+
+        # The assistant tool-call group must be answered, not orphaned.
+        groups = [
+            m
+            for m in session.messages
+            if m.role == "assistant" and m.metadata and m.metadata.get("tool_calls")
+        ]
+        assert groups, "expected an assistant message with tool_calls"
+        answered = {m.tool_call_id for m in session.messages if m.role == "tool"}
+        for a in groups:
+            call_ids = {c["id"] for c in a.metadata["tool_calls"]}
+            assert call_ids <= answered
+        synth = [m for m in session.messages if m.role == "tool"]
+        assert synth and "cancelled" in synth[-1].content.lower()
+
+    @pytest.mark.anyio
     async def test_approval_state_drift_after_preview_fails_call(self, workspace):
         """Review #20: when the tool's state fingerprint changes between the
         approval preview and the post-approval re-check, the approved action

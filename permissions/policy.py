@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +26,33 @@ DECISION_DENY = "deny"
 
 # Keys whose values are redacted in audit records.
 _SECRET_KEY_MARKERS = ("token", "password", "cookie", "authorization", "secret", "api_key", "apikey")
+# Review #22: key-based redaction misses credentials embedded inside command
+# strings or file content, so string values are also scrubbed for common
+# credential shapes before truncation (fail-safe: over-redaction is fine).
+_SECRET_VALUE_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"),  # OpenAI-style keys
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),  # GitHub PATs
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key ids
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),  # Slack tokens
+    re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{16,}=*"),
+    # key=value / key: value shapes for secret-like keys.
+    re.compile(
+        r"(?i)\b(api[_-]?key|secret|token|password|passwd|credential)s?"
+        r"(\s*[=:]\s*)(\S+)"
+    ),
+)
+
+
+def _scrub_secrets(text: str) -> str:
+    """Replace common credential shapes in ``text`` with ``<redacted>``."""
+    for pattern in _SECRET_VALUE_PATTERNS:
+        if pattern.groups == 3:
+            # key=value shape: keep the key and operator, redact the value.
+            text = pattern.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", text)
+        else:
+            text = pattern.sub("<redacted>", text)
+    return text
 # Long argument values (file content, patch text) are truncated so audit
 # records stay minimal (spec §6.12).
 _AUDIT_MAX_VALUE_CHARS = 2_000
@@ -84,8 +112,14 @@ def _normalize_arguments(arguments: Mapping[str, object]) -> dict:
         lowered = str(key).lower()
         if any(marker in lowered for marker in _SECRET_KEY_MARKERS):
             out[key] = "<redacted>"
-        elif isinstance(value, str) and len(value) > _AUDIT_MAX_VALUE_CHARS:
-            out[key] = value[:_AUDIT_MAX_VALUE_CHARS] + f"... [truncated; {len(value)} chars total]"
+        elif isinstance(value, str):
+            # Review #22: scrub credential shapes embedded in the value
+            # (command strings, file content), then truncate.
+            value = _scrub_secrets(value)
+            if len(value) > _AUDIT_MAX_VALUE_CHARS:
+                out[key] = value[:_AUDIT_MAX_VALUE_CHARS] + f"... [truncated; {len(value)} chars total]"
+            else:
+                out[key] = value
         else:
             out[key] = value
     return out
@@ -97,7 +131,6 @@ def classify_tool_action(tool_name: str, arguments: Mapping[str, object]) -> Ris
     Deterministic rules from the tool name/group and argument shape.  The
     model cannot set or lower its own risk level.
     """
-    del arguments  # argument-shape rules are tool-specific; name rules suffice here
     lowered = tool_name.lower()
     # Privilege escalation and host-level operations are always high.
     if any(
@@ -108,10 +141,16 @@ def classify_tool_action(tool_name: str, arguments: Mapping[str, object]) -> Ris
     # Write-capable filesystem operations.
     if any(marker in lowered for marker in ("write", "edit", "patch", "delete", "remove")):
         return "medium"
-    # Browser automation is network-capable: high.  HTTP APIs: medium.
+    # Browser automation is network-capable: high.  HTTP APIs: medium — but
+    # review #12: a non-idempotent method mutates remote state or can
+    # exfiltrate data through the request body, so it is high risk.
     if "browser" in lowered:
         return "high"
     if lowered.startswith("http"):
+        raw_method = arguments.get("method") if isinstance(arguments, Mapping) else None
+        method = raw_method.strip().upper() if isinstance(raw_method, str) else "GET"
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            return "high"
         return "medium"
     # Read-only filesystem operations are low risk.
     if any(
@@ -153,6 +192,16 @@ def evaluate_permission(action: ToolAction, policy: PermissionPolicy) -> Permiss
         return PermissionDecision(DECISION_DENY, "privilege escalation denied")
     if policy.approval_mode == "auto" and not _looks_like_escalation(name):
         return PermissionDecision(DECISION_ALLOW, "auto mode")
+    # Review #27: ask_before_commands governs command-like high-risk actions
+    # (the knob was previously ignored — high risk always asked).  Symmetric
+    # with how ask_before_workspace_writes governs medium-risk writes; the
+    # privilege-escalation deny above still wins.
+    if (
+        not policy.ask_before_commands
+        and not _looks_like_escalation(name)
+        and _looks_like_command(name)
+    ):
+        return PermissionDecision(DECISION_ALLOW, "commands permitted by policy")
     return PermissionDecision(DECISION_ASK, "high-risk action requires approval")
 
 
@@ -161,6 +210,12 @@ def _looks_like_escalation(tool_name: str) -> bool:
         marker in tool_name.lower()
         for marker in ("sudo", "pkexec", "privilege", "system_service", "kernel")
     )
+
+
+def _looks_like_command(tool_name: str) -> bool:
+    """Command-like tool names (the terminal tool; review #27)."""
+    lowered = tool_name.lower()
+    return any(marker in lowered for marker in ("command", "shell", "terminal"))
 
 
 _audit_path: Path | None = None
