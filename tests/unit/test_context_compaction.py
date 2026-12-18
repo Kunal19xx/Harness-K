@@ -159,3 +159,50 @@ def test_build_model_messages_budget_adds_marker_and_bounds():
     history = [m for m in out if m.role != "system"]
     assert len(history) == MIN_RECENT_MESSAGES
     assert len(session.messages) == 12
+
+# ---------- review #31: fixed prompt overhead counts against the budget ----------
+
+
+def _tiny_history_session() -> Session:
+    # 10 short messages (~4 tokens each, ~40 total); the trailing
+    # min_recent window is 8 of them.
+    return make_session([msg("user", "hi") for _ in range(10)])
+
+
+def test_system_prompt_reserves_from_budget():
+    # History alone fits the budget; a 200-char system prompt pushes the
+    # projection over it, so compaction must kick in (review #31: skills
+    # and notes live in the system prompt and count too).
+    session = _tiny_history_session()
+    out_plain = build_model_messages(session, "", budget=100)
+    assert len([m for m in out_plain if m.role != "system"]) == 10
+    assert not any("compacted" in m.content for m in out_plain)
+
+    out_sys = build_model_messages(session, "S" * 200, budget=100)
+    history = [m for m in out_sys if m.role != "system"]
+    assert len(history) == MIN_RECENT_MESSAGES  # < 10: older messages dropped
+    assert len(out_sys[0].content) == 200  # system prompt kept intact
+    assert any("compacted" in m.content for m in out_sys)
+    assert len(session.messages) == 10  # session untouched
+
+
+def test_tool_specs_reserve_from_budget():
+    session = _tiny_history_session()
+    out_plain = build_model_messages(session, "", budget=100)
+    assert len([m for m in out_plain if m.role != "system"]) == 10
+
+    out_specs = build_model_messages(session, "", budget=100, tool_specs_chars=100_000)
+    history = [m for m in out_specs if m.role != "system"]
+    assert len(history) == MIN_RECENT_MESSAGES
+    assert any("compacted" in m.content for m in out_specs)
+
+
+def test_fixed_overhead_alone_exceeds_budget_keeps_recent_window():
+    # Budget smaller than the system prompt alone: the bounded recent
+    # window is kept (nothing older), not the whole history.
+    session = _tiny_history_session()
+    out = build_model_messages(session, "S" * 100_000, budget=100)
+    history = [m for m in out if m.role != "system"]
+    assert len(history) == MIN_RECENT_MESSAGES
+    assert any("compacted" in m.content for m in out)
+    assert len(session.messages) == 10

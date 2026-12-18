@@ -721,6 +721,9 @@ async def _run_turn(
 
     tool_names = [name for name in config.enabled_tools if registry.has(name)]
     specs = get_model_tool_specs(registry, set(tool_names)) or None
+    # Review #31: serialized tool schemas ride along with every request,
+    # so their size is reserved from the context budget in compaction.
+    tool_specs_chars = sum(len(json.dumps(spec, default=str)) for spec in specs) if specs else 0
     skill_context = _skill_contexts(config, user_input, skill_roots, skill_auto_select)
     note_context = _note_context(config, user_input, tools_config, memory_store)
     system_prompt = _system_prompt_for(config, session, tool_names, skill_context, note_context)
@@ -749,7 +752,10 @@ async def _run_turn(
             emit(AgentStep(state.step, state.tool_calls))
 
         model_messages = build_model_messages(
-            session, system_prompt, budget=config.max_context_tokens
+            session,
+            system_prompt,
+            budget=config.max_context_tokens,
+            tool_specs_chars=tool_specs_chars,
         )
         stream_events: list[ModelEvent] = []
         usage: dict = {}

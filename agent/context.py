@@ -30,6 +30,21 @@ def estimate_message_tokens(messages: Sequence[ChatMessage]) -> int:
     return total
 
 
+def _estimate_text_tokens(text: str) -> int:
+    """Same chars/4 + overhead estimate for a single text blob."""
+    return len(text) // 4 + 4
+
+
+#: Template of the compaction marker message; its estimate is reserved
+#: from the history budget so the projection stays inside budget after
+#: omission (review #31).
+_COMPACTION_MARKER = (
+    "[context compacted: {omitted} older message(s) omitted "
+    "to stay within the configured budget]"
+)
+_MARKER_TOKENS = _estimate_text_tokens(_COMPACTION_MARKER)
+
+
 def _has_tool_calls(message: ChatMessage) -> bool:
     calls = message.metadata.get("tool_calls") if message.metadata else None
     return bool(calls)
@@ -93,29 +108,51 @@ def build_model_messages(
     skill_context: Sequence[SkillContext] = (),
     tool_results: Sequence[ToolResult] = (),
     budget: object | None = None,
+    tool_specs_chars: int = 0,
 ) -> list[ChatMessage]:
     """Build the bounded message list for one model request.
 
     ``skill_context`` and ``tool_results`` are accepted for signature
     stability (skills are composed into the system prompt in step 5;
-    tool results are appended to ``session.messages`` by the loop).  When
-    ``budget`` is a positive int, the history is compacted to fit it
+    tool results are appended to ``session.messages`` by the loop).
+
+    When ``budget`` is a positive int, the history is compacted to fit it
     (step 7) and a marker message records how much was omitted; the
     session itself is never truncated.
+
+    Review #31: the budget covers the *fixed* prompt overhead too — the
+    system message (which already contains the composed skill and note
+    context) and the tool schemas sent alongside the messages
+    (``tool_specs_chars``, the serialized size of the tool specs).  Only
+    the session history is compacted against the remainder, so a large
+    system prompt or tool set can no longer push the projection past the
+    budget.  When the fixed overhead alone exceeds the budget, the
+    bounded recent window is kept (a bounded window beats an unbounded
+    prompt).  A summarize-then-drop step remains a follow-up.
     """
     del skill_context, tool_results
     messages: list[ChatMessage] = []
+    reserved = _MARKER_TOKENS
     if system_prompt.strip():
         messages.append(ChatMessage.create("system", system_prompt))
+        reserved += _estimate_text_tokens(system_prompt)
+    if tool_specs_chars > 0:
+        reserved += tool_specs_chars // 4 + 4
     history = list(session.messages)
     if isinstance(budget, int) and budget > 0:
-        kept, omitted = compact_history(history, budget)
+        history_budget = budget - reserved
+        if history_budget <= 0:
+            # Fixed overhead alone exceeds the budget: keep only the
+            # bounded recent window; compaction cannot recover the rest.
+            kept = history[-MIN_RECENT_MESSAGES:]
+            omitted = len(history) - len(kept)
+        else:
+            kept, omitted = compact_history(history, history_budget)
         if omitted:
             messages.append(
                 ChatMessage.create(
                     "system",
-                    f"[context compacted: {omitted} older message(s) omitted "
-                    "to stay within the configured budget]",
+                    _COMPACTION_MARKER.format(omitted=omitted),
                 )
             )
         history = kept
