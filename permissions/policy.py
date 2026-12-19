@@ -148,26 +148,41 @@ def _normalize_arguments(arguments: Mapping[str, object]) -> dict:
     return out
 
 
+def _has_marker(name: str, marker: str) -> bool:
+    """Whole-word marker match (L-02).
+
+    The marker must occupy complete underscore-separated segments of the
+    tool name: ``stat`` matches ``stat_file`` but not ``status_report``,
+    and ``install_package`` matches ``install_package_foo``.  Plain
+    substring matching classified unrelated names by accident.
+    """
+    return re.search(r"(?:^|_)" + re.escape(marker) + r"(?:$|_)", name) is not None
+
+
 def classify_tool_action(tool_name: str, arguments: Mapping[str, object]) -> RiskLevel:
     """Classify a requested action before execution.
 
     Deterministic rules from the tool name/group and argument shape.  The
-    model cannot set or lower its own risk level.
+    model cannot set or lower its own risk level.  Markers match whole
+    underscore-separated words (L-02), never substrings.
     """
     lowered = tool_name.lower()
     # Privilege escalation and host-level operations are always high.
     if any(
-        marker in lowered
+        _has_marker(lowered, marker)
         for marker in ("sudo", "pkexec", "install_package", "system_service", "kernel")
     ):
         return "high"
     # Write-capable filesystem operations.
-    if any(marker in lowered for marker in ("write", "edit", "patch", "delete", "remove")):
+    if any(
+        _has_marker(lowered, marker)
+        for marker in ("write", "edit", "patch", "delete", "remove")
+    ):
         return "medium"
     # Browser automation is network-capable: high.  HTTP APIs: medium — but
     # review #12: a non-idempotent method mutates remote state or can
     # exfiltrate data through the request body, so it is high risk.
-    if "browser" in lowered:
+    if _has_marker(lowered, "browser"):
         return "high"
     if lowered.startswith("http"):
         raw_method = arguments.get("method") if isinstance(arguments, Mapping) else None
@@ -177,7 +192,7 @@ def classify_tool_action(tool_name: str, arguments: Mapping[str, object]) -> Ris
         return "medium"
     # Read-only filesystem operations are low risk.
     if any(
-        marker in lowered
+        _has_marker(lowered, marker)
         for marker in ("read", "list", "search", "grep", "find", "stat")
     ):
         return "low"
@@ -211,9 +226,17 @@ def evaluate_permission(action: ToolAction, policy: PermissionPolicy) -> Permiss
         return PermissionDecision(DECISION_ALLOW, "writes permitted by policy")
 
     # High risk: commands, browsers, privilege escalation.
-    if policy.deny_privilege_escalation and _looks_like_escalation(name):
+    # M-07: the escalation check covers command arguments too — the realistic
+    # case is a run_command call whose command string invokes
+    # sudo/su/pkexec, which the tool-name check alone never saw.
+    escalation = _looks_like_escalation(name) or (
+        policy.deny_privilege_escalation
+        and _looks_like_command(name)
+        and _command_arguments_escalate(action.arguments)
+    )
+    if policy.deny_privilege_escalation and escalation:
         return PermissionDecision(DECISION_DENY, "privilege escalation denied")
-    if policy.approval_mode == "auto" and not _looks_like_escalation(name):
+    if policy.approval_mode == "auto" and not escalation:
         return PermissionDecision(DECISION_ALLOW, "auto mode")
     # Review #27: ask_before_commands governs command-like high-risk actions
     # (the knob was previously ignored — high risk always asked).  Symmetric
@@ -221,7 +244,7 @@ def evaluate_permission(action: ToolAction, policy: PermissionPolicy) -> Permiss
     # privilege-escalation deny above still wins.
     if (
         not policy.ask_before_commands
-        and not _looks_like_escalation(name)
+        and not escalation
         and _looks_like_command(name)
     ):
         return PermissionDecision(DECISION_ALLOW, "commands permitted by policy")
@@ -229,16 +252,50 @@ def evaluate_permission(action: ToolAction, policy: PermissionPolicy) -> Permiss
 
 
 def _looks_like_escalation(tool_name: str) -> bool:
+    # L-02: whole underscore-separated words, not substrings.
+    lowered = tool_name.lower()
     return any(
-        marker in tool_name.lower()
+        _has_marker(lowered, marker)
         for marker in ("sudo", "pkexec", "privilege", "system_service", "kernel")
     )
 
 
+# M-07: privilege-escalation tokens inside command strings.  A token must
+# sit at a command position (start of string, or after a shell separator,
+# operator, or quote) so ordinary text that merely mentions the word
+# ("grep sudo log") is not denied.  Defense in depth only — the sandbox is
+# the real boundary, and shell tricks (aliases, encoding) are not caught
+# here.
+_ESCALATION_COMMAND_RE = re.compile(
+    r"""(?:^|[;&|(`"']|\$\(|&&|\|\|)\s*"""
+    r"""(sudo|pkexec|doas|runas|su)(?=$|[\s;&|)`"'])""",
+    re.IGNORECASE,
+)
+
+
+def _command_arguments_escalate(arguments: Mapping[str, object]) -> bool:
+    """True when a command-like tool's arguments carry an escalation token
+    (e.g. ``run_command`` with ``command="sudo ..."``).
+    """
+    for value in arguments.values():
+        if isinstance(value, str) and _ESCALATION_COMMAND_RE.search(value):
+            return True
+    return False
+
+
 def _looks_like_command(tool_name: str) -> bool:
-    """Command-like tool names (the terminal tool; review #27)."""
+    """Command-like tool names (the terminal tool; review #27).
+
+    M-07: also gates argument inspection — only command-like tools have
+    their arguments scanned for escalation tokens, so file content
+    mentioning "sudo" never trips the deny.
+    """
+    # L-02: whole underscore-separated words, not substrings.
     lowered = tool_name.lower()
-    return any(marker in lowered for marker in ("command", "shell", "terminal"))
+    return any(
+        _has_marker(lowered, marker)
+        for marker in ("command", "shell", "terminal")
+    )
 
 
 _audit_path: Path | None = None

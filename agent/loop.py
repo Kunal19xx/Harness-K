@@ -46,6 +46,7 @@ from agent.state import (
     STOP_COMPLETE,
     STOP_CONTINUE,
     STOP_STOP,
+    STOP_SUMMARIZE,
     AgentConfig,
     AgentResult,
     AgentState,
@@ -76,10 +77,11 @@ from permissions.policy import (
     scrub_secrets,
 )
 from storage.sessions import Session
-from tools.browser import default_browser_tools
 from tools.editing import default_editing_tools
 from tools.filesystem import default_filesystem_tools
-from tools.http import default_http_tools
+# P-11: tools.browser and tools.http are imported lazily inside
+# default_registry — they pull in heavy/optional dependencies and must not
+# cost import time when [tools].http / [tools].browser are off.
 from tools.protocol import ToolCall, ToolContext, ToolResult
 from tools.registry import (
     ToolRegistry,
@@ -99,6 +101,16 @@ _ACTIVE_RUNS: dict[str, asyncio.Event] = {}
 _RETRYABLE_READ_CODES = frozenset({"timeout", "io_error"})
 
 _RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
+
+#: M-03: system note appended to the final tools-disabled request when the
+#: step limit is reached.  It asks for a progress summary instead of letting
+#: the turn fail with the model mid-thought.
+_SUMMARY_NOTE = (
+    "[system note] The configured step limit has been reached.  Tools are "
+    "disabled for this final request: do not attempt any further tool "
+    "calls.  Summarize the progress made so far, the results obtained, and "
+    "what remains for the user."
+)
 
 
 @dataclass(slots=True)
@@ -149,9 +161,15 @@ def default_registry(tools_config: "ToolsConfig | None" = None) -> ToolRegistry:
     for tool in default_editing_tools():
         register_tool(registry, tool)
     if cfg.http:
+        # P-11: lazy import — only when the flag is on.
+        from tools.http import default_http_tools
+
         for tool in default_http_tools():
             register_tool(registry, tool)
     if cfg.browser:
+        # P-11: lazy import — only when the flag is on.
+        from tools.browser import default_browser_tools
+
         for tool in default_browser_tools():
             register_tool(registry, tool)
     return registry
@@ -177,7 +195,11 @@ def should_continue(state: AgentState, config: AgentConfig, response: ModelRespo
     if not response.tool_calls:
         return StopDecision(STOP_COMPLETE)
     if state.step >= config.max_steps:
-        return StopDecision(STOP_STOP, f"max_steps ({config.max_steps}) reached")
+        # M-03: the limit was reached while the model still wants tools.
+        # Rather than failing the turn (the final step could never run the
+        # tools and the model got no chance to summarize), the loop makes
+        # one last request with tools disabled and a summary note.
+        return StopDecision(STOP_SUMMARIZE, f"max_steps ({config.max_steps}) reached")
     if state.tool_calls + len(response.tool_calls) > config.max_tool_calls:
         return StopDecision(STOP_STOP, f"max_tool_calls ({config.max_tool_calls}) reached")
     return StopDecision(STOP_CONTINUE)
@@ -573,12 +595,17 @@ def _skill_contexts(
     if not skill_roots:
         return []
     names = [n for n in config.enabled_skills if n.strip()]
+    # L-04: one discovery pass per turn; the manifests are handed to the
+    # loader instead of it rediscovering per skill.
+    discovered_all = discover_skills(skill_roots)
     if not names and auto_select:
-        discovered = [m for m in discover_skills(skill_roots) if m.enabled]
+        discovered = [m for m in discovered_all if m.enabled]
         names = [m.name for m in rank_skills(user_input, discovered, limit=_AUTO_SELECT_LIMIT)]
     if not names:
         return []
-    contexts, diagnostics = load_selected_skills(names, skill_roots)
+    contexts, diagnostics = load_selected_skills(
+        names, skill_roots, manifests=discovered_all
+    )
     for diagnostic in diagnostics:
         logger.warning("skill: %s", diagnostic)
     return contexts
@@ -661,16 +688,21 @@ async def run_agent(
     tools_config: "ToolsConfig | None" = None,
     memory_store: "MemoryStore | None" = None,
     sandbox_check: "SandboxCheck | None" = None,
+    write_denylist: Sequence[str] | None = None,
+    read_roots: Sequence[Path] | None = None,
+    write_roots: Sequence[Path] | None = None,
 ) -> AgentResult:
     """Run one agent turn from user input to final assistant response.
 
     ``policy``, ``workspace``, ``sandbox_config``, ``skill_roots``,
-    ``skill_auto_select``, ``tools_config``, ``memory_store`` and
-    ``sandbox_check`` are documented extensions to the spec §6.3
-    signature (permission knobs, the authorized root, sandbox profile
-    selection, skill-root configuration, the ``[tools]`` group toggles,
-    the user-managed note store, and the application's sandbox capability
-    probe cannot be derived from :class:`AgentConfig` alone).
+    ``skill_auto_select``, ``tools_config``, ``memory_store``,
+    ``sandbox_check``, ``write_denylist``, ``read_roots`` and ``write_roots``
+    are documented extensions to the spec §6.3 signature (permission knobs,
+    the authorized root, sandbox profile selection, skill-root
+    configuration, the ``[tools]`` group toggles, the user-managed note
+    store, the application's sandbox capability probe, the H-07 write deny
+    list, and the §6 extra read/write roots cannot be derived from
+    :class:`AgentConfig` alone).
     """
     state = AgentState.start(session.id)
     _ACTIVE_RUNS[state.run_id] = cancel_event
@@ -679,7 +711,7 @@ async def run_agent(
         return await _run_turn(
             session, user_input, config, emit, cancel_event, state, policy, workspace,
             sandbox_config, skill_roots, skill_auto_select, tools_config, turn_resources,
-            memory_store, sandbox_check,
+            memory_store, sandbox_check, write_denylist, read_roots, write_roots,
         )
     finally:
         _ACTIVE_RUNS.pop(state.run_id, None)
@@ -729,13 +761,21 @@ async def _run_turn(
     turn_resources: dict | None = None,
     memory_store: "MemoryStore | None" = None,
     sandbox_check: "SandboxCheck | None" = None,
+    write_denylist: Sequence[str] | None = None,
+    read_roots: Sequence[Path] | None = None,
+    write_roots: Sequence[Path] | None = None,
 ) -> AgentResult:
     registry = default_registry(tools_config)
     if policy is None:
         policy = _policy_from_config(config, registry)
     workspace = Path(workspace) if workspace is not None else Path.cwd()
     context = ToolContext(
-        session_id=session.id, workspace=workspace, cancel_event=cancel_event
+        session_id=session.id,
+        workspace=workspace,
+        cancel_event=cancel_event,
+        # §6: extra directories for the file tools (empty by default).
+        read_roots=tuple(read_roots) if read_roots else (),
+        write_roots=tuple(write_roots) if write_roots else (),
     )
     if turn_resources is not None:
         turn_resources["context"] = context
@@ -746,7 +786,29 @@ async def _run_turn(
     allowed_profiles = ["workspace"]
     if sandbox_config is not None and getattr(sandbox_config, "network", False):
         allowed_profiles.append("workspace-network")
+    # §7: the python-family profiles stay out of the allowlist until the
+    # user explicitly enables [sandbox].python_profile.
+    if sandbox_config is not None and getattr(sandbox_config, "python_profile", False):
+        allowed_profiles.extend(["workspace-python", "workspace-gpu"])
     context.extra["allowed_profiles"] = tuple(allowed_profiles)
+    # M-07: [sandbox].default_profile decides the profile a shell uses when
+    # the model does not name one; the allowlist above is still the gate.
+    context.extra["sandbox_default_profile"] = (
+        str(getattr(sandbox_config, "default_profile", "workspace") or "workspace")
+        if sandbox_config is not None
+        else "workspace"
+    )
+    # §7 step 3: extra sandbox roots for the terminal tool, from the
+    # harness config (never model arguments).  read_roots are bound
+    # read-only; write_roots only when [sandbox].bind_write_roots is on.
+    context.extra["sandbox_ro_roots"] = tuple(read_roots) if read_roots else ()
+    context.extra["sandbox_rw_roots"] = (
+        tuple(write_roots)
+        if write_roots
+        and sandbox_config is not None
+        and getattr(sandbox_config, "bind_write_roots", False)
+        else ()
+    )
     # Review #46: [sandbox].enabled is honored — disabling the sandbox
     # disables the terminal tool (fail closed; never host execution).
     context.extra["sandbox_enabled"] = (
@@ -757,6 +819,11 @@ async def _run_turn(
     # tool's own cache remains only as a headless fallback.
     if sandbox_check is not None:
         context.extra["sandbox_check"] = sandbox_check
+    # H-07: the write deny list for the editing tools.  None means "use the
+    # built-in default" (the tools also fall back to it when the key is
+    # absent, so headless callers keep the safe default).
+    if write_denylist is not None:
+        context.extra["write_denylist"] = tuple(write_denylist)
 
     # Ensure the user message is present exactly once (the UI may have
     # appended and persisted it already).
@@ -778,6 +845,11 @@ async def _run_turn(
 
     aggregate_chars = 0
     repeat_counts: dict[str, int] = {}
+    warned_repeat_keys: set[str] = set()
+    # M-03: when the step limit is reached with tools still requested, the
+    # loop makes one final tools-disabled request for a progress summary.
+    summarize_request = False
+    summarize_warning: str | None = None
 
     while True:
         if cancel_event.is_set():
@@ -791,10 +863,11 @@ async def _run_turn(
                 error="cancelled",
             )
 
-        state.step += 1
+        if not summarize_request:
+            state.step += 1
+            if emit is not None:
+                emit(AgentStep(state.step, state.tool_calls))
         state.status = STATUS_THINKING
-        if emit is not None:
-            emit(AgentStep(state.step, state.tool_calls))
 
         model_messages = build_model_messages(
             session,
@@ -803,6 +876,13 @@ async def _run_turn(
             tool_specs_chars=tool_specs_chars,
             note_context=note_context,
         )
+        request_tools = specs
+        if summarize_request:
+            # M-03: the final request carries no tools and appends a system
+            # note asking the model to summarize progress instead of
+            # requesting more tools.
+            model_messages = [*model_messages, ChatMessage.create("system", _SUMMARY_NOTE)]
+            request_tools = None
         stream_events: list[ModelEvent] = []
         usage: dict = {}
         timings: dict = {}
@@ -812,7 +892,7 @@ async def _run_turn(
                 model_messages,
                 model=session.model or "",
                 temperature=temperature,
-                tools=specs,
+                tools=request_tools,
                 stop_event=cancel_event,
             ):
                 if emit is not None:
@@ -890,6 +970,26 @@ async def _run_turn(
             ChatMessage.create("assistant", response.content, metadata=_assistant_metadata(response))
         )
 
+        if summarize_request:
+            # M-03: the summary answer ends the turn as completed-with-
+            # warning.  Tools were disabled for this request; any tool calls
+            # the model still emitted are ignored and closed so the
+            # persisted history stays provider-valid.
+            if response.tool_calls:
+                _close_open_tool_calls(
+                    session, "step limit reached; summary request has no tools"
+                )
+            state.status = STATUS_COMPLETED
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_COMPLETED,
+                content=response.content,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+                warning=summarize_warning,
+            )
+
         decision = should_continue(state, config, response)
         if decision.action == STOP_COMPLETE:
             state.status = STATUS_COMPLETED
@@ -913,21 +1013,46 @@ async def _run_turn(
                 tool_calls=state.tool_calls,
                 error=decision.reason,
             )
+        if decision.action == STOP_SUMMARIZE:
+            # M-03: the tool calls requested at the limit are not executed;
+            # close them so the history stays coherent, then make one final
+            # tools-disabled request for a progress summary.
+            _close_open_tool_calls(session, decision.reason or "step limit reached")
+            summarize_request = True
+            summarize_warning = decision.reason or "step limit reached"
+            continue
 
         # ---- execute allowed tool calls ----
         state.status = STATUS_EXECUTING_TOOL
         calls = response.tool_calls
 
+        # M-02: the first identical-call violation hands the model a
+        # synthetic tool error ("change approach") instead of killing the
+        # turn; only repeating the call *again* after that warning fails the
+        # turn.  Legitimate repeats (e.g. reading a file after editing it)
+        # are not punished: a successful state-changing call resets the
+        # counters below.
         stop_reason = ""
+        synthetic: dict[str, ToolResult] = {}
         for call in calls:
             key = call.name + "\x00" + json.dumps(call.arguments, sort_keys=True, default=str)
             repeat_counts[key] = repeat_counts.get(key, 0) + 1
-            if repeat_counts[key] > config.max_repeated_identical_calls:
+            if repeat_counts[key] <= config.max_repeated_identical_calls:
+                continue
+            if key in warned_repeat_keys:
                 stop_reason = (
                     f"repeated identical call to {call.name} exceeds the limit "
                     f"({config.max_repeated_identical_calls})"
                 )
                 break
+            warned_repeat_keys.add(key)
+            synthetic[call.id] = _fail(
+                call,
+                f"identical call to {call.name} was repeated more than "
+                f"{config.max_repeated_identical_calls} time(s) and was NOT executed. "
+                "Change approach or vary the arguments; repeating it again ends the turn.",
+                "repeated_call",
+            )
         if stop_reason:
             _close_open_tool_calls(session, stop_reason)
             state.status = STATUS_FAILED
@@ -941,29 +1066,53 @@ async def _run_turn(
                 error=stop_reason,
             )
 
-        try:
-            results = await execute_tool_calls(
-                calls,
-                registry,
-                policy,
-                max_parallel=config.max_parallel_tools,
-                timeout_seconds=config.tool_timeout_seconds,
-                context=context,
-                emit=emit,
-                approval_timeout_seconds=config.approval_timeout_seconds,
-            )
-        except asyncio.CancelledError:
-            # Review #5/#40: cancelling mid-tool-batch — including while an
-            # approval is pending — must not leave the assistant's
-            # tool_calls unanswered in the session (providers reject that
-            # shape).  Close the group, then propagate: the UI treats a
-            # cancelled run as "stopped".
-            _close_open_tool_calls(session, "cancelled by user")
-            state.status = STATUS_CANCELLED
-            raise
-        state.tool_calls += len(calls)
+        executable = [c for c in calls if c.id not in synthetic]
+        results: list[ToolResult] = []
+        if executable:
+            try:
+                results = await execute_tool_calls(
+                    executable,
+                    registry,
+                    policy,
+                    max_parallel=config.max_parallel_tools,
+                    timeout_seconds=config.tool_timeout_seconds,
+                    context=context,
+                    emit=emit,
+                    approval_timeout_seconds=config.approval_timeout_seconds,
+                )
+            except asyncio.CancelledError:
+                # Review #5/#40: cancelling mid-tool-batch — including while an
+                # approval is pending — must not leave the assistant's
+                # tool_calls unanswered in the session (providers reject that
+                # shape).  Close the group, then propagate: the UI treats a
+                # cancelled run as "stopped".
+                _close_open_tool_calls(session, "cancelled by user")
+                state.status = STATUS_CANCELLED
+                raise
+        state.tool_calls += len(executable)
 
+        # M-02: a successful state-changing (medium/high risk) tool call
+        # proves progress — reset the identical-call counters so legitimate
+        # repeats later in the turn are not punished.
         for result in results:
+            spec = registry.spec(result.name)
+            if (
+                result.ok
+                and spec is not None
+                and _RISK_ORDER.get(spec.risk, 0) >= _RISK_ORDER["medium"]
+            ):
+                repeat_counts.clear()
+                break
+
+        # Merge synthetic and executed results back in the original call
+        # order so every tool_call has exactly one matching tool message.
+        by_id = {r.tool_call_id: r for r in results}
+        for call in calls:
+            result = synthetic.get(call.id)
+            if result is None:
+                result = by_id.get(call.id)
+            if result is None:  # pragma: no cover — defensive only
+                continue
             session.messages.append(
                 ChatMessage.create(
                     "tool",

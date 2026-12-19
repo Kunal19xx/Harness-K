@@ -60,12 +60,29 @@ class SandboxProfile:
     rlimit_nofile: int | None = 4096
     rlimit_as: int | None = DEFAULT_RLIMIT_AS_BYTES
     description: str = ""
+    # §7: fixed environment applied after the allowlist (declarative, never
+    # model-controlled): pairs of (key, value) set via ``--setenv`` after the
+    # host env was cleared.  Used for sandbox-local cache locations and
+    # thread caps so a workload cannot write caches into the workspace or
+    # saturate every core.
+    fixed_env: tuple[tuple[str, str], ...] = ()
+    # §7: may bind GPU device nodes (NVIDIA devices, /dev/dri) that exist
+    # on the host.  Discovery happens in ``build_bwrap_argv`` at call time;
+    # only the declarative permission lives here.
+    gpu_devices: bool = False
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("profile name must be non-empty")
         if not isinstance(self.env_allowlist, tuple):
             raise ValueError("env_allowlist must be a tuple")
+        if not isinstance(self.fixed_env, tuple):
+            raise ValueError("fixed_env must be a tuple of (key, value) pairs")
+        for pair in self.fixed_env:
+            if not isinstance(pair, tuple) or len(pair) != 2 or not all(
+                isinstance(part, str) for part in pair
+            ):
+                raise ValueError("fixed_env entries must be (str, str) pairs")
         if self.max_output_bytes <= 0:
             raise ValueError("max_output_bytes must be positive")
         if self.timeout_seconds <= 0:
@@ -99,6 +116,75 @@ def _workspace_network_profile() -> SandboxProfile:
     )
 
 
+# §7: thread caps for the python-family profiles.  Without them a single
+# torch command can saturate every core on the host; the cap keeps the
+# sandboxed workload polite while still using multiple threads.
+_PYTHON_THREAD_ENV: tuple[tuple[str, str], ...] = (
+    ("OMP_NUM_THREADS", "8"),
+    ("MKL_NUM_THREADS", "8"),
+    ("OPENBLAS_NUM_THREADS", "8"),
+    ("NUMEXPR_NUM_THREADS", "8"),
+)
+
+# §7: cache locations inside the sandbox's private /tmp.  HOME is
+# workspace-bound, so without these a torch/triton/matplotlib import would
+# write its caches into the workspace (or fail when the workspace is not
+# writable).  Apps create the directories themselves when missing.
+_PYTHON_CACHE_ENV: tuple[tuple[str, str], ...] = (
+    ("XDG_CACHE_HOME", "/tmp/.cache"),
+    ("TORCH_HOME", "/tmp/.cache/torch"),
+    ("TRITON_CACHE_DIR", "/tmp/.cache/triton"),
+    ("CUDA_CACHE_PATH", "/tmp/.cache/cuda"),
+    ("MPLCONFIGDIR", "/tmp/.cache/matplotlib"),
+    ("NUMBA_CACHE_DIR", "/tmp/.cache/numba"),
+)
+
+
+def _workspace_python_profile() -> SandboxProfile:
+    return SandboxProfile(
+        name="workspace-python",
+        network=False,
+        workspace_writable=True,
+        # H-06/§7: torch/CUDA reserve large virtual address ranges at
+        # import time; a 4 GiB RLIMIT_AS makes ``import torch`` fail before
+        # any real work happens.  The cap is disabled for this profile;
+        # the process/fd caps still bound fork bombs and fd leaks.
+        rlimit_as=None,
+        rlimit_nproc=4096,
+        rlimit_nofile=4096,
+        # §7: longer default wall-clock (the tool schema still caps at 300s).
+        timeout_seconds=120.0,
+        fixed_env=(*_PYTHON_CACHE_ENV, *_PYTHON_THREAD_ENV),
+        description=(
+            "Python workload sandbox: no host network, writable workspace, "
+            "no address-space cap (torch/CUDA reserve large virtual ranges), "
+            "higher process/fd caps, longer timeout, sandbox-local caches, "
+            "and bounded thread counts."
+        ),
+    )
+
+
+def _workspace_gpu_profile() -> SandboxProfile:
+    return SandboxProfile(
+        name="workspace-gpu",
+        network=False,
+        workspace_writable=True,
+        rlimit_as=None,
+        rlimit_nproc=4096,
+        rlimit_nofile=4096,
+        timeout_seconds=120.0,
+        fixed_env=(*_PYTHON_CACHE_ENV, *_PYTHON_THREAD_ENV),
+        # Device nodes (NVIDIA devices, /dev/dri) that exist on the host are
+        # bound read-write by build_bwrap_argv at call time.
+        gpu_devices=True,
+        description=(
+            "GPU workload sandbox: like workspace-python plus read-write "
+            "binds of the NVIDIA device nodes and /dev/dri that exist on "
+            "the host.  Off unless explicitly enabled by configuration."
+        ),
+    )
+
+
 def _browser_profile() -> SandboxProfile:
     return SandboxProfile(
         name="browser",
@@ -117,6 +203,8 @@ _PROFILES: dict[str, SandboxProfile] = {
     for p in (
         _workspace_profile(),
         _workspace_network_profile(),
+        _workspace_python_profile(),
+        _workspace_gpu_profile(),
         _browser_profile(),
     )
 }
@@ -142,3 +230,19 @@ def get_sandbox_profile(name: str) -> SandboxProfile:
 
 def all_profile_names() -> tuple[str, ...]:
     return tuple(sorted(_PROFILES))
+
+
+#: Profile reserved for the browser tool; never selectable for shell commands.
+_BROWSER_PROFILE_NAME = "browser"
+
+
+def model_selectable_profile_names() -> tuple[str, ...]:
+    """Profile names the terminal tool lists in its tool schema (H-04).
+
+    Every profile a shell command may run under appears in the enum —
+    including network-capable ones — so the model can request a profile
+    the harness allows via ``allowed_profiles``.  The runtime check in
+    the terminal tool remains the real gate: a profile the harness does
+    not allow is denied even when it appears in the enum.
+    """
+    return tuple(sorted(name for name in _PROFILES if name != _BROWSER_PROFILE_NAME))

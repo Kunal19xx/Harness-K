@@ -185,8 +185,14 @@ class TestValidateArguments:
         )
         assert validate_tool_arguments(spec, {"path": "src/main.py"}).ok
         assert not validate_tool_arguments(spec, {"path": "../etc/passwd"}).ok
-        assert not validate_tool_arguments(spec, {"path": "/etc/passwd"}).ok
         assert not validate_tool_arguments(spec, {"path": "a/../../b"}).ok
+        # §6.3 step 8: absolute paths pass validation now — the resolver is
+        # the containment guard — but traversal stays rejected, including
+        # inside absolute paths, and drive/UNC forms stay rejected.
+        assert validate_tool_arguments(spec, {"path": "/etc/passwd"}).ok
+        assert not validate_tool_arguments(spec, {"path": "/a/../b"}).ok
+        assert not validate_tool_arguments(spec, {"path": "C:\\Windows\\x"}).ok
+        assert not validate_tool_arguments(spec, {"path": "\\\\server\\share"}).ok
 
     def test_non_object_arguments(self, registry):
         result = validate_tool_arguments(self._spec(registry), "nope")  # type: ignore[arg-type]

@@ -11,9 +11,10 @@ tool output in later model messages.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import shutil
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
 from tools.protocol import Tool, ToolContext, ToolResult, ToolSpec
 
@@ -29,26 +30,60 @@ class WorkspacePathError(ValueError):
     """Raised when a path escapes the authorized workspace."""
 
 
-def resolve_authorized_path(root: Path, raw: str, *, must_exist: bool = False) -> Path:
-    """Resolve ``raw`` within ``root``, rejecting traversal and symlink
-    escapes.  Absolute paths must still land inside the workspace.
+def resolve_authorized_roots(
+    primary: Path, raw: str, roots: Sequence[Path], *, must_exist: bool = False
+) -> Path:
+    """Resolve ``raw`` against a primary workspace and a list of extra roots
+    (§6.3 step 5).
 
-    Note: full time-of-check/time-of-use hardening (rechecks immediately
-    before access) arrives with the sandbox work in step 3/4; this helper
-    resolves symlinks and enforces containment now.
+    Relative paths resolve against the primary workspace.  Absolute paths are
+    accepted only when the fully resolved path lands inside ``primary`` or one
+    of ``roots`` (the caller builds that list from the workspace plus the
+    configured read/write roots).  Symlinks are resolved before the
+    containment check — that resolution is the escape protection (§6.4: add
+    the real target folders as roots instead of disabling the resolution).
+    The error message lists the allowed roots and nothing else.
     """
-    root_resolved = Path(root).resolve()
+    primary_resolved = Path(primary).resolve()
+    allowed: list[Path] = [primary_resolved]
+    for root in roots:
+        resolved_root = Path(root).resolve()
+        if resolved_root not in allowed:
+            allowed.append(resolved_root)
     candidate = Path(raw)
     if candidate.is_absolute():
         target = candidate
     else:
-        target = root_resolved / candidate
+        target = primary_resolved / candidate
     resolved = target.resolve()
-    if resolved != root_resolved and root_resolved not in resolved.parents:
-        raise WorkspacePathError(f"path escapes the authorized workspace: {raw}")
+    if not any(resolved == root or root in resolved.parents for root in allowed):
+        listing = ", ".join(str(root) for root in allowed)
+        raise WorkspacePathError(
+            f"path is outside the authorized roots [{listing}]: {raw}"
+        )
     if must_exist and not resolved.exists():
         raise WorkspacePathError(f"path does not exist: {raw}")
     return resolved
+
+
+def resolve_authorized_path(root: Path, raw: str, *, must_exist: bool = False) -> Path:
+    """Resolve ``raw`` within a single ``root`` (thin wrapper, §6.3 step 5).
+
+    Kept for :mod:`sandbox.bubblewrap` and the tests; the multi-root form is
+    :func:`resolve_authorized_roots`.  Absolute paths must still land inside
+    the root.
+    """
+    return resolve_authorized_roots(root, raw, (), must_exist=must_exist)
+
+
+def read_roots_for(context: ToolContext) -> tuple[Path, ...]:
+    """§6.3 step 6: read tools see the workspace plus read and write roots."""
+    return (context.workspace, *context.read_roots, *context.write_roots)
+
+
+def write_roots_for(context: ToolContext) -> tuple[Path, ...]:
+    """§6.3 step 7: write tools see the workspace plus write roots only."""
+    return (context.workspace, *context.write_roots)
 
 
 def _error(call_id: str, name: str, message: str, code: str = "tool_error") -> ToolResult:
@@ -96,7 +131,10 @@ class ReadFileTool(Tool):
         if not path_raw:
             return _error(call_id, name, "path is required", "invalid_arguments")
         try:
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            # §6.3 step 6: read tools resolve against workspace + read/write roots.
+            resolved = resolve_authorized_roots(
+                context.workspace, path_raw, read_roots_for(context), must_exist=True
+            )
         except (WorkspacePathError, OSError) as exc:
             return _error(call_id, name, str(exc), "path_denied")
         if resolved.is_dir():
@@ -120,11 +158,25 @@ class ReadFileTool(Tool):
         except OSError as exc:
             return _error(call_id, name, f"cannot read file: {exc}", "io_error")
         truncated = len(chunk) > limit
+        bytes_read = min(len(chunk), limit)
         chunk = chunk[:limit]
         if b"\0" in chunk[:_MAX_BINARY_PROBE]:
             return _error(call_id, name, f"{path_raw} appears to be a binary file", "binary_file")
+        # M-04: the byte range [offset, offset+limit) can cut a multibyte
+        # character at either end, and strict decoding then reported a valid
+        # text file as binary.  Decode tolerantly at the boundaries: skip
+        # leading continuation bytes (the range started mid-character) and
+        # let the incremental decoder buffer an incomplete trailing sequence
+        # instead of failing the whole read.  ``bytes_read`` still reports
+        # the bytes consumed from the file, so paging continues correctly.
+        if offset > 0:
+            start = 0
+            while start < len(chunk) and (chunk[start] & 0xC0) == 0x80:
+                start += 1
+            chunk = chunk[start:]
         try:
-            text = chunk.decode("utf-8")
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            text = decoder.decode(chunk, final=not truncated)
         except UnicodeDecodeError:
             return _error(call_id, name, f"{path_raw} is not valid UTF-8 text", "binary_file")
         return ToolResult(
@@ -136,7 +188,7 @@ class ReadFileTool(Tool):
             metadata={
                 "path": path_raw,
                 "offset": offset,
-                "bytes_read": len(chunk),
+                "bytes_read": bytes_read,
                 "total_size": size,
                 "eof": not truncated,
             },
@@ -175,7 +227,10 @@ class ListDirectoryTool(Tool):
         recursive = bool(arguments.get("recursive", False))
         max_entries = int(arguments.get("max_entries", 200) or 200)
         try:
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            # §6.3 step 6: read tools resolve against workspace + read/write roots.
+            resolved = resolve_authorized_roots(
+                context.workspace, path_raw, read_roots_for(context), must_exist=True
+            )
         except (WorkspacePathError, OSError) as exc:
             return _error(call_id, name, str(exc), "path_denied")
         if not resolved.is_dir():
@@ -290,7 +345,10 @@ class SearchFilesTool(Tool):
         if not query:
             return _error(call_id, name, "query is required", "invalid_arguments")
         try:
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            # §6.3 step 6: read tools resolve against workspace + read/write roots.
+            resolved = resolve_authorized_roots(
+                context.workspace, path_raw, read_roots_for(context), must_exist=True
+            )
         except (WorkspacePathError, OSError) as exc:
             return _error(call_id, name, str(exc), "path_denied")
         if not resolved.is_dir():

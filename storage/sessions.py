@@ -41,6 +41,11 @@ class Session:
     system_prompt_id: str | None
     settings_json: str
     messages: list[ChatMessage] = field(default_factory=list)
+    # P-02 (prompt-cache hysteresis): index into ``messages`` where the
+    # previous model request's compaction window started.  A projection
+    # cursor only — never persisted, never part of the history.  Resets
+    # to 0 when the session is reloaded from the database.
+    compaction_front: int = 0
 
     @property
     def settings(self) -> dict:

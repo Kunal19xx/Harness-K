@@ -258,17 +258,48 @@ def _split_terms(query: str) -> list[str]:
     return [t for t in query.replace(",", " ").split() if t]
 
 
+# M-06: a small stopword list.  OR-ing common words ("the", "how", "do")
+# makes unrelated notes match and get injected every turn.
+_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "but", "by", "can",
+        "did", "do", "does", "for", "from", "had", "has", "have", "how",
+        "i", "if", "in", "is", "it", "its", "of", "on", "or", "should",
+        "so", "than", "that", "the", "then", "there", "these", "this",
+        "to", "was", "were", "what", "when", "where", "which", "who",
+        "why", "will", "with", "would", "you", "your",
+    }
+)
+
+#: M-06: words shorter than this carry too little signal to match on.
+_MIN_TERM_CHARS = 3
+
+
+def _salient_terms(query: str) -> list[str]:
+    """Terms worth searching for: not stopwords, at least 3 characters.
+
+    M-06: a query of only stopwords/short words yields no terms, so no
+    notes are injected rather than everything.
+    """
+    return [
+        t
+        for t in _split_terms(query)
+        if len(t) >= _MIN_TERM_CHARS and t.lower() not in _STOPWORDS
+    ]
+
+
 def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _fts_match_query(query: str) -> str:
-    """Build a safe FTS5 MATCH expression: each term is double-quoted and
-    OR-joined, so user text can never inject FTS syntax and natural
-    questions match on any salient term (bm25 then ranks by relevance).
-    Empty query → "" (no results).
+    """Build a safe FTS5 MATCH expression: each salient term is
+    double-quoted and OR-joined, so user text can never inject FTS syntax
+    and natural questions match on any salient term (bm25 then ranks by
+    relevance).  M-06: stopwords and words shorter than 3 characters are
+    dropped first; a query with no remaining term → "" (no results).
     """
-    terms = _split_terms(query)
+    terms = _salient_terms(query)
     if not terms:
         return ""
     quoted = ' OR '.join('"' + t.replace('"', '""') + '"' for t in terms[:8])

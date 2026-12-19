@@ -13,10 +13,11 @@ from pathlib import Path
 
 import pytest
 
-from sandbox.bubblewrap import SandboxCheck
+from sandbox.bubblewrap import ProcessResult, SandboxCheck
 from tools.protocol import ToolContext
 from tools.terminal import (
     RunCommandTool,
+    _format_result,
     default_terminal_tools,
     reset_sandbox_check_cache,
 )
@@ -73,13 +74,60 @@ class TestSpec:
         props = spec.parameters["properties"]
         assert "command" in spec.parameters["required"]
         assert "command" in props
-        # The model can only pick an allowed profile; env is not exposed.
+        # H-04: the enum lists every model-selectable profile (including
+        # network-capable ones the harness may allow); env is not exposed.
         assert "enum" in props["profile"]
+        assert "workspace" in props["profile"]["enum"]
+        assert "workspace-network" in props["profile"]["enum"]
+        assert "browser" not in props["profile"]["enum"]
         assert "env" not in props
 
     def test_default_terminal_tools(self):
         tools = default_terminal_tools()
         assert [t.spec().name for t in tools] == ["run_command"]
+
+
+class TestFormatResultBudget:
+    def test_stderr_tail_survives_chatty_stdout(self):
+        # M-05: a chatty stdout must not swallow the error text.  stderr
+        # gets its own budget share and its tail (where tracebacks live)
+        # is always visible.
+        proc = ProcessResult(
+            exit_code=1,
+            stdout="O" * 50_000,
+            stderr="E" * 50_000,
+            elapsed_seconds=1.0,
+        )
+        result = _format_result("cmd", "/ws", "workspace", proc, max_chars=2000)
+        content = result.content
+        assert "--- stderr ---" in content
+        stderr_section = content.split("--- stderr ---", 1)[1]
+        assert "E" * 100 in stderr_section  # the tail survives
+        assert "[... output truncated ...]" in content
+        assert len(content) <= 2000
+
+    def test_stdout_keeps_head_and_tail(self):
+        # M-05: an over-budget stdout keeps head and tail with an explicit
+        # omission marker between, instead of only the head.
+        proc = ProcessResult(
+            exit_code=0,
+            stdout="H" * 1000 + "T" * 1000,
+            stderr="",
+            elapsed_seconds=0.1,
+        )
+        result = _format_result("cmd", "/ws", "workspace", proc, max_chars=2000)
+        content = result.content
+        assert "H" * 500 in content  # head kept
+        assert "T" * 200 in content  # tail kept
+        assert "[... output truncated ...]" in content
+        assert len(content) <= 2000
+
+    def test_small_streams_pass_through_untouched(self):
+        proc = ProcessResult(exit_code=0, stdout="hello", stderr="warn", elapsed_seconds=0.1)
+        result = _format_result("cmd", "/ws", "workspace", proc, max_chars=2000)
+        assert "hello" in result.content
+        assert "warn" in result.content
+        assert "[... output truncated ...]" not in result.content
 
     def test_default_registry_includes_run_command(self):
         from agent.loop import default_registry
@@ -109,7 +157,9 @@ class TestValidationFailClosed:
 
     @pytest.mark.anyio
     async def test_disallowed_profile_denied(self, workspace):
-        # Network-capable profiles are not exposed to the model in this step.
+        # H-04: workspace-network may appear in the schema enum, but the
+        # runtime allowed_profiles gate is the real guard: with the default
+        # allowance ("workspace" only) execution must still be denied.
         result = await RunCommandTool().execute(
             {"command": "true", "profile": "workspace-network", "_call_id": "c1"},
             _ctx(workspace),
@@ -142,6 +192,147 @@ class TestValidationFailClosed:
         )
         assert not result.ok
         assert result.error_code == "cancelled"
+
+
+_UP_CHECK = SandboxCheck(
+    bwrap_available=True, probe_ok=True, bwrap_path="/usr/bin/bwrap"
+)
+
+
+class TestProfileTimeoutAndRoots:
+    """§7: profile-default timeouts and harness-provided sandbox roots.
+
+    ``supervise_process`` is faked so the argv and the effective timeout
+    can be inspected without spawning a sandbox.
+    """
+
+    @staticmethod
+    def _install_fake(monkeypatch):
+        import tools.terminal as terminal_mod
+
+        calls: list[dict] = []
+
+        async def fake_supervise(argv, timeout_seconds, output_limit_bytes,
+                                 cancel_event=None, env=None):
+            calls.append({"argv": list(argv), "timeout": timeout_seconds})
+            return ProcessResult(exit_code=0, stdout="ok\n")
+
+        monkeypatch.setattr(terminal_mod, "supervise_process", fake_supervise)
+        return calls
+
+    @pytest.mark.anyio
+    async def test_timeout_default_comes_from_profile(self, workspace, monkeypatch):
+        calls = self._install_fake(monkeypatch)
+        ctx = _ctx(workspace, sandbox_check=_UP_CHECK)
+        await RunCommandTool().execute(
+            {"command": "true", "_call_id": "c1"}, ctx
+        )
+        assert calls[0]["timeout"] == 30.0  # workspace profile default
+
+        calls2 = self._install_fake(monkeypatch)
+        ctx2 = _ctx(
+            workspace,
+            sandbox_check=_UP_CHECK,
+            allowed_profiles=("workspace-python",),
+        )
+        await RunCommandTool().execute(
+            {"command": "true", "profile": "workspace-python", "_call_id": "c2"},
+            ctx2,
+        )
+        assert calls2[0]["timeout"] == 120.0  # §7 python profile default
+
+    @pytest.mark.anyio
+    async def test_explicit_timeout_wins_over_profile_default(self, workspace, monkeypatch):
+        calls = self._install_fake(monkeypatch)
+        ctx = _ctx(workspace, sandbox_check=_UP_CHECK)
+        await RunCommandTool().execute(
+            {"command": "true", "timeout_seconds": 5, "_call_id": "c1"}, ctx
+        )
+        assert calls[0]["timeout"] == 5.0
+
+    @pytest.mark.anyio
+    async def test_default_profile_from_context_extra(self, workspace, monkeypatch):
+        # M-07: [sandbox].default_profile reaches the tool via context.extra
+        # (set by the loop from config) — the python profile's 120s default
+        # timeout proves which profile was selected.
+        calls = self._install_fake(monkeypatch)
+        ctx = _ctx(
+            workspace,
+            sandbox_check=_UP_CHECK,
+            allowed_profiles=("workspace-python",),
+            sandbox_default_profile="workspace-python",
+        )
+        result = await RunCommandTool().execute(
+            {"command": "true", "_call_id": "c1"}, ctx
+        )
+        assert result.ok
+        assert calls[0]["timeout"] == 120.0
+
+        # A made-up argument key cannot change the default; an explicit
+        # "profile" argument still wins (subject to the allowlist gate).
+        calls2 = self._install_fake(monkeypatch)
+        result2 = await RunCommandTool().execute(
+            {"command": "true", "default_profile": "workspace-gpu", "_call_id": "c2"},
+            ctx,
+        )
+        assert result2.ok
+        assert calls2[0]["timeout"] == 120.0
+
+    @pytest.mark.anyio
+    async def test_default_profile_outside_allowlist_denied(self, workspace, monkeypatch):
+        # M-07: the allowlist remains the gate — a default profile that is
+        # not allowed fails closed instead of silently falling back.
+        self._install_fake(monkeypatch)
+        ctx = _ctx(
+            workspace,
+            sandbox_check=_UP_CHECK,
+            allowed_profiles=("workspace",),
+            sandbox_default_profile="workspace-network",
+        )
+        result = await RunCommandTool().execute(
+            {"command": "true", "_call_id": "c1"}, ctx
+        )
+        assert not result.ok
+        assert result.error_code == "denied"
+
+    @pytest.mark.anyio
+    async def test_roots_from_context_extra_reach_argv(self, workspace, tmp_path, monkeypatch):
+        calls = self._install_fake(monkeypatch)
+        ro = tmp_path / "ro-root"
+        rw = tmp_path / "rw-root"
+        ro.mkdir()
+        rw.mkdir()
+        ctx = _ctx(
+            workspace,
+            sandbox_check=_UP_CHECK,
+            sandbox_ro_roots=(ro,),
+            sandbox_rw_roots=(rw,),
+        )
+        await RunCommandTool().execute(
+            {"command": "true", "_call_id": "c1"}, ctx
+        )
+        argv = calls[0]["argv"]
+        assert "--ro-bind-try" in argv
+        i = argv.index("--ro-bind-try")
+        assert argv[i + 1] == str(ro) and argv[i + 2] == str(ro)
+        j = argv.index("--bind-try")
+        assert argv[j + 1] == str(rw) and argv[j + 2] == str(rw)
+
+    @pytest.mark.anyio
+    async def test_roots_cannot_be_injected_via_arguments(self, workspace, tmp_path, monkeypatch):
+        # Model arguments have no ro/rw-root fields; anything smuggled in
+        # via a made-up argument key must not reach the argv.
+        calls = self._install_fake(monkeypatch)
+        sneaky = tmp_path / "sneaky"
+        sneaky.mkdir()
+        ctx = _ctx(workspace, sandbox_check=_UP_CHECK)
+        await RunCommandTool().execute(
+            {"command": "true", "ro_roots": [str(sneaky)], "_call_id": "c1"},
+            ctx,
+        )
+        argv = calls[0]["argv"]
+        assert "--ro-bind-try" not in argv
+        assert str(sneaky) not in argv
 
 
 @pytest.mark.skipif(not BWRAP_ON_PATH, reason="bwrap not found on PATH")

@@ -953,3 +953,111 @@ class TestExpectFingerprintToucou:
         assert not result.ok
         assert result.error_code == "state_changed"
         assert "print('hello')" in (workspace / "src" / "main.py").read_text()
+
+
+class TestWriteDenylist:
+    """H-07: git hooks/config, editor task runners, shell rc files and SSH
+    material are blocked for every write tool — planted files there run on
+    the host later."""
+
+    @pytest.mark.anyio
+    async def test_write_file_git_hook_denied(self, workspace):
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {
+                "path": ".git/hooks/post-commit",
+                "content": "#!/bin/sh\necho owned\n",
+                "create_parents": True,
+                "_call_id": "c1",
+            },
+            ctx(workspace),
+        )
+        assert not result.ok
+        assert result.error_code == "path_denied"
+        assert not (workspace / ".git" / "hooks" / "post-commit").exists()
+
+    @pytest.mark.anyio
+    async def test_write_file_nested_denied_component(self, workspace):
+        # A denied component below the workspace root is blocked too.
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {"path": "src/.vscode/tasks.json", "content": "{}", "_call_id": "c1"},
+            ctx(workspace),
+        )
+        assert not result.ok
+        assert result.error_code == "path_denied"
+        assert not (workspace / "src" / ".vscode").exists()
+
+    @pytest.mark.anyio
+    async def test_edit_file_denied(self, workspace):
+        (workspace / ".gitconfig").write_text("[user]\n\tname = x\n")
+        tool = EditFileTool()
+        result = await tool.execute(
+            {
+                "path": ".gitconfig",
+                "old_text": "[user]",
+                "new_text": "[core]",
+                "_call_id": "c1",
+            },
+            ctx(workspace),
+        )
+        assert not result.ok
+        assert result.error_code == "path_denied"
+        assert (workspace / ".gitconfig").read_text() == "[user]\n\tname = x\n"
+
+    @pytest.mark.anyio
+    async def test_apply_patch_target_denied(self, workspace):
+        (workspace / ".git").mkdir()
+        (workspace / ".git" / "config").write_text("[core]\n\tpaide = false\n")
+        tool = ApplyPatchTool()
+        patch = (
+            "--- a/.git/config\n+++ b/.git/config\n"
+            "@@ -1,2 +1,2 @@\n"
+            " [core]\n"
+            "-\tpaide = false\n"
+            "+\tpaide = true\n"
+        )
+        result = await tool.execute({"patch": patch, "_call_id": "c1"}, ctx(workspace))
+        assert not result.ok
+        assert result.error_code == "path_denied"
+        # All-or-nothing: the denied target was not written.
+        assert "paide = false" in (workspace / ".git" / "config").read_text()
+
+    @pytest.mark.anyio
+    async def test_empty_denylist_allows(self, workspace):
+        # The user explicitly relaxed the list via config: writes go through.
+        context = ctx(workspace)
+        context.extra["write_denylist"] = ()
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {
+                "path": ".git/hooks/post-commit",
+                "content": "#!/bin/sh\n",
+                "create_parents": True,
+                "_call_id": "c1",
+            },
+            context,
+        )
+        assert result.ok
+        assert (workspace / ".git" / "hooks" / "post-commit").exists()
+
+    @pytest.mark.anyio
+    async def test_malformed_denylist_falls_back_to_default(self, workspace):
+        context = ctx(workspace)
+        context.extra["write_denylist"] = "not-a-list"  # fail closed
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {"path": ".envrc", "content": "export X=1\n", "_call_id": "c1"},
+            context,
+        )
+        assert not result.ok
+        assert result.error_code == "path_denied"
+
+    @pytest.mark.anyio
+    async def test_normal_paths_unaffected(self, workspace):
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {"path": "src/main.py", "content": "print('hi')\n", "_call_id": "c1"},
+            ctx(workspace),
+        )
+        assert result.ok

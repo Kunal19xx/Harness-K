@@ -345,3 +345,86 @@ class TestLoader:
         # enabled tools.
         assert ctx.suggested_tools == ("run_command", "browse_web")
         assert not hasattr(ctx, "enabled_tools")
+
+class TestDiscoveryOncePerTurn:
+    def test_load_selected_discovers_once(self, tmp_path, monkeypatch):
+        # L-04: one discovery pass per load_selected_skills call, not one
+        # per skill.
+        import skills.loader as loader_mod
+
+        make_skill(tmp_path, "demo-a")
+        make_skill(tmp_path, "demo-b")
+        calls = {"n": 0}
+        real = loader_mod.discover_skills
+
+        def counting(roots):
+            calls["n"] += 1
+            return real(roots)
+
+        monkeypatch.setattr(loader_mod, "discover_skills", counting)
+        contexts, diagnostics = loader_mod.load_selected_skills(
+            ["demo-a", "demo-b"], [tmp_path]
+        )
+        assert [c.name for c in contexts] == ["demo-a", "demo-b"]
+        assert diagnostics == []
+        assert calls["n"] == 1
+
+    def test_explicit_manifests_skip_discovery(self, tmp_path):
+        # The loop hands over its already-discovered manifests (auto-select
+        # ranking) so the turn discovers exactly once.
+        import skills.loader as loader_mod
+
+        make_skill(tmp_path, "demo-a")
+        discovered = discover_skills([tmp_path])
+        contexts, diagnostics = loader_mod.load_selected_skills(
+            ["demo-a"], [tmp_path], manifests=discovered
+        )
+        assert [c.name for c in contexts] == ["demo-a"]
+        assert diagnostics == []
+
+
+class TestDiscoveryCache:
+    def test_cache_avoids_rereading_manifests(self, tmp_path, monkeypatch):
+        # P-12: an unchanged root tree is served from the cache without
+        # re-reading manifests; any edit invalidates the entry.
+        import skills.discovery as disc
+
+        make_skill(tmp_path)
+        calls = {"n": 0}
+        real_validate = disc.validate_skill_manifest
+
+        def counting_validate(path):
+            calls["n"] += 1
+            return real_validate(path)
+
+        monkeypatch.setattr(disc, "validate_skill_manifest", counting_validate)
+        disc.clear_discovery_cache()
+        first = disc.discover_skills([tmp_path])
+        assert calls["n"] == 1
+        second = disc.discover_skills([tmp_path])
+        assert calls["n"] == 1  # cache hit — no revalidation
+        assert [m.name for m in second] == [m.name for m in first]
+
+        # Editing the manifest changes its mtime -> fresh scan.
+        (tmp_path / "demo" / "SKILL.toml").write_text(
+            MINIMAL_TOML.replace(
+                'description = "demo skill"', 'description = "edited"'
+            )
+        )
+        third = disc.discover_skills([tmp_path])
+        assert calls["n"] == 2
+        assert third[0].description == "edited"
+
+        # Adding a skill changes the root mtime -> fresh scan.
+        make_skill(tmp_path, "second-skill")
+        fourth = disc.discover_skills([tmp_path])
+        assert {m.name for m in fourth} == {"demo", "second-skill"}
+
+    def test_cache_bounded(self, tmp_path):
+        # The cache is a performance hint and never grows without bound.
+        import skills.discovery as disc
+
+        disc.clear_discovery_cache()
+        for i in range(disc._CACHE_MAX_ENTRIES + 5):
+            disc.discover_skills([tmp_path / f"missing-{i}"])
+        assert len(disc._DISCOVERY_CACHE) <= disc._CACHE_MAX_ENTRIES

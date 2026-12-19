@@ -84,6 +84,9 @@ class AssistantMsg(Vertical):
         self.autocollapse = True
         self._tl = -1
         self._al = -1
+        # P-06: timestamp of the last markdown re-parse; streaming updates
+        # are throttled so the quadratic markdown render runs ~2/s.
+        self._last_md = 0.0
         self._folded_once = False
 
     def compose(self) -> ComposeResult:
@@ -115,7 +118,15 @@ class AssistantMsg(Vertical):
             if self.answer and self.autocollapse and not self._folded_once:
                 col.collapsed = True
                 self._folded_once = True
-        if len(self.answer) != self._al or final:
+        if final:
+            # P-06: the final render always updates the markdown.
+            self._last_md = time.time()
+            self._al = len(self.answer)
+            await self.query_one(".ans", Markdown).update(self.answer)
+        elif len(self.answer) != self._al and time.time() - self._last_md >= 0.5:
+            # P-06: throttle markdown re-parses while streaming; the raw
+            # text still updates on every tick via the meta/think line.
+            self._last_md = time.time()
             self._al = len(self.answer)
             await self.query_one(".ans", Markdown).update(self.answer)
         text = self.meta_text + (("  ⚠ " + self.err) if self.err else "")

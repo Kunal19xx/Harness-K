@@ -49,6 +49,25 @@ _READ_CHUNK = 65536
 # sandbox, so ``/lib64`` is bound explicitly when present.
 _RUNTIME_MOUNT_CANDIDATES = ("/usr", "/lib64", "/lib")
 
+# §7/H-06: a handful of /etc files Python and other runtimes need inside
+# the sandbox (the dynamic loader cache, name resolution for the sandboxed
+# uid, timezone).  /etc as a whole is never bound — only these paths, and
+# only when they exist on the host.
+_ETC_FILE_MOUNTS = (
+    "/etc/ld.so.cache",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/localtime",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+)
+
+# §7: GPU device nodes bound read-write for the workspace-gpu profile.
+# Only nodes that exist on the host are listed (discovery at argv build
+# time, never model-controlled).
+_GPU_DEVICE_GLOBS = ("nvidia*",)
+_GPU_DEVICE_EXTRA = ("/dev/dri",)
+
 
 class SandboxPathError(ValueError):
     """Raised when a path escapes the authorized workspace."""
@@ -172,12 +191,37 @@ def _with_prlimit(profile: SandboxProfile, command: Sequence[str]) -> list[str]:
     return [prlimit, *flags, "--", *command]
 
 
+def _etc_file_mounts() -> list[str]:
+    """Existing /etc runtime files/directories for the sandbox (H-06)."""
+    return [m for m in _ETC_FILE_MOUNTS if Path(m).exists()]
+
+
+def _gpu_device_mounts() -> list[str]:
+    """Existing NVIDIA device nodes and the DRI folder (§7, GPU profile).
+
+    Listed at argv build time; only paths present on the host are bound.
+    """
+    mounts: list[str] = []
+    dev = Path("/dev")
+    for pattern in _GPU_DEVICE_GLOBS:
+        for path in sorted(dev.glob(pattern)):
+            if str(path) not in mounts:
+                mounts.append(str(path))
+    for extra in _GPU_DEVICE_EXTRA:
+        if Path(extra).exists() and extra not in mounts:
+            mounts.append(extra)
+    return mounts
+
+
 def build_bwrap_argv(
     profile: SandboxProfile,
     workspace: Path,
     cwd: Path,
     command: Sequence[str],
     env: Mapping[str, str],
+    *,
+    ro_roots: Sequence[Path] = (),
+    rw_roots: Sequence[Path] = (),
 ) -> list[str]:
     """Build a Bubblewrap argument vector without invoking a shell.
 
@@ -185,8 +229,16 @@ def build_bwrap_argv(
     system runtime paths read-only, creates private temporary directories,
     binds only the authorized workspace (writable for shell profiles), sets
     the sandbox working directory, and clears the host environment before
-    applying the profile's allowlist.  Returns argv only; process
-    supervision performs execution.
+    applying the profile's allowlist (and the profile's fixed_env).  Returns
+    argv only; process supervision performs execution.
+
+    ``ro_roots``/``rw_roots`` (§7 step 3) are harness-provided extra
+    directories, never model-controlled.  Each is bound at the *same*
+    absolute path inside the sandbox (venv scripts and pyvenv.cfg contain
+    absolute paths, so remapping would break them).  ``--ro-bind-try`` /
+    ``--bind-try`` tolerate roots that do not exist yet.  Roots are bound
+    only for workspace-writable profiles; the caller decides whether write
+    roots are passed at all (``[sandbox].bind_write_roots``).
     """
     workspace = Path(workspace).resolve()
     if not workspace.is_dir():
@@ -214,8 +266,23 @@ def build_bwrap_argv(
     for mount in _system_runtime_mounts():
         argv += ["--ro-bind", mount, mount]
 
+    # H-06: /proc is required for real workloads (multiprocessing, CPU
+    # affinity, /proc/self reads); a fresh procfs over the pid namespace.
+    argv += ["--proc", "/proc"]
+
+    # H-06: a few /etc files read-only (loader cache, passwd/group,
+    # timezone, loader config).  /etc as a whole is never bound.
+    for mount in _etc_file_mounts():
+        argv += ["--ro-bind", mount, mount]
+
     # Minimal /dev and a private /tmp.
     argv += ["--dev", "/dev", "--tmpfs", "/tmp"]
+
+    # §7: GPU device nodes (workspace-gpu only), bound read-write.  Only
+    # nodes that exist on the host; discovery happens here at call time.
+    if profile.gpu_devices:
+        for dev in _gpu_device_mounts():
+            argv += ["--bind", dev, dev]
 
     # Workspace bind + working directory.
     if profile.workspace_writable:
@@ -236,8 +303,28 @@ def build_bwrap_argv(
         # Browser-style profile: no workspace access; work in private /tmp.
         argv += ["--chdir", "/tmp"]
 
+    # §7 step 3: extra roots (harness-provided, never model-provided).
+    # Same absolute path inside the sandbox; try-variants tolerate missing
+    # sources.  Only workspace-writable profiles bind extra roots at all.
+    if profile.workspace_writable:
+        for root in ro_roots:
+            root_path = Path(root)
+            if not root_path.is_absolute():
+                raise SandboxPathError(
+                    f"sandbox root must be an absolute path: {root}"
+                )
+            argv += ["--ro-bind-try", str(root_path), str(root_path)]
+        for root in rw_roots:
+            root_path = Path(root)
+            if not root_path.is_absolute():
+                raise SandboxPathError(
+                    f"sandbox write root must be an absolute path: {root}"
+                )
+            argv += ["--bind-try", str(root_path), str(root_path)]
+
     # Environment: clear the host env, then apply the allowlist and a
-    # sandbox-local HOME (never the host home).
+    # sandbox-local HOME (never the host home), then the profile's fixed
+    # env (§7: cache locations, thread caps).
     argv += ["--clearenv"]
     for key in profile.env_allowlist:
         value = env.get(key)
@@ -245,6 +332,8 @@ def build_bwrap_argv(
             argv += ["--setenv", key, value]
     home = WORKSPACE_MOUNT_POINT if profile.workspace_writable else "/tmp"
     argv += ["--setenv", "HOME", home]
+    for key, value in profile.fixed_env:
+        argv += ["--setenv", key, value]
 
     # Separator, then the command (optionally under prlimit).
     argv += ["--"]

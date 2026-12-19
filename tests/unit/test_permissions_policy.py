@@ -58,6 +58,26 @@ class TestClassify:
         assert classify_tool_action("sudo_rm", {}) == "high"
         assert classify_tool_action("install_package", {}) == "high"
 
+    def test_l02_whole_word_markers(self):
+        # L-02: markers match whole underscore-separated words, never
+        # substrings ("stat" must not match "status_report").
+        assert classify_tool_action("status_report", {}) == "high"  # unknown -> strictest
+        assert classify_tool_action("stat_file", {}) == "low"
+        assert classify_tool_action("readme_notes", {}) == "high"
+        assert classify_tool_action("delete_user_record", {}) == "medium"
+        assert classify_tool_action("kernel_panic_report", {}) == "high"
+
+    def test_l02_command_helper_whole_word(self):
+        # The command-like helper also matches whole words: a tool named
+        # "discommand" is not command-like, so ask_before_commands=False
+        # must not auto-allow it.
+        policy = _policy(
+            ask_before_commands=False,
+            known_tools=frozenset({"discommand"}),
+        )
+        decision = evaluate_permission(ToolAction("discommand", {}, "high"), policy)
+        assert decision.decision == DECISION_ASK
+
     def test_unknown_category_high(self):
         assert classify_tool_action("mystery_tool", {}) == "high"
 
@@ -99,6 +119,58 @@ class TestEvaluate:
         policy = _policy(approval_mode="auto")
         decision = evaluate_permission(ToolAction("sudo_run", {}, "high"), policy)
         assert decision.decision == DECISION_DENY
+
+    def test_escalation_in_command_string_denied(self):
+        # M-07: deny_privilege_escalation also inspects command arguments —
+        # a run_command call invoking sudo inside the command string is the
+        # realistic case the tool-name check never saw.
+        policy = _policy()
+        decision = evaluate_permission(
+            ToolAction("run_command", {"command": "sudo apt install foo"}, "high"),
+            policy,
+        )
+        assert decision.decision == DECISION_DENY
+
+    def test_escalation_after_separator_denied(self):
+        policy = _policy()
+        decision = evaluate_permission(
+            ToolAction("run_command", {"command": "echo hi; su root"}, "high"),
+            policy,
+        )
+        assert decision.decision == DECISION_DENY
+
+    def test_escalation_command_position_required(self):
+        # M-07: a token that is not at a command position (ordinary text
+        # merely mentioning the word) is not denied.
+        policy = _policy()
+        decision = evaluate_permission(
+            ToolAction("run_command", {"command": "grep sudo access.log"}, "high"),
+            policy,
+        )
+        assert decision.decision == DECISION_ASK
+
+    def test_escalation_argument_scan_only_for_command_tools(self):
+        # M-07: file content mentioning sudo must not trip the deny.
+        policy = _policy()
+        decision = evaluate_permission(
+            ToolAction(
+                "write_file",
+                {"path": "notes.md", "content": "sudo rm -rf /"},
+                "medium",
+            ),
+            policy,
+        )
+        assert decision.decision == DECISION_ASK  # medium-risk write, not denied
+
+    def test_escalation_knob_off_does_not_scan_arguments(self):
+        # M-07: with the knob off, the argument scan is disabled and auto
+        # mode behaves as it did before the wiring.
+        policy = _policy(approval_mode="auto", deny_privilege_escalation=False)
+        decision = evaluate_permission(
+            ToolAction("run_command", {"command": "sudo rm -rf /"}, "high"),
+            policy,
+        )
+        assert decision.decision == DECISION_ALLOW
 
     def test_high_risk_auto_allowed_when_not_escalation(self):
         policy = _policy(approval_mode="auto")

@@ -15,6 +15,10 @@ from pathlib import Path
 from typing import Mapping
 
 RISK_LEVELS = frozenset({"low", "medium", "high"})
+# L-05: the ``memory`` group is reserved — no tool belongs to it today.
+# User memory is prompt-injected as bounded, untrusted notes (spec §6.14)
+# rather than exposed as a tool; the group exists so future memory tools
+# have a valid classification target.
 TOOL_GROUPS = frozenset({"filesystem", "terminal", "browser", "http", "memory"})
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -82,12 +86,18 @@ class ToolContext:
     """Per-run context handed to tools.
 
     Tools receive the session id and the authorized workspace root; they
-    must resolve every path against it and honor ``cancel_event``.
+    must resolve every path against it (plus the extra ``read_roots`` /
+    ``write_roots`` of §6) and honor ``cancel_event``.
     """
 
     session_id: str
     workspace: Path
     cancel_event: asyncio.Event | None = None
+    # §6: extra directories beyond the primary workspace.  Read tools see
+    # workspace + read_roots + write_roots; write tools see workspace +
+    # write_roots only (see tools.filesystem.read_roots_for/write_roots_for).
+    read_roots: tuple[Path, ...] = ()
+    write_roots: tuple[Path, ...] = ()
     extra: dict[str, object] = field(default_factory=dict)
 
 

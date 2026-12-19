@@ -162,16 +162,22 @@ approval_timeout_seconds = 120       # how long an approval prompt waits
 
 # ── Workspace (file-tool authorization) ────────────────────────────────
 [workspace]
-default_root = "~/Agents/workspace"
-allowed_roots = ["~/Agents/workspace"]   # >= 1 root; file tools are confined here
+default_root = "~/Agents/workspace"   # primary workspace; relative paths resolve here
+# §6 extras (absolute paths, validated): read_roots are readable by the read
+# tools; write_roots are writable by the write tools (subject to write_denylist).
+#read_roots = []
+#write_roots = []
+#write_denylist = [".git", ".hg", ".svn", ".vscode", ".idea", ".envrc",
+#                  ".bashrc", ".zshrc", ".profile", ".gitconfig", ".ssh"]
 
 # ── Sandbox (shell isolation) ──────────────────────────────────────────
 [sandbox]
 enabled = true                 # master switch; false disables run_command (no host fallback)
 default_profile = "workspace"  # "workspace" | "workspace-network" | "browser"
 network = false                # true also permits the workspace-network profile
-require_bwrap = true           # true: missing bwrap is an error; false: a warning
-                               # (either way the terminal tool fails closed per call)
+# M-07: the former require_bwrap knob was removed — the terminal tool
+# fails closed per call when bwrap is missing (no host fallback), so a
+# severity-only knob did nothing.
 
 # ── Permissions ────────────────────────────────────────────────────────
 [permissions]
@@ -223,8 +229,10 @@ and synced into the agent at load time.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `default_root` | `~/Agents/workspace` | Root the file tools operate in. |
-| `allowed_roots` | `["~/Agents/workspace"]` | Authorized roots; at least one required. Paths outside are denied. |
+| `default_root` | `~/Agents/workspace` | Primary workspace; relative paths resolve here. |
+| `read_roots` | `[]` | §6: extra directories readable by the read tools. |
+| `write_roots` | `[]` | §6: extra directories writable by the write tools. |
+| `write_denylist` | H-07 default | Single path-component names that block writes anywhere. |
 
 **`[sandbox]`**
 
@@ -233,7 +241,6 @@ and synced into the agent at load time.
 | `enabled` | `true` | Master switch. `false` disables `run_command` (fail closed). |
 | `default_profile` | `workspace` | Which profile new shells use. |
 | `network` | `false` | Also permit the `workspace-network` profile. |
-| `require_bwrap` | `true` | Severity when `bwrap` is missing (error vs warning). |
 
 **`[permissions]`**
 
@@ -252,6 +259,12 @@ and synced into the agent at load time.
 | `enabled` | `true` | Enable skill discovery/composition. |
 | `roots` | data-dir `skills/`, `./skills` | Search roots; earlier entries win on name collisions. |
 | `auto_select` | `false` | Auto-pick up to 3 lexical skill matches per turn. |
+| `default_enabled` | `[]` | M-11: skill names pre-selected at startup; `/skills` toggles adjust them for the session. Unknown names are ignored with a logged diagnostic. |
+
+Starter skills ship in `./skills`: `bash-usage` (how to use `run_command`
+well), `python-venv` (project virtualenv, torch/CUDA notes) and
+`code-review`. Add your own under `~/.local/share/local-agent/skills/`
+(one folder per skill: `SKILL.toml` + the markdown it names).
 
 **`[tools]`** — per-group gates. `browser` and `http` are **off by default**.
 A disabled group's tools are not offered to the model.
@@ -327,6 +340,12 @@ once at startup; `/sandbox` reports the result. There is no host fallback: if
 | `Ctrl+K` | copy the last code block |
 | `Ctrl+N` | new chat |
 | `PageUp` / `PageDown` | scroll |
+| `y` / `n` | approve / deny a pending approval prompt (M-10) |
+
+The `y`/`n` keys work when an approval prompt is focused (it auto-focuses
+when it appears) and as a fallback while any approval is pending — but never
+while you are typing in the input box, where `y`/`n` insert characters as
+usual.
 
 ## Permissions & approvals
 
@@ -344,6 +363,15 @@ a diff preview where relevant. Approval binds to the exact displayed action
 *and* the file state at preview time — if the file changes after you approve,
 the call fails instead of writing over your new content. Every decision is
 audited to `<data_dir>/audit.log` (redacted, owner-only, rotated).
+
+**M-10 friction reducers:** the prompt auto-focuses, so `y` approves and `n`
+denies without the mouse. Write-family approvals (`write_file`, `edit_file`,
+`apply_patch`) additionally offer **"Always in <dir>"**: the resolved target
+directory is remembered **for this session only** (in memory, never
+persisted) and later writes under that exact directory skip the prompt.
+The scope is bound to the authorized write roots (workspace + `[workspace]
+write_roots`), applies only to write tools, and is cleared by `/new`,
+`/load` or deleting the open session.
 
 ## Skills
 
@@ -392,6 +420,13 @@ able to override the safety policy. An empty query retrieves nothing.
 
 Override the data directory with `LOCAL_AGENT_DATA_DIR`.
 
+The database uses versioned migrations (`SCHEMA_VERSION` in
+`storage/database.py`). Migration 3 adds `messages.tool_call_id` with an
+`ALTER TABLE`; SQLite cannot undo that automatically — to downgrade to
+schema v2, run `ALTER TABLE messages DROP COLUMN tool_call_id;`
+(SQLite ≥ 3.35) on a copy of the database. Older binaries ignore the
+extra column, so downgrading the app usually needs no database change.
+
 ## Troubleshooting
 
 | Symptom | Cause / fix |
@@ -400,8 +435,8 @@ Override the data directory with `LOCAL_AGENT_DATA_DIR`.
 | `browser_unavailable` | Playwright/Chromium not installed. `browser` is off by default anyway. |
 | `http`/`browser` tools missing | `[tools].http` / `[tools].browser` are `false`. Set them to `true`. |
 | Startup warning about a skill root | The root doesn't exist yet; skills just won't be discovered there. |
-| Warning: skill root inside workspace | Move the root outside `[workspace].allowed_roots` (skill-injection risk). |
-| Warning: `default root is not listed in allowed_roots` | Add `default_root` to `allowed_roots`. |
+| Warning: skill root inside workspace | Move the root outside the workspace roots (`default_root`, `read_roots`, `write_roots`) (skill-injection risk). |
+| Warning: root does not exist yet | Create the directory, or point the key elsewhere. |
 | Config error on launch | Fix the reported TOML/type problem; structural issues are fatal, range issues are listed together. |
 | Model connection errors | Check `[model].base_url` points at a running OpenAI-compatible server. |
 
@@ -411,6 +446,39 @@ Override the data directory with `LOCAL_AGENT_DATA_DIR`.
 .venv/bin/python main.py               # run the TUI
 .venv/bin/python -m pytest             # offline suite (no server needed)
 ```
+
+`main.py` accepts `--help`, `--version`, a positional settings path, and
+`--workspace DIR` (the flag form of `LOCAL_AGENT_WORKSPACE`; the flag wins).
+
+**CI note (L-08):** `tests/sandbox/` runs real bubblewrap commands when
+`bwrap` and the kernel namespaces are available, and skips otherwise — the
+suite stays green without sandbox support, but sandbox regressions would
+go unnoticed. Install `bubblewrap` on CI runners and allow unprivileged
+user namespaces for full coverage.
+
+### The HK launcher
+
+`scripts/HK` is a small bash launcher so the TUI opens from any directory
+(review §5). Install it once:
+
+```sh
+mkdir -p ~/.local/bin
+cp scripts/HK ~/.local/bin/HK
+chmod +x ~/.local/bin/HK
+ln -sf HK ~/.local/bin/hk        # optional lowercase alias
+```
+
+Make sure `~/.local/bin` is on your PATH (for fish:
+`fish_add_path $HOME/.local/bin`). Then, from any directory:
+
+- `HK` — open the TUI with the default workspace.
+- `HK --here` — use the current directory as the workspace (refuses `$HOME`
+  and `/`).
+- Remaining arguments pass through to `main.py` (e.g. a settings path).
+
+The launcher hardcodes the project root; edit `ROOT=` in `scripts/HK` if you
+move the checkout. If the TUI crashes and leaves the terminal in raw mode,
+type `reset`.
 
 Async tests use the installed `anyio` pytest plugin. A regular
 `pip install -e ".[dev]"` works once a package index is reachable.
@@ -432,8 +500,9 @@ it in sync.
   unwired approval handler disables the capability; it never falls back to the
   host or to silent execution.
 - **Workspace confinement** — file tools resolve paths against
-  `[workspace].allowed_roots`; traversal, symlink escape and absolute-target
-  patches are rejected. Writes are atomic (temp file + `os.replace`).
+  `[workspace].default_root` plus the §6 `read_roots`/`write_roots`; traversal,
+  symlink escape and absolute-target patches are rejected. Writes are atomic
+  (temp file + `os.replace`).
 - **SSRF-guarded network** — `http`/`browser` reach **public** destinations
   only; loopback, private, link-local (incl. cloud metadata), CGNAT,
   multicast and reserved ranges are blocked, and the destination is

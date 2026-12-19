@@ -7,6 +7,7 @@ import pytest
 
 from config_loader.loader import (
     DEFAULT_CONFIG_PATH,
+    DEFAULT_WRITE_DENYLIST,
     PROJECT_ROOT,
     load_config,
     validate_config,
@@ -25,6 +26,7 @@ def test_shipped_settings_file_loads():
     assert config.model.base_url.startswith("http")
     assert config.agent.max_steps == 20
     assert config.tools.terminal is True
+    assert config.sandbox.python_profile is False
     assert config.unknown_sections == []
     assert validate_config(config) == [] or all(
         i.severity == "warning" for i in validate_config(config)
@@ -53,6 +55,149 @@ def test_empty_file_gives_documented_defaults(tmp_path):
     assert config.permissions.approval_mode == "ask"
     assert config.tools.browser is False
     assert config.tools.http is False
+    # H-07: the write deny list ships with the built-in default.
+    assert config.workspace.write_denylist == list(DEFAULT_WRITE_DENYLIST)
+    # M-11: no skills are pre-selected by default.
+    assert config.skills.default_enabled == []
+
+
+def test_skills_default_enabled(tmp_path):
+    # M-11: [skills].default_enabled pre-selects skills at startup; the
+    # /skills toggles then adjust the in-memory list.
+    text = """
+[skills]
+default_enabled = ["bash-usage", "code-review"]
+"""
+    config = load_config(write_toml(tmp_path, text))
+    assert config.skills.default_enabled == ["bash-usage", "code-review"]
+    assert not [i for i in validate_config(config) if i.severity == "error"]
+
+    # Blank entries are config errors (malformed lists fail closed).
+    bad = """
+[skills]
+default_enabled = ["ok", "  "]
+"""
+    config = load_config(write_toml(tmp_path, bad))
+    assert any(
+        i.field == "skills.default_enabled" and i.severity == "error"
+        for i in validate_config(config)
+    )
+
+    # A bare string is not a list.
+    with pytest.raises(ConfigError):
+        load_config(
+            write_toml(tmp_path, '[skills]\ndefault_enabled = "bash-usage"\n')
+        )
+
+
+def test_write_denylist_override_and_relaxation(tmp_path):
+    # H-07: the deny list is a config key; the user can relax it and an
+    # empty list disables the check entirely.
+    text = """
+[workspace]
+write_denylist = [".git", "build"]
+"""
+    config = load_config(write_toml(tmp_path, text))
+    assert config.workspace.write_denylist == [".git", "build"]
+    assert not [i for i in validate_config(config) if i.severity == "error"]
+
+    empty = """
+[workspace]
+write_denylist = []
+"""
+    config = load_config(write_toml(tmp_path, empty))
+    assert config.workspace.write_denylist == []
+    assert not [i for i in validate_config(config) if i.severity == "error"]
+
+
+def test_extra_root_lists_defaults(tmp_path):
+    # §6: read_roots / write_roots default to empty; bind_write_roots is off.
+    # §7: the python-family profiles stay disabled by default.
+    config = load_config(write_toml(tmp_path, ""))
+    assert config.workspace.read_roots == []
+    assert config.workspace.write_roots == []
+    assert config.sandbox.bind_write_roots is False
+    assert config.sandbox.python_profile is False
+
+
+def test_python_profile_toggle(tmp_path):
+    # §7: [sandbox].python_profile is a strict boolean config key.
+    text = """
+[sandbox]
+python_profile = true
+"""
+    config = load_config(write_toml(tmp_path, text))
+    assert config.sandbox.python_profile is True
+    assert not [i for i in validate_config(config) if i.severity == "error"]
+
+    bad = """
+[sandbox]
+python_profile = 1
+"""
+    with pytest.raises(ConfigError):
+        load_config(write_toml(tmp_path, bad))
+
+
+def test_extra_roots_validation(tmp_path, monkeypatch):
+    # §6.3 step 2: a root may not be / or $HOME or contain sensitive
+    # locations; write roots may not contain skill roots nor live inside
+    # /usr, /etc, /boot, /opt (read roots may).
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    def load(text: str):
+        return load_config(write_toml(tmp_path, text))
+
+    def errored(config) -> set[str]:
+        return {i.field for i in validate_config(config) if i.severity == "error"}
+
+    # $HOME and / are rejected for both lists.
+    assert "workspace.read_roots" in errored(load(f'[workspace]\nread_roots = ["{home}"]'))
+    assert "workspace.write_roots" in errored(load(f'[workspace]\nwrite_roots = ["{home}"]'))
+    assert "workspace.read_roots" in errored(load('[workspace]\nread_roots = ["/"]'))
+
+    # A root containing ~/.ssh (or the data dir, or a skill root) is rejected.
+    assert "workspace.read_roots" in errored(load(f'[workspace]\nread_roots = ["{tmp_path}"]'))
+    assert "workspace.write_roots" in errored(
+        load(f'[workspace]\nwrite_roots = ["{tmp_path}"]\n\n[skills]\nroots = ["{skills}"]')
+    )
+
+    # Write roots inside /usr, /etc, /boot or /opt are hard errors; read
+    # roots inside /usr are fine (§7.2).
+    for guard in ("/usr/lib", "/etc", "/boot", "/opt"):
+        assert "workspace.write_roots" in errored(
+            load(f'[workspace]\nwrite_roots = ["{guard}"]')
+        ), guard
+    assert "workspace.read_roots" not in errored(load('[workspace]\nread_roots = ["/usr/lib"]'))
+
+    # A missing root is a warning, not an error.
+    missing = tmp_path / "not-there"
+    config = load(f'[workspace]\nread_roots = ["{missing}"]')
+    issues = validate_config(config)
+    assert "workspace.read_roots" not in {i.field for i in issues if i.severity == "error"}
+    assert any(
+        i.field == "workspace.read_roots" and i.severity == "warning" for i in issues
+    )
+
+    # A plain existing directory is valid for both lists.
+    data = tmp_path / "data"
+    data.mkdir()
+    config = load(f'[workspace]\nread_roots = ["{data}"]\nwrite_roots = ["{data}"]')
+    assert not [i for i in validate_config(config) if i.severity == "error"]
+
+
+def test_write_denylist_rejects_path_like_entries(tmp_path):
+    # H-07: entries are single path-component names, not paths.
+    text = """
+[workspace]
+write_denylist = ["a/b", "..", ""]
+"""
+    issues = validate_config(load_config(write_toml(tmp_path, text)))
+    errored = {i.field for i in issues if i.severity == "error"}
+    assert "workspace.write_denylist" in errored
 
 
 def test_toml_overrides(tmp_path):
@@ -112,10 +257,12 @@ def test_int_not_accepted_as_bool(tmp_path):
 
 
 def test_path_expansion(tmp_path):
-    text = '[workspace]\ndefault_root = "~/Agents/wk"\nallowed_roots = ["relroot"]\n'
+    # M-07: allowed_roots is gone; relative §6 roots still resolve against
+    # the project root.
+    text = '[workspace]\ndefault_root = "~/Agents/wk"\nread_roots = ["relroot"]\n'
     config = load_config(write_toml(tmp_path, text))
     assert config.workspace.default_root == Path.home() / "Agents" / "wk"
-    assert config.workspace.allowed_roots == [PROJECT_ROOT / "relroot"]
+    assert config.workspace.read_roots == [PROJECT_ROOT / "relroot"]
 
 
 def test_unknown_section_reported(tmp_path):
@@ -145,9 +292,6 @@ max_parallel_tools = 0
 
 [permissions]
 approval_mode = "weird"
-
-[workspace]
-allowed_roots = []
 """
     issues = validate_config(load_config(write_toml(tmp_path, text)))
     errored = {i.field for i in issues if i.severity == "error"}
@@ -157,7 +301,6 @@ allowed_roots = []
         "agent.max_steps",
         "agent.max_parallel_tools",
         "permissions.approval_mode",
-        "workspace.allowed_roots",
     } <= errored
 
 
@@ -169,7 +312,6 @@ def test_skill_root_inside_workspace_warns(tmp_path):
     text = f"""
 [workspace]
 default_root = "{ws}"
-allowed_roots = ["{ws}"]
 
 [skills]
 enabled = true
@@ -187,7 +329,6 @@ def test_skill_root_outside_workspace_not_flagged(tmp_path):
     text = f"""
 [workspace]
 default_root = "{ws}"
-allowed_roots = ["{ws}"]
 
 [skills]
 enabled = true
@@ -212,6 +353,30 @@ enabled = false
     issues = validate_config(load_config(write_toml(tmp_path, text)))
     assert any(
         i.field == "tools.terminal" and i.severity == "warning" for i in issues
+    )
+
+
+def test_default_profile_allowlist_warnings(tmp_path):
+    # M-07: a default profile that can never pass the runtime allowlist is
+    # warned about instead of silently denying every run_command.
+    def warnings_for(sandbox_toml: str):
+        config = load_config(write_toml(tmp_path, f"[sandbox]\n{sandbox_toml}"))
+        return [
+            i for i in validate_config(config)
+            if i.field == "sandbox.default_profile" and i.severity == "warning"
+        ]
+
+    assert warnings_for('default_profile = "workspace-network"\n')
+    assert warnings_for('default_profile = "workspace-python"\n')
+    assert warnings_for('default_profile = "workspace-gpu"\n')
+    assert warnings_for('default_profile = "browser"\n')
+    # Consistent combinations produce no warning.
+    assert not warnings_for('default_profile = "workspace"\n')
+    assert not warnings_for(
+        'default_profile = "workspace-network"\nnetwork = true\n'
+    )
+    assert not warnings_for(
+        'default_profile = "workspace-python"\npython_profile = true\n'
     )
 
 

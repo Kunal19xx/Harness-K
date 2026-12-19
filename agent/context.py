@@ -7,6 +7,7 @@ tool results, and without mutating the session.
 """
 from __future__ import annotations
 
+import json
 from typing import Sequence
 
 from agent.prompts import NoteContext, SkillContext
@@ -20,19 +21,37 @@ from tools.protocol import ToolResult
 MIN_RECENT_MESSAGES = 8
 
 
-def estimate_message_tokens(messages: Sequence[ChatMessage]) -> int:
-    """Rough token estimate (chars/4 plus per-message overhead), matching
-    the UI's context estimate.
-    """
-    total = 0
-    for m in messages:
-        total += len(m.content) // 4 + 4
-    return total
-
-
 def _estimate_text_tokens(text: str) -> int:
     """Same chars/4 + overhead estimate for a single text blob."""
     return len(text) // 4 + 4
+
+
+def _estimate_message_tokens(message: ChatMessage) -> int:
+    """Estimate for one message: content plus serialized tool calls.
+
+    M-01: an assistant message carrying tool calls often has empty
+    ``content``, but its ``metadata["tool_calls"]`` (names + JSON arguments)
+    is sent to the model in full.  Counting only ``content``
+    under-estimated the budget, so real prompts could exceed the configured
+    limit.  This helper is the single source of the formula; both
+    :func:`estimate_message_tokens` and :func:`compact_history` call it.
+    """
+    total = _estimate_text_tokens(message.content)
+    calls = message.metadata.get("tool_calls") if message.metadata else None
+    if calls:
+        try:
+            serialized = json.dumps(calls, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            serialized = str(calls)
+        total += _estimate_text_tokens(serialized)
+    return total
+
+
+def estimate_message_tokens(messages: Sequence[ChatMessage]) -> int:
+    """Rough token estimate (chars/4 plus per-message overhead, including
+    serialized tool-call arguments), matching the UI's context estimate.
+    """
+    return sum(_estimate_message_tokens(m) for m in messages)
 
 
 #: Template of the compaction marker message; its estimate is reserved
@@ -131,6 +150,41 @@ def _has_tool_calls(message: ChatMessage) -> bool:
     return bool(calls)
 
 
+def _drop_groups_from_front(
+    messages: Sequence[ChatMessage],
+    estimates: list[int],
+    total: int,
+    stop_at: int,
+    target: int,
+) -> int:
+    """Drop whole groups from the front until the remainder fits ``target``.
+
+    A group is either one plain message or an assistant tool-call message
+    plus its contiguous run of tool results.  Dropping stops at ``stop_at``
+    even if the budget is still exceeded (a bounded window beats an
+    unbounded prompt).  Returns the new front index.
+    """
+    n = len(messages)
+    kept_from = 0
+    used = total
+    while kept_from < stop_at and used > target:
+        msg = messages[kept_from]
+        if msg.role == "tool":
+            # Stray tool result whose assistant was already dropped: it
+            # is orphaned, so drop it too.
+            used -= estimates[kept_from]
+            kept_from += 1
+            continue
+        end = kept_from + 1
+        if msg.role == "assistant" and _has_tool_calls(msg):
+            while end < n and messages[end].role == "tool":
+                end += 1
+        group_size = sum(estimates[kept_from:end])
+        used -= group_size
+        kept_from = end
+    return kept_from
+
+
 def compact_history(
     messages: Sequence[ChatMessage],
     budget_tokens: int,
@@ -152,35 +206,59 @@ def compact_history(
     n = len(messages)
     if n == 0:
         return [], 0
-    estimates = [len(m.content) // 4 + 4 for m in messages]
+    estimates = [_estimate_message_tokens(m) for m in messages]
     total = sum(estimates)
     if total <= budget_tokens:
         return list(messages), 0
-
-    # Walk from the front, dropping groups while over budget.  A group is
-    # either one plain message or an assistant tool-call message plus its
-    # contiguous run of tool results.  Dropping stops at the trailing
-    # recent window even if the budget is still exceeded (a bounded window
-    # beats an unbounded prompt).
-    kept_from = 0
-    used = total
     stop_at = n - min(min_recent, n)
-    while kept_from < stop_at and used > budget_tokens:
-        msg = messages[kept_from]
-        if msg.role == "tool":
-            # Stray tool result whose assistant was already dropped: it
-            # is orphaned, so drop it too.
-            used -= estimates[kept_from]
-            kept_from += 1
-            continue
-        end = kept_from + 1
-        if msg.role == "assistant" and _has_tool_calls(msg):
-            while end < n and messages[end].role == "tool":
-                end += 1
-        group_size = sum(estimates[kept_from:end])
-        used -= group_size
-        kept_from = end
+    kept_from = _drop_groups_from_front(messages, estimates, total, stop_at, budget_tokens)
     return list(messages[kept_from:]), kept_from
+
+
+#: P-02 hysteresis target: when compaction triggers, trim down to this
+#: fraction of the history budget in one go, so the window front stays put
+#: for many turns instead of sliding one group per new message (a sliding
+#: front changes the request prefix every turn and defeats the local
+#: server's KV-cache reuse).
+_HYSTERESIS_FRACTION = 0.7
+
+
+def _compact_sticky(
+    messages: Sequence[ChatMessage],
+    budget_tokens: int,
+    front: int,
+    min_recent: int = MIN_RECENT_MESSAGES,
+) -> tuple[list[ChatMessage], int, int]:
+    """Anchored-front compaction with hysteresis (P-02).
+
+    ``front`` is the index into ``messages`` where the previous request's
+    window started (``Session.compaction_front``).  If the window from that
+    front still fits the budget, keep it: the new request's prefix then
+    *extends* the previous one instead of sliding.  When it no longer
+    fits, drop whole groups once, down to ~70% of the budget, so the front
+    stays put for many turns before moving again.
+
+    Returns ``(kept, omitted_count, new_front)``.
+    """
+    n = len(messages)
+    if n == 0:
+        return [], 0, 0
+    if budget_tokens <= 0:
+        return list(messages), 0, 0
+    estimates = [_estimate_message_tokens(m) for m in messages]
+    total = sum(estimates)
+    if total <= budget_tokens:
+        # Nothing to compact: the whole history is the window.
+        return list(messages), 0, 0
+    stop_at = n - min(min_recent, n)
+    front = max(0, min(front, stop_at))
+    used_from_front = total - sum(estimates[:front])
+    if used_from_front <= budget_tokens:
+        # Hysteresis: the anchored window still fits — keep it.
+        return list(messages[front:]), front, front
+    target = int(budget_tokens * _HYSTERESIS_FRACTION)
+    new_front = _drop_groups_from_front(messages, estimates, total, stop_at, target)
+    return list(messages[new_front:]), new_front, new_front
 
 
 def build_model_messages(
@@ -213,6 +291,15 @@ def build_model_messages(
     budget.  When the fixed overhead alone exceeds the budget, the
     bounded recent window is kept (a bounded window beats an unbounded
     prompt).  A summarize-then-drop step remains a follow-up.
+
+    P-01: the notes message is appended *after* the history (it changes
+    every turn), keeping the system + history prefix identical across
+    turns so the local server can reuse its KV cache.
+
+    P-02: compaction uses an anchored front with hysteresis (see
+    :func:`_compact_sticky`); the front is remembered on the session
+    (``compaction_front``, a projection cursor — never persisted, never
+    part of the message history).
     """
     del skill_context, tool_results
     messages: list[ChatMessage] = []
@@ -223,9 +310,9 @@ def build_model_messages(
     # Review #24: retrieved notes ride along as a separate delimited
     # user-role message (untrusted context, never system policy).  Their
     # tokens are reserved from the budget; the session is never mutated.
+    # P-01: appended after the history, not before it.
     notes_msg = _build_notes_message(note_context)
     if notes_msg is not None:
-        messages.append(notes_msg)
         reserved += _estimate_text_tokens(notes_msg.content)
     if tool_specs_chars > 0:
         reserved += tool_specs_chars // 4 + 4
@@ -238,7 +325,11 @@ def build_model_messages(
             kept = history[-MIN_RECENT_MESSAGES:]
             omitted = len(history) - len(kept)
         else:
-            kept, omitted = compact_history(history, history_budget)
+            front = getattr(session, "compaction_front", 0)
+            kept, omitted, new_front = _compact_sticky(
+                history, history_budget, front
+            )
+            session.compaction_front = new_front
         if omitted:
             messages.append(
                 ChatMessage.create(
@@ -248,4 +339,6 @@ def build_model_messages(
             )
         history = kept
     messages.extend(_project_message(m) for m in history)
+    if notes_msg is not None:
+        messages.append(notes_msg)
     return messages

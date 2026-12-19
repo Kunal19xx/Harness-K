@@ -15,6 +15,7 @@ from sandbox.profiles import (
     WORKSPACE_MOUNT_POINT,
     all_profile_names,
     get_sandbox_profile,
+    model_selectable_profile_names,
 )
 
 
@@ -37,6 +38,45 @@ class TestProfileLookup:
         assert p.workspace_writable is False
         assert p.network is True
 
+    def test_workspace_python_profile(self):
+        # §7: torch/CUDA workloads need no RLIMIT_AS, higher nproc/fd caps,
+        # a longer default timeout, and sandbox-local caches.
+        p = get_sandbox_profile("workspace-python")
+        assert p.network is False
+        assert p.workspace_writable is True
+        assert p.rlimit_as is None  # H-06: the 4 GiB cap breaks import torch
+        assert p.rlimit_nproc is not None and p.rlimit_nproc >= 4096
+        assert p.rlimit_nofile is not None and p.rlimit_nofile >= 4096
+        assert p.timeout_seconds == 120.0
+        assert p.gpu_devices is False
+        keys = {k for k, _ in p.fixed_env}
+        assert "XDG_CACHE_HOME" in keys
+        assert "TORCH_HOME" in keys
+        assert "TRITON_CACHE_DIR" in keys
+        assert "OMP_NUM_THREADS" in keys
+        assert "MKL_NUM_THREADS" in keys
+        # Cache locations live inside the sandbox-private /tmp.
+        for k, v in p.fixed_env:
+            if k in ("XDG_CACHE_HOME", "TORCH_HOME", "TRITON_CACHE_DIR", "CUDA_CACHE_PATH"):
+                assert v.startswith("/tmp/"), (k, v)
+
+    def test_workspace_gpu_profile_is_python_plus_devices(self):
+        # §7: workspace-gpu mirrors workspace-python and adds device binds.
+        py = get_sandbox_profile("workspace-python")
+        gpu = get_sandbox_profile("workspace-gpu")
+        assert gpu.gpu_devices is True
+        assert gpu.rlimit_as == py.rlimit_as is None
+        assert gpu.timeout_seconds == py.timeout_seconds
+        assert dict(gpu.fixed_env) == dict(py.fixed_env)
+
+    def test_fixed_env_rejects_bad_construction(self):
+        from sandbox.profiles import SandboxProfile
+
+        with pytest.raises(ValueError):
+            SandboxProfile(name="bad-env", fixed_env="X=1")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            SandboxProfile(name="bad-env", fixed_env=(("A",),))  # type: ignore[arg-type]
+
     def test_unknown_profile_fails_closed(self):
         with pytest.raises(ValueError):
             get_sandbox_profile("does-not-exist")
@@ -48,6 +88,20 @@ class TestProfileLookup:
     def test_valid_names_match_registry(self):
         assert VALID_PROFILE_NAMES == frozenset(all_profile_names())
         assert "workspace" in VALID_PROFILE_NAMES
+
+    def test_model_selectable_names_exclude_browser(self):
+        # H-04: the terminal tool schema lists every shell-selectable
+        # profile (including network-capable ones); the browser profile is
+        # reserved for the browser tool and must not appear.
+        names = model_selectable_profile_names()
+        assert "workspace" in names
+        assert "workspace-network" in names
+        # §7: the python-family profiles are model-selectable in the schema;
+        # the runtime allowlist ([sandbox].python_profile) is the real gate.
+        assert "workspace-python" in names
+        assert "workspace-gpu" in names
+        assert "browser" not in names
+        assert set(names) <= VALID_PROFILE_NAMES
 
 
 class TestProfileSafety:

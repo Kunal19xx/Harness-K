@@ -116,12 +116,14 @@ class TestShouldContinue:
         assert decision.action == "complete"
 
     def test_max_steps(self):
+        # M-03: at the step limit the loop does not fail — it makes one
+        # final tools-disabled summary request (STOP_SUMMARIZE).
         state = AgentState.start("r")
         state.step = 3
         response = ModelResponse()
         response.tool_calls = [ToolCall("c", "read_file")]
         decision = should_continue(state, make_config(max_steps=3), response)
-        assert decision.action == "stop"
+        assert decision.action == "summarize"
         assert "max_steps" in decision.reason
 
     def test_max_tool_calls(self):
@@ -191,6 +193,123 @@ class TestRunAgent:
         assert [s.step for s in steps] == [1, 2]
 
     @pytest.mark.anyio
+    async def test_extra_roots_reach_the_tool_context(self, monkeypatch, workspace, tmp_path):
+        # §6: run_agent passes the configured read/write roots through to
+        # the ToolContext, so an absolute path inside a read root works.
+        extra = tmp_path / "extra"
+        extra.mkdir()
+        (extra / "data.py").write_text("DATA = 42\n")
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": str(extra / "data.py")}),
+                content_events("read the extra root"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "look",
+            make_config(),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            read_roots=[extra],
+        )
+        assert result.status == "completed"
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is True
+        assert "DATA = 42" in tool_msg.content
+
+    @pytest.mark.anyio
+    async def test_absolute_path_outside_roots_denied(self, monkeypatch, workspace):
+        # §6: without the root configured, an absolute path is denied by the
+        # resolver (the argument validator no longer rejects leading slashes).
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": "/etc/passwd"}),
+                content_events("denied"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "look",
+            make_config(),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is False
+        assert tool_msg.metadata["error_code"] == "path_denied"
+
+    @pytest.mark.anyio
+    async def test_python_profile_gated_by_config(self, monkeypatch, workspace):
+        # §7: workspace-python is only allowed when [sandbox].python_profile
+        # is on.  A down sandbox check keeps the test from spawning bwrap.
+        from config_loader.loader import SandboxConfig
+        from sandbox.bubblewrap import SandboxCheck
+
+        down = SandboxCheck(bwrap_available=False, probe_ok=False, notes=("test",))
+
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events(
+                    "run_command",
+                    {"command": "true", "profile": "workspace-python"},
+                ),
+                content_events("ok"),
+            ],
+        )
+        session = make_session()
+        await run_agent(
+            session,
+            "run",
+            make_config(approval_mode="auto", enabled_tools=["run_command"]),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            sandbox_config=SandboxConfig(python_profile=False),
+            sandbox_check=down,
+        )
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is False
+        # The profile gate fires before any sandbox capability check.
+        assert "not allowed" in tool_msg.content
+
+        # With the flag on, the profile passes the gate; the down-sandbox
+        # check then fails closed (proving the gate, without spawning bwrap).
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events(
+                    "run_command",
+                    {"command": "true", "profile": "workspace-python"},
+                    call_id="c2",
+                ),
+                content_events("ok"),
+            ],
+        )
+        session2 = make_session()
+        await run_agent(
+            session2,
+            "run",
+            make_config(approval_mode="auto", enabled_tools=["run_command"]),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            sandbox_config=SandboxConfig(python_profile=True),
+            sandbox_check=down,
+        )
+        tool_msg2 = next(m for m in session2.messages if m.role == "tool")
+        assert tool_msg2.metadata["ok"] is False
+        assert tool_msg2.metadata["error_code"] == "sandbox_unavailable"
+
+    @pytest.mark.anyio
     async def test_unknown_tool_not_executed(self, monkeypatch, workspace):
         install_fake_stream(
             monkeypatch,
@@ -238,8 +357,15 @@ class TestRunAgent:
 
     @pytest.mark.anyio
     async def test_max_steps_limit(self, monkeypatch, workspace):
+        # M-03: hitting the step limit while the model still wants tools
+        # completes the turn with a warning after one final tools-disabled
+        # summary request — instead of failing it.
         install_fake_stream(
-            monkeypatch, [tool_call_events("read_file", {"path": "README.md"})]
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": "README.md"}),
+                content_events("summary of progress"),
+            ],
         )
         session = make_session()
         result = await run_agent(
@@ -250,9 +376,58 @@ class TestRunAgent:
             asyncio.Event(),
             workspace=workspace,
         )
-        assert result.status == "failed"
-        assert "max_steps" in (result.error or "")
+        assert result.status == "completed"
+        assert "max_steps" in (result.warning or "")
+        assert result.error is None
+        assert result.content == "summary of progress"
         assert result.tool_calls == 0  # never got to execute
+
+    @pytest.mark.anyio
+    async def test_step_limit_triggers_tools_disabled_summary_request(
+        self, monkeypatch, workspace
+    ):
+        # M-03: the final request carries no tools and appends the summary
+        # system note to the end of the model messages.
+        seen: list[dict] = []
+        calls = {"n": 0}
+
+        async def fake(
+            messages,
+            model="",
+            tools=None,
+            temperature=None,
+            max_tokens=None,
+            stop_event=None,
+        ):
+            calls["n"] += 1
+            seen.append({"tools": tools, "messages": list(messages)})
+            events = (
+                tool_call_events("read_file", {"path": "README.md"})
+                if calls["n"] == 1
+                else content_events("progress summary")
+            )
+            for ev in events:
+                yield ev
+
+        monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(max_steps=1),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        assert result.content == "progress summary"
+        assert "max_steps" in (result.warning or "")
+        assert len(seen) == 2
+        assert seen[0]["tools"] is not None
+        assert seen[1]["tools"] is None  # tools disabled for the summary
+        last_msg = seen[1]["messages"][-1]
+        assert last_msg.role == "system"
+        assert "step limit has been reached" in last_msg.content
 
     @pytest.mark.anyio
     async def test_repeated_identical_calls_stop(self, monkeypatch, workspace):
@@ -270,7 +445,83 @@ class TestRunAgent:
         )
         assert result.status == "failed"
         assert "repeated identical call" in (result.error or "")
-        assert result.tool_calls == 2  # two allowed, third refused
+        assert result.tool_calls == 2  # two executed; M-02: the third gets a
+        # synthetic error, the fourth (identical again) fails the turn
+
+    @pytest.mark.anyio
+    async def test_first_identical_repeat_returns_synthetic_error(self, monkeypatch, workspace):
+        # M-02: the first identical-call violation hands the model a
+        # synthetic tool error instead of killing the turn; the model can
+        # then change approach and answer.
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": "README.md"}),
+                tool_call_events("read_file", {"path": "README.md"}),
+                tool_call_events("read_file", {"path": "README.md"}),
+                content_events("changed approach"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(max_steps=10, max_repeated_identical_calls=2),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        assert result.content == "changed approach"
+        assert result.tool_calls == 2  # only the first two executed
+        synthetic = [
+            m
+            for m in session.messages
+            if m.role == "tool" and "was NOT executed" in m.content
+        ]
+        assert len(synthetic) == 1
+        assert synthetic[0].metadata["ok"] is False
+        assert synthetic[0].metadata["error_code"] == "repeated_call"
+
+    @pytest.mark.anyio
+    async def test_successful_write_resets_repeat_counters(self, monkeypatch, workspace):
+        # M-02: reading the same file before and after editing it is a
+        # legitimate repeat — a successful state-changing (medium/high
+        # risk) call resets the identical-call counters.
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": "README.md"}, call_id="r1"),
+                tool_call_events("read_file", {"path": "README.md"}, call_id="r2"),
+                tool_call_events(
+                    "write_file", {"path": "note.txt", "content": "hi"}, call_id="w1"
+                ),
+                tool_call_events("read_file", {"path": "README.md"}, call_id="r3"),
+                tool_call_events("read_file", {"path": "README.md"}, call_id="r4"),
+                content_events("done"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(
+                max_steps=10,
+                max_repeated_identical_calls=2,
+                approval_mode="auto",
+                enabled_tools=["read_file", "list_directory", "search_files", "write_file"],
+            ),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        assert result.content == "done"
+        assert result.tool_calls == 5  # r1, r2, w1, r3, r4 — none synthetic
+        assert not any(
+            m.role == "tool" and "was NOT executed" in m.content
+            for m in session.messages
+        )
 
     @pytest.mark.anyio
     async def test_aggregate_limit_reports_concrete_numbers(self, monkeypatch, workspace):
@@ -301,7 +552,10 @@ class TestRunAgent:
         """
         install_fake_stream(
             monkeypatch,
-            [tool_call_events("read_file", {"path": "README.md"}, call_id="c-orphan")],
+            [
+                tool_call_events("read_file", {"path": "README.md"}, call_id="c-orphan"),
+                content_events("summary"),
+            ],
         )
         session = make_session()
         result = await run_agent(
@@ -312,11 +566,17 @@ class TestRunAgent:
             asyncio.Event(),
             workspace=workspace,
         )
-        assert result.status == "failed"
+        # M-03: the turn now completes (with warning) after closing the
+        # orphan group and one summary request.
+        assert result.status == "completed"
         assert result.tool_calls == 0  # the call never executed
-        last = session.messages[-1]
-        assert last.role == "tool"
-        assert last.tool_call_id == "c-orphan"
+        synthetic = [
+            m
+            for m in session.messages
+            if m.role == "tool" and m.tool_call_id == "c-orphan"
+        ]
+        assert len(synthetic) == 1
+        last = synthetic[0]
         assert last.metadata.get("synthetic") is True
         assert last.metadata.get("ok") is False
         # History is provider-coherent: every assistant tool_call is answered.
@@ -1362,6 +1622,33 @@ class TestStep6Network:
         names = {t.name for t in (recorded["tools"] or [])}
         assert "http_request" not in names
         assert not names.intersection(self.BROWSER_TOOLS)
+
+    def test_p11_browser_http_imported_lazily(self):
+        # P-11: agent.loop must not import the browser/http tool modules at
+        # module level — they are only loaded when default_registry sees
+        # the flag on.  Checked in a fresh interpreter because other tests
+        # may have imported them already.
+        import subprocess
+        import sys
+
+        code = (
+            "import sys\n"
+            "import agent.loop\n"
+            "agent.loop.default_registry()\n"
+            "assert 'tools.browser' not in sys.modules, 'browser imported eagerly'\n"
+            "assert 'tools.http' not in sys.modules, 'http imported eagerly'\n"
+            "from config_loader.loader import ToolsConfig\n"
+            "reg = agent.loop.default_registry(ToolsConfig(http=True, browser=True))\n"
+            "assert 'tools.browser' in sys.modules\n"
+            "assert 'tools.http' in sys.modules\n"
+            "assert reg is not None\n"
+            "print('lazy-imports-ok')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "lazy-imports-ok" in proc.stdout
 
     @pytest.mark.anyio
     async def test_http_tool_exposed_when_enabled(self, monkeypatch, workspace):

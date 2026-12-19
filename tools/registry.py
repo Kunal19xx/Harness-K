@@ -183,7 +183,7 @@ def _validate_value(key: str, value: object, prop: Mapping[str, object], errors:
         if "maxLength" in prop and len(value) > prop["maxLength"]:
             errors.append(f"{key}: longer than maxLength {prop['maxLength']}")
         if prop.get("format") == "path" and _path_unsafe(value):
-            errors.append(f"{key}: unsafe path (absolute paths or traversal are not allowed)")
+            errors.append(f"{key}: unsafe path (traversal or drive/UNC forms are not allowed)")
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in prop and value < prop["minimum"]:
@@ -217,14 +217,26 @@ def _validate_value(key: str, value: object, prop: Mapping[str, object], errors:
 
 
 def _path_unsafe(value: str) -> bool:
-    """True for absolute paths, traversal segments, or drive/UNC forms."""
+    """True for traversal segments or drive/UNC forms.
+
+    §6.3 step 8: a leading slash is no longer rejected — absolute paths are
+    legitimate for extra roots, and the resolver (:func:
+    ``tools.filesystem.resolve_authorized_roots``) is the containment guard.
+    Traversal and drive/UNC forms stay rejected here.
+    """
     if not value:
         return False
-    if value.startswith(("/", "\\")) or ":" in value.split("/", 1)[0]:
-        return True
     from pathlib import PurePosixPath, PureWindowsPath
 
     for part in PurePosixPath(value).parts:
         if part == "..":
             return True
-    return PureWindowsPath(value).drive != ""
+    if PureWindowsPath(value).drive != "":
+        return True
+    # UNC form: \\server\share (two leading backslashes).
+    if value.startswith("\\\\"):
+        return True
+    # A colon in the first segment is a drive-like marker (C:...).  Split on
+    # both separators so \\?\C:\... style forms are caught too.
+    first = value.replace("\\", "/", 1).split("/", 1)[0]
+    return ":" in first

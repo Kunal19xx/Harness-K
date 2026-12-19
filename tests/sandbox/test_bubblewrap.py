@@ -193,10 +193,16 @@ class TestBuildBwrapArgv:
         assert profile.rlimit_as == DEFAULT_RLIMIT_AS_BYTES
         assert profile.rlimit_as > 0
 
-    def test_all_profiles_declare_memory_limit(self):
+    def test_all_profiles_declare_memory_limit_except_python_family(self):
+        # H-06/§7: torch/CUDA reserve large virtual ranges at import time,
+        # so the python-family profiles disable RLIMIT_AS.  Every other
+        # profile keeps the RAM-first cap.
         for name in all_profile_names():
             profile = get_sandbox_profile(name)
-            assert profile.rlimit_as is not None and profile.rlimit_as > 0
+            if name in ("workspace-python", "workspace-gpu"):
+                assert profile.rlimit_as is None
+            else:
+                assert profile.rlimit_as is not None and profile.rlimit_as > 0
 
     def test_memory_limit_is_passed_to_prlimit(self, workspace):
         profile = get_sandbox_profile("workspace")
@@ -221,6 +227,149 @@ class TestBuildBwrapArgv:
     def test_nonpositive_memory_limit_rejected(self):
         with pytest.raises(ValueError):
             SandboxProfile(name="bad-mem", rlimit_as=0)
+
+    # -- H-06: /proc and selective /etc ------------------------------------
+
+    def test_proc_is_mounted(self, workspace):
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        assert "--proc" in argv
+        assert "/proc" in argv
+
+    def test_etc_files_bound_read_only(self, workspace):
+        # H-06: a few /etc files are bound read-only; /etc as a whole is
+        # never bound.
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        pairs = list(zip(argv, argv[1:], argv[2:]))
+        ro_triples = [(a, b, c) for a, b, c in pairs if a == "--ro-bind"]
+        for src, _dest1, dest2 in ro_triples:
+            assert not (src == "/etc" or src.startswith("/etc/")) or dest2 == src
+        # When the host has them, the loader cache and passwd are present.
+        if Path("/etc/ld.so.cache").exists():
+            assert "/etc/ld.so.cache" in argv
+        if Path("/etc/passwd").exists():
+            assert "/etc/passwd" in argv
+        # The whole /etc directory is never bound.
+        assert ("--ro-bind", "/etc", "/etc") not in [
+            (argv[i], argv[i + 1], argv[i + 2]) for i in range(len(argv) - 2)
+        ]
+
+    # -- §7 step 3: extra roots, fixed env, GPU devices ---------------------
+
+    def test_ro_roots_bound_read_only_at_same_path(self, workspace, tmp_path):
+        extra = tmp_path / "extra"
+        extra.mkdir()
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin"},
+            ro_roots=[extra],
+        )
+        assert "--ro-bind-try" in argv
+        i = argv.index("--ro-bind-try")
+        assert argv[i + 1] == str(extra)
+        assert argv[i + 2] == str(extra)
+
+    def test_rw_roots_bound_read_write(self, workspace, tmp_path):
+        extra = tmp_path / "writable"
+        extra.mkdir()
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin"},
+            rw_roots=[extra],
+        )
+        assert "--bind-try" in argv
+        i = argv.index("--bind-try")
+        assert argv[i + 1] == str(extra)
+        assert argv[i + 2] == str(extra)
+
+    def test_relative_roots_rejected(self, workspace):
+        profile = get_sandbox_profile("workspace")
+        with pytest.raises(SandboxPathError):
+            build_bwrap_argv(
+                profile,
+                workspace,
+                workspace,
+                ["/usr/bin/true"],
+                {"PATH": "/usr/bin"},
+                ro_roots=[Path("relative/root")],
+            )
+
+    def test_ro_roots_not_bound_for_non_workspace_profiles(self, workspace, tmp_path):
+        # The browser profile has no workspace access; extra roots are not
+        # bound for it either.
+        extra = tmp_path / "extra"
+        extra.mkdir()
+        profile = get_sandbox_profile("browser")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin"},
+            ro_roots=[extra],
+        )
+        assert "--ro-bind-try" not in argv
+
+    def test_fixed_env_applied_after_allowlist(self, workspace):
+        profile = get_sandbox_profile("workspace-python")
+        assert profile.fixed_env  # the python family declares fixed env
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        # Cache locations point inside the sandbox-private /tmp ...
+        for key in ("XDG_CACHE_HOME", "TORCH_HOME", "TRITON_CACHE_DIR"):
+            i = argv.index("--setenv")
+            # find this key specifically
+            found = False
+            for j, token in enumerate(argv):
+                if token == "--setenv" and argv[j + 1] == key:
+                    assert argv[j + 2].startswith("/tmp/")
+                    found = True
+            assert found, f"{key} not set"
+        # ... and thread caps are present.
+        for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+            assert key in argv
+        # fixed_env comes after the allowlist entries (order in argv).
+        assert argv.index("--setenv", argv.index("--clearenv")) < argv.index(
+            "--setenv", argv.index("XDG_CACHE_HOME") - 2
+        )
+
+    def test_gpu_devices_only_for_gpu_profile(self, workspace):
+        base = get_sandbox_profile("workspace-python")
+        argv = build_bwrap_argv(
+            base, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        assert "--bind" in argv  # workspace bind
+        # No nvidia device binds without the gpu profile.
+        assert not any(t.startswith("/dev/nvidia") for t in argv)
+        gpu = get_sandbox_profile("workspace-gpu")
+        argv_gpu = build_bwrap_argv(
+            gpu, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        # Existing host device nodes are bound read-write at the same path.
+        for dev in sorted(Path("/dev").glob("nvidia*")):
+            i = argv_gpu.index("--bind")
+            # find the bind pair for this device
+            found = any(
+                argv_gpu[j] == "--bind" and argv_gpu[j + 1] == str(dev)
+                for j in range(len(argv_gpu) - 1)
+            )
+            assert found, f"{dev} not bound"
+        if Path("/dev/dri").exists():
+            assert "/dev/dri" in argv_gpu
 
 
 # ---------------------------------------------------------------------------
@@ -312,3 +461,19 @@ class TestSuperviseProcess:
         proc = await task
         assert proc.cancelled
         assert proc.elapsed_seconds < 10
+
+    @pytest.mark.anyio
+    async def test_python_profile_runs_python_with_proc(self, workspace, bwrap_ready):
+        # H-06/§7: the workspace-python profile must be able to run a real
+        # interpreter (proc mount, /etc loader files, no RLIMIT_AS).
+        profile = get_sandbox_profile("workspace-python")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/bash", "-c", "python3 -c 'import os; print(os.getpid() > 0)'"],
+            os.environ,
+        )
+        proc = await supervise_process(argv, timeout_seconds=30, output_limit_bytes=100000)
+        assert proc.exit_code == 0, proc.stderr
+        assert "True" in proc.stdout

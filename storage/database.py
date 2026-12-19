@@ -90,6 +90,14 @@ CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes (updated_at DESC);
 """,
     ),
     (
+        # L-06 downgrade note: this migration runs `ALTER TABLE ... ADD
+        # COLUMN` inside `executescript` (which implicitly commits any
+        # open transaction first).  SQLite cannot undo the column
+        # automatically.  To downgrade to schema v2, run
+        #     ALTER TABLE messages DROP COLUMN tool_call_id;
+        # (SQLite >= 3.35) against a copy of the database, or rebuild the
+        # table.  Older binaries ignore the extra column, so downgrading
+        # the app usually needs no database change at all.
         3,
         """
 ALTER TABLE messages ADD COLUMN tool_call_id TEXT;
@@ -158,7 +166,18 @@ def initialize_database(path: Path) -> Database:
 
     db = Database(path=path, conn=conn)
     try:
-        for pragma in ("journal_mode = WAL", "foreign_keys = ON", "busy_timeout = 5000", "synchronous = NORMAL"):
+        for pragma in (
+            "journal_mode = WAL",
+            "foreign_keys = ON",
+            "busy_timeout = 5000",
+            "synchronous = NORMAL",
+            # P-13: larger page cache and in-memory temp store — the DB is
+            # small and read-heavy per turn (session load, note search), so
+            # keeping pages cached cuts re-reads; temp tables never touch
+            # disk for these query shapes.
+            "cache_size = -8192",
+            "temp_store = MEMORY",
+        ):
             db.execute(f"PRAGMA {pragma}")
         check = db.query("PRAGMA quick_check")
         result = str(check[0][0]) if check else ""

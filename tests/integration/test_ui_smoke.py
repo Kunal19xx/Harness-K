@@ -14,9 +14,10 @@ from app.application import Application, Services
 from config_loader.loader import load_config
 from model.schemas import ChatMessage, ModelEvent, ModelEventKind, ModelInfo, ToolCallDelta
 from memory.manager import MemoryStore
+from permissions.approval import ApprovalRequest
 from storage.database import initialize_database
 from storage.sessions import SessionStore
-from ui.chat import ChatApp, Prompt
+from ui.chat import ApprovalPrompt, ChatApp, Prompt
 from ui.messages import AssistantMsg, SysMsg, ToolActivityMsg, UserMsg
 
 
@@ -246,6 +247,203 @@ async def test_agent_mode_runs_tools_and_persists(tmp_path, monkeypatch):
         roles = [m.role for m in session.messages]
         assert roles == ["user", "assistant", "tool", "assistant"]
         assert "agent note" in session.messages[2].content
+
+
+@pytest.mark.anyio
+async def test_temp_and_model_changes_apply_in_agent_mode(tmp_path, monkeypatch):
+    """H-01: /temp and the probe's model choice must reach the agent loop,
+    not just SQLite — run_agent reads model/settings from the in-memory
+    session."""
+    import agent.loop as loop_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    captured: dict = {}
+
+    async def fake(*args, **kwargs):
+        captured["temperature"] = kwargs.get("temperature")
+        captured["model"] = kwargs.get("model")
+        yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="ok")
+        yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    host.services.config.workspace.default_root = ws
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+
+        prompt.text = "/agent"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+
+        prompt.text = "/temp 0.9"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app.temp == 0.9
+
+        prompt.text = "hi"
+        prompt.post_message(Prompt.Submit())
+        for _ in range(100):
+            if app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        for _ in range(300):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        # The agent turn ran with the UI's temperature, not the default.
+        assert captured.get("temperature") == 0.9
+        # H-01: the in-memory session (what run_agent reads) is in sync.
+        assert app.session.settings.get("temp") == 0.9
+        # The probe auto-selected test-model; UI and session agree, and the
+        # turn used it.
+        assert app.model == "test-model"
+        assert app.session.model == "test-model"
+        assert captured.get("model") == "test-model"
+
+
+@pytest.mark.anyio
+async def test_agent_steps_render_separate_bubbles(tmp_path, monkeypatch):
+    """H-02: narration from intermediate steps must not be merged into the
+    final answer — each model step renders its own bubble."""
+    import agent.loop as loop_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "note.txt").write_text("agent note")
+    calls = {"n": 0}
+
+    async def fake(*args, **kwargs):
+        calls["n"] += 1
+        await asyncio.sleep(0.01)
+        if calls["n"] == 1:
+            yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="Let me read the file.")
+            yield ModelEvent(
+                kind=ModelEventKind.TOOL_CALL_DELTA,
+                delta=ToolCallDelta(
+                    index=0,
+                    call_id="c1",
+                    name="read_file",
+                    arguments_fragment='{"path": "note.txt"}',
+                ),
+            )
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="tool_calls")
+        else:
+            yield ModelEvent(
+                kind=ModelEventKind.CONTENT_DELTA, text="The note says: agent note"
+            )
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    host.services.config.workspace.default_root = ws
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+
+        prompt.text = "/agent"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        prompt.text = "read note.txt"
+        prompt.post_message(Prompt.Submit())
+        for _ in range(100):
+            if app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        for _ in range(300):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        # Before H-02 both steps' text landed in one merged bubble; now each
+        # step keeps its own bubble with its own answer.
+        answers = [a.answer for a in app.query(AssistantMsg)]
+        assert answers == ["Let me read the file.", "The note says: agent note"]
+
+
+@pytest.mark.anyio
+async def test_agent_turn_keeps_work_when_tools_ran_but_answer_empty(tmp_path, monkeypatch):
+    """H-03: when tools ran and had real effects, an empty final answer must
+    not roll the whole turn back (the old behaviour deleted the user prompt
+    and all tool work)."""
+    import agent.loop as loop_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "note.txt").write_text("agent note")
+    calls = {"n": 0}
+
+    async def fake(*args, **kwargs):
+        calls["n"] += 1
+        await asyncio.sleep(0.01)
+        if calls["n"] == 1:
+            yield ModelEvent(
+                kind=ModelEventKind.TOOL_CALL_DELTA,
+                delta=ToolCallDelta(
+                    index=0,
+                    call_id="c1",
+                    name="read_file",
+                    arguments_fragment='{"path": "note.txt"}',
+                ),
+            )
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="tool_calls")
+        else:
+            # Finish with no content: nothing usable for the answer.
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+
+    host = make_host(tmp_path)
+    host.services.config.workspace.default_root = ws
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        prompt.text = "/agent"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        prompt.text = "read note.txt"
+        prompt.post_message(Prompt.Submit())
+        for _ in range(100):
+            if app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        for _ in range(300):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        # The tool ran and its result is kept — no rollback.
+        session = host.services.store.load_session(
+            host.services.store.get_last_session_id()
+        )
+        roles = [m.role for m in session.messages]
+        assert roles == ["user", "assistant", "tool", "assistant"]
+        assert "agent note" in session.messages[2].content
+        # The user's prompt was NOT put back in the box, and the user
+        # message widget is still rendered.
+        assert app.query_one(Prompt).text == ""
+        assert list(app.query(UserMsg))
 
 
 @pytest.mark.anyio
@@ -1045,3 +1243,196 @@ async def test_regen_removes_whole_tool_turn(tmp_path, monkeypatch):
         # And the persisted history matches — no orphaned tool message.
         persisted = store.load_session(app.session.id)
         assert [m.role for m in persisted.messages] == ["user", "assistant"]
+
+
+def test_default_enabled_skills_initialized_from_config(tmp_path):
+    # M-11: the app's skill selection starts from [skills].default_enabled
+    # instead of an empty in-memory list.
+    host = make_host(tmp_path)
+    host.services.config.skills.default_enabled = ["code-review"]
+    app = ChatApp(host)
+    assert app._enabled_skills == ["code-review"]
+
+
+def test_default_enabled_skills_empty_by_default(tmp_path):
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    assert app._enabled_skills == []
+
+
+# ---------------------------------------------------------------- M-10
+
+
+def _make_ws_host(tmp_path):
+    """Host whose workspace is a temp dir (for write-approval tests)."""
+    host = make_host(tmp_path)
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    host.services.config.workspace.default_root = ws
+    return host, ws
+
+
+def _write_request(rid: str, path: str, tool: str = "write_file") -> ApprovalRequest:
+    args = {"path": path, "content": "x"} if tool != "apply_patch" else {"path": path, "patch": "--- a\n"}
+    return ApprovalRequest(
+        request_id=rid, tool_name=tool, arguments=args, reason="test write", risk="medium"
+    )
+
+
+async def _wait_pending(app, timeout_ticks: int = 30) -> None:
+    for _ in range(timeout_ticks):
+        await asyncio.sleep(0.01)
+        if app._pending_approvals:
+            return
+    raise AssertionError("no approval prompt appeared")
+
+
+def test_write_scope_dir(tmp_path):
+    # M-10 scope resolution: write tools only, resolved inside the roots.
+    from ui.chat import ChatApp
+
+    host, ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    scope = app._write_scope_dir(_write_request("r1", "sub/a.txt"))
+    assert scope == (ws / "sub").resolve()
+    # apply_patch scopes to the base directory itself.
+    scope = app._write_scope_dir(_write_request("r2", "sub", tool="apply_patch"))
+    assert scope == (ws / "sub").resolve()
+    # Non-write tools never qualify.
+    assert app._write_scope_dir(_write_request("r3", "sub/a.txt", tool="run_command")) is None
+    # Paths outside the authorized roots fail closed.
+    outside = ApprovalRequest(
+        request_id="r4", tool_name="write_file",
+        arguments={"path": "/etc/passwd", "content": "x"}, reason="t", risk="medium",
+    )
+    assert app._write_scope_dir(outside) is None
+    # Missing path argument fails closed.
+    no_path = ApprovalRequest(
+        request_id="r5", tool_name="write_file", arguments={}, reason="t", risk="medium"
+    )
+    assert app._write_scope_dir(no_path) is None
+
+
+@pytest.mark.anyio
+async def test_approval_keybinding_y_approves(tmp_path):
+    # M-10: the prompt auto-focuses; "y" approves without the mouse.
+    host, _ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        task = asyncio.create_task(
+            app.handle_approval_request(_write_request("r1", "sub/a.txt"))
+        )
+        await _wait_pending(app)
+        assert isinstance(app.focused, ApprovalPrompt)
+        await pilot.press("y")
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result.approved is True
+        assert not app._pending_approvals
+
+
+@pytest.mark.anyio
+async def test_approval_keybinding_n_denies(tmp_path):
+    host, _ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        task = asyncio.create_task(
+            app.handle_approval_request(_write_request("r1", "sub/a.txt"))
+        )
+        await _wait_pending(app)
+        await pilot.press("n")
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result.approved is False
+
+
+@pytest.mark.anyio
+async def test_y_typing_not_stolen_while_input_focused(tmp_path):
+    # M-10: the app-level y/n fallback must not steal keys from the input
+    # box — typing "y" there must insert the character, not approve.
+    host, _ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        task = asyncio.create_task(
+            app.handle_approval_request(_write_request("r1", "sub/a.txt"))
+        )
+        await _wait_pending(app)
+        prompt = app.query_one(Prompt)
+        prompt.focus()
+        await pilot.pause()
+        prompt.text = ""
+        await pilot.press("y")
+        await pilot.pause()
+        assert prompt.text == "y"
+        assert not task.done()  # still pending: the key was typed, not decided
+        # The oldest-pending fallback action decides when nothing consumed
+        # the key (app-level y/n route here).
+        app.action_approve_pending()
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result.approved is True
+
+
+@pytest.mark.anyio
+async def test_session_write_approval_always_button(tmp_path):
+    # M-10: "Always in <dir>" pre-approves later writes under that exact
+    # directory for this session only; other directories still prompt.
+    host, ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        task1 = asyncio.create_task(
+            app.handle_approval_request(_write_request("r1", "sub/a.txt"))
+        )
+        await _wait_pending(app)
+        # Write requests offer the session-scoped choice.
+        btn = app.query_one("#approval-always")
+        btn.press()
+        result1 = await asyncio.wait_for(task1, timeout=5)
+        assert result1.approved is True
+        assert (ws / "sub").resolve() in app._session_write_approvals
+
+        # Same directory: auto-approved without a prompt.
+        result2 = await asyncio.wait_for(
+            app.handle_approval_request(_write_request("r2", "sub/b.txt")), timeout=5
+        )
+        assert result2.approved is True
+        assert "session approval" in result2.reason
+        assert not app._pending_approvals
+
+        # Different directory: still prompts.
+        task3 = asyncio.create_task(
+            app.handle_approval_request(_write_request("r3", "other/c.txt"))
+        )
+        await _wait_pending(app)
+        assert app.query_one("#approval-always") is not None
+        await pilot.press("n")
+        result3 = await asyncio.wait_for(task3, timeout=5)
+        assert result3.approved is False
+
+        # /new clears the session scope.
+        await app.action_new()
+        assert app._session_write_approvals == set()
+
+
+@pytest.mark.anyio
+async def test_session_write_approval_non_write_tools_not_affected(tmp_path):
+    # M-10: the session scope never applies to non-write tools, even when
+    # the directory is pre-approved.
+    host, ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._session_write_approvals.add((ws / "sub").resolve())
+        task = asyncio.create_task(
+            app.handle_approval_request(
+                ApprovalRequest(
+                    request_id="r1", tool_name="run_command",
+                    arguments={"command": "ls"}, reason="t", risk="high",
+                )
+            )
+        )
+        await _wait_pending(app)  # a command still prompts
+        await pilot.press("n")
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result.approved is False

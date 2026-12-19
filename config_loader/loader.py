@@ -32,10 +32,22 @@ ENV_BASE_URL_LEGACY = "BCHAT_URL"
 ENV_DATA_DIR = "LOCAL_AGENT_DATA_DIR"
 ENV_WORKSPACE = "LOCAL_AGENT_WORKSPACE"
 
-VALID_PROFILES = frozenset({"workspace", "workspace-network", "browser"})
+VALID_PROFILES = frozenset(
+    {"workspace", "workspace-network", "workspace-python", "workspace-gpu", "browser"}
+)
 VALID_MODES = frozenset({"chat", "agent"})
 VALID_APPROVAL_MODES = frozenset({"ask", "auto"})
 VALID_RISK_MODES = VALID_APPROVAL_MODES
+
+#: H-07: path components the write tools must never touch — locations where
+#: a planted file gets executed on the host later (git hooks/config, editor
+#: task runners, shell rc files, SSH material).  Configurable via
+#: ``[workspace].write_denylist`` so the user can relax it; an empty list
+#: disables the check.  The same list applies to extra write roots (§6).
+DEFAULT_WRITE_DENYLIST: tuple[str, ...] = (
+    ".git", ".hg", ".svn", ".vscode", ".idea",
+    ".envrc", ".bashrc", ".zshrc", ".profile", ".gitconfig", ".ssh",
+)
 
 
 @dataclass(slots=True)
@@ -56,8 +68,20 @@ class AppSection:
 @dataclass(slots=True)
 class WorkspaceConfig:
     default_root: Path = field(default_factory=lambda: _expand("~/Agents/workspace"))
-    allowed_roots: list[Path] = field(
-        default_factory=lambda: [_expand("~/Agents/workspace")]
+    # M-07: the former ``allowed_roots`` knob was removed — it was never
+    # enforced (paths were resolved against ``default_root`` only) and §6
+    # replaced it: ``default_root`` plus the read/write roots below are the
+    # authorization basis.
+    # §6: extra directories for the file tools.  read_roots are readable by
+    # the read tools (and read-only visible in the sandbox); write_roots are
+    # writable by the write tools.  The primary workspace (default_root) stays
+    # the default root for relative paths and the only sandbox working dir.
+    read_roots: list[Path] = field(default_factory=list)
+    write_roots: list[Path] = field(default_factory=list)
+    # H-07: single path-component names that block writes anywhere in the
+    # resolved path (see DEFAULT_WRITE_DENYLIST).
+    write_denylist: list[str] = field(
+        default_factory=lambda: list(DEFAULT_WRITE_DENYLIST)
     )
 
 
@@ -66,7 +90,18 @@ class SandboxConfig:
     enabled: bool = True
     default_profile: str = "workspace"
     network: bool = False
-    require_bwrap: bool = True
+    # M-07: the former ``require_bwrap`` knob was removed — the terminal
+    # tool already fails closed on every call when bwrap is missing (there
+    # is no host fallback), so a severity-only knob was dead weight.
+    # §6: bind write_roots into the sandbox read-write (same absolute path).
+    # Default false: the file tools can write extra roots, but run_command
+    # cannot unless the user explicitly asks for it.
+    bind_write_roots: bool = False
+    # §7: allow the workspace-python / workspace-gpu profiles (torch/CUDA
+    # workloads: no RLIMIT_AS, higher nproc/nofile caps, sandbox-local
+    # caches, longer default timeout).  Default false: the extra profiles
+    # stay out of the runtime allowlist until the user asks for them.
+    python_profile: bool = False
 
 
 @dataclass(slots=True)
@@ -88,6 +123,10 @@ class SkillsConfig:
         ]
     )
     auto_select: bool = False
+    # M-11: skill names pre-selected at startup (the /skills toggles then
+    # adjust this list in memory).  Unknown names degrade to a logged
+    # diagnostic at turn time, never a failure.
+    default_enabled: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -317,13 +356,84 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
         err("agent.max_context_tokens", "must be positive when set")
 
     w = config.workspace
-    if not w.allowed_roots:
-        err("workspace.allowed_roots", "at least one authorized root is required")
-    for root in w.allowed_roots:
+    # M-07: allowed_roots is gone; default_root is the primary workspace.
+    if not w.default_root.exists():
+        warn("workspace.default_root", f"root does not exist yet: {w.default_root}")
+    # H-07: deny-list entries are single path-component names, not paths.
+    for entry in w.write_denylist:
+        if (
+            not isinstance(entry, str)
+            or not entry
+            or entry in (".", "..")
+            or "/" in entry
+            or "\\" in entry
+        ):
+            err(
+                "workspace.write_denylist",
+                f"entries must be non-empty path component names without "
+                f"separators: {entry!r}",
+            )
+
+    # §6.3 step 2: extra read/write roots.  A root may never be `/`, `$HOME`,
+    # or a parent of the data directory, a skill root, or the sensitive
+    # home locations below.  Write roots additionally may not contain or
+    # equal a skill root, and may not live inside /usr, /etc, /boot or /opt
+    # (read roots may: read-only access to /usr is fine, §7.2).
+    home = Path.home()
+    sensitive_parents: list[Path] = [config.app.data_dir]
+    for rel in (".ssh", ".gnupg", ".config", ".local/share/local-agent"):
+        sensitive_parents.append(home / rel)
+    for root in config.skills.roots:
+        sensitive_parents.append(root)
+
+    def _resolved(root: Path) -> Path:
+        try:
+            return root.resolve()
+        except (OSError, RuntimeError):
+            return root
+
+    def _check_root(field_name: str, root: Path, *, writable: bool) -> None:
         if not root.exists():
-            warn("workspace.allowed_roots", f"root does not exist yet: {root}")
-    if w.default_root not in w.allowed_roots:
-        warn("workspace.default_root", "default root is not listed in allowed_roots")
+            warn(field_name, f"root does not exist yet: {root}")
+        # The rules below are lexical (resolve() works on missing paths).
+        resolved = _resolved(root)
+        if resolved == Path("/"):
+            err(field_name, f"root must not be /: {root}")
+            return
+        if resolved == _resolved(home):
+            err(field_name, f"root must not be $HOME: {root}")
+            return
+        for sensitive in sensitive_parents:
+            s_resolved = _resolved(sensitive)
+            if resolved == s_resolved or resolved in s_resolved.parents:
+                err(
+                    field_name,
+                    f"root must not contain {sensitive}: {root}",
+                )
+                return
+        if writable:
+            for skill_root in config.skills.roots:
+                skill_resolved = _resolved(skill_root)
+                if resolved == skill_resolved or resolved in skill_resolved.parents:
+                    err(
+                        field_name,
+                        f"write root must not contain skill root {skill_root}: {root}",
+                    )
+                    return
+            for guarded in ("/usr", "/etc", "/boot", "/opt"):
+                guard = Path(guarded)
+                # "inside" means the guard is an ancestor of the root.
+                if resolved == guard or guard in resolved.parents:
+                    err(
+                        field_name,
+                        f"write root must not be inside {guarded}: {root}",
+                    )
+                    return
+
+    for root in w.read_roots:
+        _check_root("workspace.read_roots", root, writable=False)
+    for root in w.write_roots:
+        _check_root("workspace.write_roots", root, writable=True)
 
     t = config.tools
     s = config.sandbox
@@ -338,6 +448,28 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
         )
     if s.default_profile not in VALID_PROFILES:
         err("sandbox.default_profile", f"must be one of: {', '.join(sorted(VALID_PROFILES))}")
+    # M-07: warn when the default profile can never pass the runtime
+    # allowlist — run_command would be denied on every call.
+    if s.default_profile == "browser":
+        warn(
+            "sandbox.default_profile",
+            "the browser profile is never in the runtime allowlist; "
+            "run_command will be denied with this default profile",
+        )
+    elif s.default_profile == "workspace-network" and not s.network:
+        warn(
+            "sandbox.default_profile",
+            "workspace-network is not in the runtime allowlist unless "
+            "[sandbox].network is true; run_command will be denied with "
+            "this default profile",
+        )
+    elif s.default_profile in ("workspace-python", "workspace-gpu") and not s.python_profile:
+        warn(
+            "sandbox.default_profile",
+            "the python-family profile is not in the runtime allowlist "
+            "unless [sandbox].python_profile is true; run_command will be "
+            "denied with this default profile",
+        )
     if s.network and s.default_profile == "workspace":
         warn(
             "sandbox.network",
@@ -349,6 +481,13 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
     sk = config.skills
     if sk.enabled and not sk.roots:
         err("skills.roots", "at least one skill root is required when skills are enabled")
+    # M-11: default_enabled entries are skill names, never empty.
+    for entry in sk.default_enabled:
+        if not isinstance(entry, str) or not entry.strip():
+            err(
+                "skills.default_enabled",
+                f"entries must be non-empty skill names: {entry!r}",
+            )
     # Review #45: a missing skill root is not fatal (skills degrade to no
     # matches) but the user should know nothing will be discovered there.
     if sk.enabled:
@@ -360,7 +499,8 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
     # into the system prompt (skill injection).  Skill roots must live outside
     # every workspace root.
     resolved_workspace_roots: list[tuple[Path, Path]] = []
-    for wroot in w.allowed_roots:
+    # M-07: every authorized root (primary workspace plus the §6 extras).
+    for wroot in [w.default_root, *w.read_roots, *w.write_roots]:
         try:
             resolved_workspace_roots.append((wroot, wroot.resolve()))
         except (OSError, RuntimeError):

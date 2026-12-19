@@ -67,6 +67,12 @@ class HttpLimits:
 def _default_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         follow_redirects=False,
+        # H-05: never trust the environment.  ``trust_env=True`` (the
+        # httpx default) would honor HTTP_PROXY/ALL_PROXY/NO_PROXY and netrc
+        # credentials, contradicting the no-inherited-secrets guarantee and
+        # letting a proxy bypass the SSRF destination checks (the proxy
+        # resolves the hostname, not us).
+        trust_env=False,
         limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
         timeout=httpx.Timeout(DEFAULT_TIMEOUT_SECONDS, connect=10.0),
         headers={"User-Agent": "local-agent-http/1.0"},
@@ -230,7 +236,8 @@ class HttpRequestTool(Tool):
                     timeout=httpx.Timeout(timeout, connect=10.0),
                 )
                 response = await client.send(request, stream=True)
-                location = response.headers.get("location") if 300 <= response.status_code < 400 else None
+                redirect_status = response.status_code if 300 <= response.status_code < 400 else None
+                location = response.headers.get("location") if redirect_status else None
                 if location:
                     await response.aclose()
                     response = None
@@ -241,6 +248,12 @@ class HttpRequestTool(Tool):
                             f"redirect limit exceeded ({limits.max_redirects})",
                             "io_error",
                         )
+                    if redirect_status in (301, 302, 303):
+                        # M-08: 301/302/303 historically rewrite the request
+                        # to GET and drop the body; 307/308 must preserve
+                        # both method and body.
+                        method = "GET"
+                        body = None
                     try:
                         current_url = await check_destination(urljoin(current_url, location))
                     except BlockedDestinationError as exc:

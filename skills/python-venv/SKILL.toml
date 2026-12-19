@@ -1,0 +1,7 @@
+name = "python-venv"
+version = "1.0.0"
+description = "Running and checking Python code with the project virtualenv."
+entry_instruction = "instructions.md"
+tools = ["run_command", "read_file"]
+tags = ["python", "venv", "torch"]
+enabled = true

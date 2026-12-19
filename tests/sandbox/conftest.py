@@ -3,6 +3,11 @@
 The real-Bubblewrap tests are skipped when bwrap or the required kernel
 namespaces are unavailable, so the suite stays green on hosts without
 sandbox support (the terminal tool itself fails closed in that case).
+
+L-08 CI note: the skip is deliberate, but it hides sandbox regressions.
+For full coverage, CI runners should install ``bubblewrap`` and allow
+unprivileged user namespaces (``sysctl kernel.unprivileged_userns_clone=1``
+on Debian/Ubuntu, or a container with the right seccomp/apparmor profile).
 """
 from __future__ import annotations
 

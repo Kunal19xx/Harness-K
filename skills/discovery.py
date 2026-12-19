@@ -24,6 +24,50 @@ logger = logging.getLogger(__name__)
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 
+#: P-12: small discovery cache.  Discovery runs every turn, so re-reading
+#: and re-validating every manifest each time is wasted work.  The cache is
+#: keyed on the roots plus a signature of their directory state: the root's
+#: own mtime plus, for every candidate skill directory, the directory mtime
+#: and its SKILL.toml mtime.  Any add/remove/rename or manifest edit
+#: changes a signature and forces a fresh scan.  Manifests are frozen
+#: dataclasses, so cached instances can be shared safely; only the returned
+#: list is copied.
+_CACHE_MAX_ENTRIES = 32
+_DISCOVERY_CACHE: dict[tuple, list[SkillManifest]] = {}
+
+
+def _root_signature(root_path: Path) -> tuple | None:
+    """Mtime signature of one skill root (P-12), or ``None`` when the root
+    cannot be scanned (missing/unreadable — discovery logs and skips it)."""
+    try:
+        root_mtime = root_path.stat().st_mtime_ns
+    except OSError:
+        return None
+    parts: list[tuple] = [(root_path, root_mtime)]
+    try:
+        children = sorted(root_path.iterdir())
+    except OSError:
+        return None
+    for child in children:
+        try:
+            if not child.is_dir():
+                continue
+            manifest_path = child / MANIFEST_FILENAME
+            if not manifest_path.is_file():
+                continue
+            child_mtime = child.stat().st_mtime_ns
+            manifest_mtime = manifest_path.stat().st_mtime_ns
+        except OSError:
+            continue
+        parts.append((child, child_mtime, manifest_mtime))
+    return tuple(parts)
+
+
+def clear_discovery_cache() -> None:
+    """Drop the P-12 discovery cache (used by tests and tooling)."""
+    _DISCOVERY_CACHE.clear()
+
+
 def discover_skills(roots: Sequence[Path]) -> list[SkillManifest]:
     """Discover valid skill manifests under ``roots`` (spec §6.11).
 
@@ -31,11 +75,27 @@ def discover_skills(roots: Sequence[Path]) -> list[SkillManifest]:
     precedence then directory name.  Missing roots, unreadable manifests,
     and schema violations are logged and skipped — discovery never raises
     for a single bad skill.
+
+    P-12: results are cached on the roots' mtime signatures; an unchanged
+    directory tree is served from the cache without re-reading manifests.
     """
+    root_list = tuple(Path(root) for root in roots)
+    cache_key = (root_list, tuple(_root_signature(r) for r in root_list))
+    cached = _DISCOVERY_CACHE.get(cache_key)
+    if cached is not None:
+        return list(cached)
+    manifests = _discover_uncached(root_list)
+    if len(_DISCOVERY_CACHE) >= _CACHE_MAX_ENTRIES:
+        # Simple bound: the cache is a performance hint, never correctness.
+        _DISCOVERY_CACHE.clear()
+    _DISCOVERY_CACHE[cache_key] = manifests
+    return list(manifests)
+
+
+def _discover_uncached(root_list: tuple[Path, ...]) -> list[SkillManifest]:
     manifests: list[SkillManifest] = []
     seen: dict[str, Path] = {}
-    for root in roots:
-        root_path = Path(root)
+    for root_path in root_list:
         if not root_path.is_dir():
             logger.warning("skill root not found or not a directory: %s", root_path)
             continue

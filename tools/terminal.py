@@ -31,7 +31,11 @@ from sandbox.bubblewrap import (
     validate_sandbox_environment,
     validate_workspace_path,
 )
-from sandbox.profiles import SandboxProfile, get_sandbox_profile
+from sandbox.profiles import (
+    SandboxProfile,
+    get_sandbox_profile,
+    model_selectable_profile_names,
+)
 from tools.protocol import Tool, ToolContext, ToolResult, ToolSpec
 
 # Fixed shell entry point inside the sandbox (never a host shell).
@@ -67,6 +71,30 @@ def _error(call_id: str, name: str, message: str, code: str = "tool_error") -> T
     return ToolResult(tool_call_id=call_id, name=name, content=message, ok=False, error_code=code)
 
 
+#: Marker inserted between the kept head and tail of an over-budget stream.
+_OMISSION_MARKER = "\n[... output truncated ...]\n"
+
+
+def _fit_stream(text: str, budget: int, tail_share: float) -> str:
+    """Fit one output stream into ``budget`` chars, keeping head and tail.
+
+    M-05: cutting only the head loses the end of a stream — exactly where
+    tracebacks and error summaries live.  When the text does not fit,
+    ``tail_share`` of the usable budget goes to the tail and the remainder
+    (minus the omission marker) to the head.
+    """
+    if len(text) <= budget:
+        return text
+    if budget <= len(_OMISSION_MARKER):
+        return text[:budget]
+    usable = budget - len(_OMISSION_MARKER)
+    tail_budget = max(1, int(usable * tail_share))
+    head_budget = usable - tail_budget
+    if head_budget <= 0:
+        return _OMISSION_MARKER + text[-tail_budget:]
+    return f"{text[:head_budget]}{_OMISSION_MARKER}{text[-tail_budget:]}"
+
+
 def _format_result(command: str, cwd: str, profile_name: str, proc, max_chars: int) -> ToolResult:
     """Build a bounded, clearly-delimited ToolResult from a ProcessResult."""
     name = "run_command"
@@ -87,12 +115,17 @@ def _format_result(command: str, cwd: str, profile_name: str, proc, max_chars: i
         lines.append("output TRUNCATED at the configured limit")
     lines.append(f"cwd: {cwd}  profile: {profile_name}")
 
-    stdout = proc.stdout
-    stderr = proc.stderr
-    if len(stdout) > max_chars:
-        stdout = stdout[:max_chars]
-    if len(stderr) > max_chars:
-        stderr = stderr[:max_chars]
+    # M-05: allocate the output budget between the streams so a chatty
+    # stdout can never swallow the error text: 60% stdout, 40% stderr, with
+    # a fixed reserve for the header lines and section markers.  Each
+    # stream keeps its head and tail; stderr's budget is all tail (errors
+    # come last and must always be visible).
+    reserve = 512
+    stream_budget = max(0, max_chars - reserve)
+    stdout_budget = int(stream_budget * 0.6)
+    stderr_budget = stream_budget - stdout_budget
+    stdout = _fit_stream(proc.stdout, stdout_budget, tail_share=0.3)
+    stderr = _fit_stream(proc.stderr, stderr_budget, tail_share=1.0)
     lines.append("")
     lines.append("--- stdout ---")
     lines.append(stdout if stdout else "(no stdout)")
@@ -170,7 +203,12 @@ class RunCommandTool(Tool):
                     },
                     "profile": {
                         "type": "string",
-                        "enum": list(_DEFAULT_ALLOWED_PROFILES),
+                        # H-04: the enum lists every model-selectable profile
+                        # the harness knows (not just the default-allowed
+                        # one), so the model can request profiles the harness
+                        # may allow via ``allowed_profiles``.  The runtime
+                        # check below remains the real gate.
+                        "enum": list(model_selectable_profile_names()),
                         "default": "workspace",
                         "description": "Sandbox profile.",
                     },
@@ -187,11 +225,16 @@ class RunCommandTool(Tool):
         name = "run_command"
         command = str(arguments.get("command", "") or "")
         cwd_raw = str(arguments.get("cwd", ".") or ".")
+        raw_timeout = arguments.get("timeout_seconds")
         try:
-            timeout = float(arguments.get("timeout_seconds", 30) or 30)
+            timeout = float(raw_timeout) if raw_timeout is not None else 0.0
         except (TypeError, ValueError):
-            timeout = 30.0
-        profile_name = str(arguments.get("profile", "workspace") or "workspace")
+            timeout = 0.0
+        # M-07: the default profile comes from [sandbox].default_profile via
+        # the harness (context.extra — never from model arguments); the
+        # runtime allowlist check below remains the real gate.
+        default_profile = str(context.extra.get("sandbox_default_profile") or "workspace")
+        profile_name = str(arguments.get("profile") or default_profile)
 
         if not command.strip():
             return _error(call_id, name, "command is required", "invalid_arguments")
@@ -230,6 +273,12 @@ class RunCommandTool(Tool):
         except ValueError as exc:
             return _error(call_id, name, str(exc), "invalid_arguments")
 
+        # §7: when the model does not name a wall-clock limit, the profile's
+        # default applies (workspace: 30s, workspace-python: 120s); the tool
+        # schema caps explicit requests at 300s.
+        if timeout <= 0:
+            timeout = profile.timeout_seconds
+
         # Fail closed if the sandbox is unavailable — never run on host.
         check = context.extra.get("sandbox_check")
         if check is None:
@@ -243,10 +292,23 @@ class RunCommandTool(Tool):
 
         # Build the sandbox argv.  The command string is a single argv element
         # for the fixed shell entry point; no host shell is involved.
+        # §7 step 3: extra sandbox roots come from the harness config via
+        # context.extra — never from model arguments.  read_roots are bound
+        # read-only at the same absolute path; write_roots are bound only
+        # when [sandbox].bind_write_roots is on (the loop decides what goes
+        # into extra).
         command_argv = [SHELL_ENTRYPOINT, "-c", command]
+        ro_roots = tuple(context.extra.get("sandbox_ro_roots") or ())
+        rw_roots = tuple(context.extra.get("sandbox_rw_roots") or ())
         try:
             argv = build_bwrap_argv(
-                profile, context.workspace, cwd, command_argv, os.environ
+                profile,
+                context.workspace,
+                cwd,
+                command_argv,
+                os.environ,
+                ro_roots=ro_roots,
+                rw_roots=rw_roots,
             )
         except (SandboxPathError, OSError) as exc:
             return _error(call_id, name, f"sandbox setup failed: {exc}", "sandbox_error")

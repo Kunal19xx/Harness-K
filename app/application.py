@@ -16,7 +16,7 @@ from config_loader.loader import AppConfig, ConfigIssue, load_config, validate_c
 from errors import ConfigError
 from model.client import close_model_client, configure_model_client
 from permissions.policy import configure_audit_log
-from sandbox.bubblewrap import SandboxCheck, validate_sandbox_environment
+from sandbox.bubblewrap import SandboxCheck
 from storage.database import Database, initialize_database
 from storage.sessions import SessionStore
 from memory.manager import MemoryStore
@@ -72,13 +72,13 @@ async def create_application(config_path: Path | None = None) -> Application:
     # Audit events land in the data directory (spec §6.12); redaction is
     # handled by the policy layer before anything is written.
     configure_audit_log(config.app.data_dir / "audit.log")
-    # Probe sandbox capability once so the terminal tool can fail closed and
-    # the UI can report it.  The probe is a fast, bounded subprocess; run it
-    # off the event loop.
-    sandbox_check = await asyncio.to_thread(validate_sandbox_environment)
+    # P-10: the sandbox capability probe moved to a background UI task
+    # (ChatApp._probe_sandbox) so startup never blocks on it.  Until the
+    # probe completes, ``sandbox_check`` stays None and the terminal tool
+    # fails closed.
     return Application(
         services=Services(
-            config=config, db=db, store=store, memory=MemoryStore(db), sandbox_check=sandbox_check
+            config=config, db=db, store=store, memory=MemoryStore(db)
         ),
         config_path=config_path,
         warnings=[i for i in issues if i.severity == "warning"],

@@ -47,6 +47,15 @@ def load_skill(
     manifest = _find_manifest(name, roots)
     if manifest is None:
         raise SkillLoadError(f"skill not found: {name!r}")
+    return _load_manifest(manifest, max_chars=max_chars)
+
+
+def _load_manifest(
+    manifest: SkillManifest, *, max_chars: int = DEFAULT_MAX_INSTRUCTION_CHARS
+) -> SkillContext:
+    """Load one already-discovered manifest (L-04: discovery is done once
+    by the caller, not per skill)."""
+    name = manifest.name
     if not manifest.enabled:
         raise SkillLoadError(f"skill {name!r} is disabled in its manifest")
 
@@ -76,19 +85,35 @@ def load_skill(
 
 
 def load_selected_skills(
-    names: Sequence[str], roots: Sequence[Path], max_chars: int = DEFAULT_MAX_INSTRUCTION_CHARS
+    names: Sequence[str],
+    roots: Sequence[Path],
+    max_chars: int = DEFAULT_MAX_INSTRUCTION_CHARS,
+    manifests: Sequence[SkillManifest] | None = None,
 ) -> tuple[list[SkillContext], list[str]]:
     """Load several skills by name; failures become diagnostics.
 
     Returns ``(contexts, diagnostics)`` — one diagnostic string per skill
     that could not be loaded.  Used by the agent loop so a broken or
     missing selection degrades gracefully instead of failing the turn.
+
+    L-04: discovery runs **once per call** (one agent turn) instead of
+    once per skill.  When the caller already discovered the manifests
+    (e.g. for auto-select ranking), pass them as ``manifests``; earlier
+    roots win on name collisions, matching :func:`_find_manifest`'s order.
     """
+    if manifests is None:
+        manifests = discover_skills(roots)
+    by_name: dict[str, SkillManifest] = {}
+    for manifest in manifests:
+        by_name.setdefault(manifest.name, manifest)  # first root wins
     contexts: list[SkillContext] = []
     diagnostics: list[str] = []
     for name in names:
         try:
-            contexts.append(load_skill(name, roots, max_chars=max_chars))
+            manifest = by_name.get(name)
+            if manifest is None:
+                raise SkillLoadError(f"skill not found: {name!r}")
+            contexts.append(_load_manifest(manifest, max_chars=max_chars))
         except SkillLoadError as exc:
             diagnostics.append(str(exc))
             logger.warning("skill load failed: %s", exc)

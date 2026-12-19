@@ -65,6 +65,36 @@ def test_compact_drops_oldest_to_fit():
     assert len(messages) == 6
 
 
+def test_estimate_counts_tool_call_arguments():
+    # M-01: an assistant message with empty content but a large tool-call
+    # argument must not be estimated as nearly free; the serialized
+    # tool_calls travel to the model in full.
+    big_arg = "x" * 4000
+    m = msg(
+        "assistant",
+        "",
+        metadata={
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "write_file", "arguments": big_arg},
+                }
+            ]
+        },
+    )
+    assert estimate_message_tokens([m]) > 900  # not just the ~4-token overhead
+
+    # compact_history uses the same shared formula: a budget too small for
+    # the tool-call group must drop that group.
+    messages = [m, msg("user", "tail"), msg("assistant", "done")]
+    kept, omitted = compact_history(messages, budget_tokens=50, min_recent=1)
+    assert omitted >= 1
+    assert all(
+        not (mm.metadata and mm.metadata.get("tool_calls")) for mm in kept
+    )
+
+
 def test_compact_keeps_min_recent_even_over_budget():
     messages = [msg("user", "y" * 4000) for i in range(10)]
     kept, omitted = compact_history(messages, budget_tokens=8)
@@ -317,3 +347,89 @@ def test_notes_present_even_under_tight_budget():
     session = make_session([msg("user", "hello"), msg("assistant", "hi")])
     out = build_model_messages(session, "sys", budget=100, note_context=note)
     assert any("<|user_notes|>" in m.content for m in out)
+
+
+# ---------- P-01: notes message after the history (KV-cache stability) ----
+
+
+def test_notes_message_appended_after_history():
+    # P-01: the notes message changes every turn, so it must sit AFTER the
+    # history; the system + history prefix then stays identical across
+    # turns and the local server can reuse its KV cache.
+    session = make_session([msg("user", "hello"), msg("assistant", "hi")])
+    out = build_model_messages(session, "sys", note_context=_notes(("Deploy", "run migrations")))
+    assert out[0].role == "system"
+    assert [m.content for m in out[1:-1]] == ["hello", "hi"]  # history intact
+    last = out[-1]
+    assert last.role == "user"
+    assert "<|user_notes|>" in last.content
+
+
+def test_notes_after_history_under_budget():
+    session = make_session([msg("user", "q"), msg("assistant", "a")])
+    out = build_model_messages(session, "sys", budget=10_000, note_context=_notes(("N", "s")))
+    assert "<|user_notes|>" in out[-1].content
+
+
+# ---------- P-02: anchored front with hysteresis --------------------------
+
+
+def test_compaction_front_sticky_then_hysteretic():
+    # P-02: after compaction the window front stays put while new messages
+    # fit in the hysteresis slack (request prefix extends instead of
+    # sliding); one big trim happens when it overflows, then stable again.
+    big = "x" * 400  # ~104 tokens each
+    messages = [msg("user", f"q{i} {big}") for i in range(40)]
+    session = make_session(messages)
+    budget = 3000
+
+    out1 = build_model_messages(session, "sys", budget=budget)
+    front1 = session.compaction_front
+    assert front1 > 0  # compaction triggered
+    kept1 = [m for m in out1 if m.role != "system"]
+
+    # A few small messages: the anchored window still fits — front stays,
+    # and the kept list extends the previous one (stable prefix).
+    messages.append(msg("assistant", "small"))
+    messages.append(msg("user", "small q"))
+    out2 = build_model_messages(session, "sys", budget=budget)
+    assert session.compaction_front == front1
+    kept2 = [m for m in out2 if m.role != "system"]
+    assert kept2[: len(kept1)] == kept1
+    # The marker is identical too (same omitted count) — prefix byte-stable.
+    marker1 = [m.content for m in out1 if m.role == "system" and "compacted" in m.content]
+    marker2 = [m.content for m in out2 if m.role == "system" and "compacted" in m.content]
+    assert marker1 and marker1 == marker2
+
+    # Enough new content to overflow: one big trim moves the front...
+    for i in range(15):
+        messages.append(msg("user", f"more {i} {big}"))
+    build_model_messages(session, "sys", budget=budget)
+    front3 = session.compaction_front
+    assert front3 > front1
+
+    # ...and the front is sticky again afterwards.
+    messages.append(msg("assistant", "tail"))
+    build_model_messages(session, "sys", budget=budget)
+    assert session.compaction_front == front3
+
+
+def test_compaction_front_resets_when_under_budget():
+    # No compaction needed: the whole history is the window, front 0.
+    messages = [msg("user", "hi"), msg("assistant", "hello")]
+    session = make_session(messages)
+    out = build_model_messages(session, "sys", budget=10_000)
+    assert session.compaction_front == 0
+    assert len([m for m in out if m.role != "system"]) == 2
+
+
+def test_compaction_front_clamped_when_history_shrinks():
+    # A stale front beyond the recent window is clamped (defensive: the
+    # session normally only grows).
+    messages = [msg("user", "x" * 400) for i in range(12)]
+    session = make_session(messages)
+    session.compaction_front = 50
+    out = build_model_messages(session, "sys", budget=200)
+    kept = [m for m in out if m.role != "system"]
+    assert len(kept) <= 12
+    assert kept[-1] is messages[-1]

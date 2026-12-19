@@ -30,6 +30,11 @@ def test_pragmas_and_restrictive_permissions(db, tmp_path):
     assert mode[0][0].lower() == "wal"
     fk = db.query("PRAGMA foreign_keys")
     assert fk[0][0] == 1
+    # P-13: larger page cache (negative = KiB) and in-memory temp store.
+    cache = db.query("PRAGMA cache_size")
+    assert cache[0][0] == -8192
+    temp_store = db.query("PRAGMA temp_store")
+    assert temp_store[0][0] == 2  # MEMORY
     parent = tmp_path / "data"
     assert stat.S_IMODE(parent.stat().st_mode) == 0o700
 

@@ -121,6 +121,48 @@ class TestReadFile:
         assert not result.ok
         assert result.error_code == "binary_file"
 
+    @pytest.mark.anyio
+    async def test_multibyte_cut_at_limit_does_not_fail(self, workspace):
+        # M-04: a limit that cuts a multibyte character mid-sequence must
+        # not report a valid text file as binary; the incomplete trailing
+        # sequence is dropped and bytes_read still reports the bytes
+        # consumed from the file, so paging continues correctly.
+        (workspace / "uni.txt").write_bytes("aé€z".encode("utf-8"))
+        tool = ReadFileTool()
+        # bytes: a(1) é(2) €(3) z(1); limit 2 cuts inside é
+        result = await tool.execute(
+            {"path": "uni.txt", "offset": 0, "limit": 2, "_call_id": "c1"}, ctx(workspace)
+        )
+        assert result.ok
+        assert result.error_code is None
+        assert result.content == "a"
+        assert result.truncated is True
+        assert result.metadata["bytes_read"] == 2
+
+    @pytest.mark.anyio
+    async def test_multibyte_cut_at_offset_skips_continuation(self, workspace):
+        # M-04: an offset landing mid-character skips the leading
+        # continuation bytes instead of failing the decode.
+        (workspace / "uni.txt").write_bytes("aé€z".encode("utf-8"))
+        tool = ReadFileTool()
+        # offset 2 lands inside é (its second byte is a continuation byte)
+        result = await tool.execute(
+            {"path": "uni.txt", "offset": 2, "limit": 10, "_call_id": "c1"}, ctx(workspace)
+        )
+        assert result.ok
+        assert result.content == "€z"
+        assert result.metadata["eof"] is True
+
+    @pytest.mark.anyio
+    async def test_invalid_utf8_still_rejected(self, workspace):
+        # The boundary tolerance applies only to range cuts; genuinely
+        # invalid UTF-8 from offset 0 is still a binary file.
+        (workspace / "bad.bin").write_bytes(b"ok\x80\x80\xff")
+        tool = ReadFileTool()
+        result = await tool.execute({"path": "bad.bin", "_call_id": "c1"}, ctx(workspace))
+        assert not result.ok
+        assert result.error_code == "binary_file"
+
 
 class TestListDirectory:
     @pytest.mark.anyio

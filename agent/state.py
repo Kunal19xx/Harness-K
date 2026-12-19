@@ -38,6 +38,10 @@ APPROVAL_MODES = frozenset({"ask", "auto"})
 STOP_CONTINUE = "continue"
 STOP_COMPLETE = "complete"
 STOP_STOP = "stop"
+# M-03: the step limit was reached while the model still wanted tools.
+# Instead of failing the turn, the loop makes one final request with tools
+# disabled and a system note asking for a progress summary.
+STOP_SUMMARIZE = "summarize"
 
 
 @dataclass(slots=True)
@@ -98,7 +102,7 @@ class AgentState:
 class StopDecision:
     """Result of :func:`agent.loop.should_continue` (added in step 2)."""
 
-    action: str  # one of STOP_CONTINUE / STOP_COMPLETE / STOP_STOP
+    action: str  # one of STOP_CONTINUE / STOP_COMPLETE / STOP_STOP / STOP_SUMMARIZE
     reason: str | None = None
 
 
@@ -113,6 +117,10 @@ class AgentResult:
     steps: int = 0
     tool_calls: int = 0
     error: str | None = None
+    # M-03: completed-with-warning carrier — the turn finished, but a limit
+    # was hit on the way (e.g. the step limit forced a tools-disabled
+    # summary request).  ``error`` stays None for such turns.
+    warning: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in {STATUS_COMPLETED, STATUS_CANCELLED, STATUS_FAILED}:

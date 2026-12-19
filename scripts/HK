@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# HK — open the local-agent TUI from any directory (review §5).
+# Install: copy to ~/.local/bin/HK, chmod +x, optional lowercase symlink hk.
+set -euo pipefail
+
+ROOT="/home/kunal/Projects/Local_harness"
+
+# HK --here [args...]: use the current directory as the workspace.
+if [ "${1-}" = "--here" ]; then
+    case "$PWD" in
+        "$HOME"|/)
+            echo "HK: refusing --here in \$HOME or /" >&2
+            exit 2
+            ;;
+    esac
+    export LOCAL_AGENT_WORKSPACE="$PWD"
+    shift
+fi
+
+exec "$ROOT/.venv/bin/python" "$ROOT/main.py" "$@"

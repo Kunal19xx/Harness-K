@@ -1,0 +1,7 @@
+name = "bash-usage"
+version = "1.0.0"
+description = "How to use the run_command tool safely and effectively."
+entry_instruction = "instructions.md"
+tools = ["run_command"]
+tags = ["shell", "bash", "terminal"]
+enabled = true

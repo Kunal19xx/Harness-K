@@ -35,7 +35,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
-from tools.filesystem import WorkspacePathError, resolve_authorized_path
+from config_loader.loader import DEFAULT_WRITE_DENYLIST
+from tools.filesystem import (
+    WorkspacePathError,
+    resolve_authorized_path,
+    resolve_authorized_roots,
+    write_roots_for,
+)
 from tools.protocol import Tool, ToolContext, ToolResult, ToolSpec
 
 # ---- bounds (spec §6.6: "enforce content-size limits") ----
@@ -243,12 +249,65 @@ async def _expect_fp_mismatch(
 
 def _resolve_for_write(context: ToolContext, path_raw: str, name: str, call_id: str) -> tuple[Path, ToolResult | None]:
     try:
-        resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+        resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=False)
     except (WorkspacePathError, OSError) as exc:
         return Path(), _error(call_id, name, str(exc), "path_denied")
     if resolved.is_dir():
         return Path(), _error(call_id, name, f"{path_raw} is a directory", "invalid_path")
     return resolved, None
+
+
+def write_denylist_for(context: ToolContext) -> frozenset[str]:
+    """The active write deny list for ``context`` (H-07).
+
+    The loop injects the configured list via ``context.extra["write_denylist"]``;
+    a missing value falls back to the built-in default (fail closed), while an
+    explicitly empty list disables the check (the user relaxed it on purpose).
+    A malformed value also falls back to the default.
+    """
+    raw = context.extra.get("write_denylist")
+    if raw is None:
+        return frozenset(DEFAULT_WRITE_DENYLIST)
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset(str(x) for x in raw if isinstance(x, str) and x)
+    return frozenset(DEFAULT_WRITE_DENYLIST)
+
+
+def _root_label(context: ToolContext, resolved: Path) -> str:
+    """§6.3 step 10: label targets outside the primary workspace so the
+    approval prompt shows which root a write touches."""
+    try:
+        resolved.relative_to(context.workspace.resolve())
+    except ValueError:
+        return "[write root] "
+    return ""
+
+
+def check_write_denylist(path: Path, denylist: frozenset[str]) -> str | None:
+    """Return the offending path component if ``path`` must not be written.
+
+    H-07: any path component equal to a denied name blocks the write —
+    including denied names *below* the write root (e.g. ``src/.git/hooks``).
+    The check runs on the resolved absolute path, so a denied name cannot be
+    smuggled in via a relative path.
+    """
+    for part in path.parts:
+        if part in denylist:
+            return part
+    return None
+
+
+def _denylist_error(
+    call_id: str, name: str, path_raw: str, offender: str, *, applied: bool = False
+) -> ToolResult:
+    tail = "the patch was not applied" if applied else "the file is unchanged"
+    return _error(
+        call_id,
+        name,
+        f"{path_raw}: writing to {offender!r} is denied by the write deny list "
+        f"(host-executed code risk); {tail}",
+        "path_denied",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +363,11 @@ class WriteFileTool(Tool):
         resolved, err = _resolve_for_write(context, path_raw, name, call_id)
         if err is not None:
             return err
+        # H-07: never touch git hooks/config, editor task runners, shell rc
+        # files or SSH material — planted files there run on the host later.
+        offender = check_write_denylist(resolved, write_denylist_for(context))
+        if offender is not None:
+            return _denylist_error(call_id, name, path_raw, offender)
         exists = resolved.exists()
         if not exists:
             parent = resolved.parent
@@ -345,7 +409,7 @@ class WriteFileTool(Tool):
             content = str(arguments.get("content", ""))
             if not path_raw:
                 return None
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=False)
             old_text = ""
             if resolved.is_file():
                 old_text, err = _read_text_file(resolved, path_raw, "write_file", "")
@@ -355,7 +419,8 @@ class WriteFileTool(Tool):
             if not diff:
                 return f"write_file {path_raw}: no content change"
             header = "new file" if not (resolved.exists()) else "overwrite"
-            return _bound_preview(f"[write_file: {header}]\n{diff}")
+            label = _root_label(context, resolved)
+            return _bound_preview(f"{label}[write_file: {header}]\n{diff}")
         except Exception:  # noqa: BLE001 — preview is best-effort
             return None
 
@@ -367,7 +432,7 @@ class WriteFileTool(Tool):
             path_raw = str(arguments.get("path", ""))
             if not path_raw:
                 return None
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=False)
             return f"{path_raw}\x00{_state_fingerprint(resolved)}"
         except Exception:  # noqa: BLE001 — best-effort; None skips the check
             return None
@@ -422,11 +487,15 @@ class EditFileTool(Tool):
         if old_text == new_text:
             return _error(call_id, name, "new_text equals old_text; nothing to change", "invalid_arguments")
         try:
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=True)
         except (WorkspacePathError, OSError) as exc:
             return _error(call_id, name, str(exc), "path_denied")
         if resolved.is_dir():
             return _error(call_id, name, f"{path_raw} is a directory", "invalid_path")
+        # H-07: same deny list as write_file, enforced on the resolved path.
+        offender = check_write_denylist(resolved, write_denylist_for(context))
+        if offender is not None:
+            return _denylist_error(call_id, name, path_raw, offender)
         content, err = _read_text_file(resolved, path_raw, name, call_id)
         if err is not None:
             return err
@@ -493,7 +562,7 @@ class EditFileTool(Tool):
             replace_all = bool(arguments.get("replace_all", False))
             if not path_raw or not old_text or old_text == new_text:
                 return None
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=True)
             content, err = _read_text_file(resolved, path_raw, "edit_file", "")
             if err is not None:
                 return None
@@ -507,7 +576,10 @@ class EditFileTool(Tool):
                 )
             updated = content.replace(old_text, new_text) if replace_all else content.replace(old_text, new_text, 1)
             diff = render_diff(content, updated, fromfile=path_raw, tofile=path_raw)
-            return _bound_preview(f"[edit_file: {count} match(es)]\n{diff}" if diff else f"[edit_file {path_raw}: no change]")
+            label = _root_label(context, resolved)
+            if diff:
+                return _bound_preview(f"{label}[edit_file: {count} match(es)]\n{diff}")
+            return _bound_preview(f"{label}[edit_file {path_raw}: no change]")
         except Exception:  # noqa: BLE001 — preview is best-effort
             return None
 
@@ -519,7 +591,7 @@ class EditFileTool(Tool):
             path_raw = str(arguments.get("path", ""))
             if not path_raw:
                 return None
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=False)
             return f"{path_raw}\x00{_state_fingerprint(resolved)}"
         except Exception:  # noqa: BLE001 — best-effort; None skips the check
             return None
@@ -847,7 +919,7 @@ class ApplyPatchTool(Tool):
                 call_id, name, f"patch exceeds the {_MAX_PATCH_BYTES}-byte limit", "invalid_arguments"
             )
         try:
-            base = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            base = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=True)
         except (WorkspacePathError, OSError) as exc:
             return _error(call_id, name, str(exc), "path_denied")
         if not base.is_dir():
@@ -862,6 +934,13 @@ class ApplyPatchTool(Tool):
             prepared = _build_new_texts(base, files)
         except PatchError as exc:
             return _error(call_id, name, str(exc), "patch_error")
+        # H-07: every patch target must clear the write deny list (checked
+        # before any write, so the all-or-nothing guarantee is preserved).
+        denylist = write_denylist_for(context)
+        for target, rel, _new_text, _added, _removed in prepared:
+            offender = check_write_denylist(target, denylist)
+            if offender is not None:
+                return _denylist_error(call_id, name, rel, offender, applied=True)
         # All targets validated and all hunks applied in memory; write now.
         # Review #1: re-verify the approved fingerprint before any write.
         mismatch = await _expect_fp_mismatch(self, arguments, context, call_id, name)
@@ -905,14 +984,21 @@ class ApplyPatchTool(Tool):
             patch = str(arguments.get("patch", ""))
             if not patch.strip():
                 return None
-            base = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            base = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=True)
             if not base.is_dir():
                 return None
             files = _parse_patch(patch)
             if not files:
                 return "[apply_patch: patch contains no file changes]"
             prepared = _build_new_texts(base, files)
-            lines = [f"[apply_patch: {len(prepared)} file(s)]"]
+            # §6.3 step 10: label the prompt when any target leaves the
+            # primary workspace.
+            label = (
+                "[write root] "
+                if any(_root_label(context, target) for target, _r, _t, _a, _b in prepared)
+                else ""
+            )
+            lines = [f"{label}[apply_patch: {len(prepared)} file(s)]"]
             for _target, rel, new_text, added, removed in prepared:
                 lines.append(f"  {rel}: +{added} -{removed}")
             # bounded combined diff (per file, then truncated overall)
@@ -940,7 +1026,7 @@ class ApplyPatchTool(Tool):
             patch = str(arguments.get("patch", ""))
             if not patch.strip():
                 return None
-            base = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            base = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=False)
             files = _parse_patch(patch)
             parts: list[str] = []
             for pf in files:

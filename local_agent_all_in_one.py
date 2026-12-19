@@ -26,18 +26,21 @@ local-agent/
   model/  (__init__.py, client.py, schemas.py, streaming.py)
   permissions/  (__init__.py, approval.py, policy.py)
   sandbox/  (__init__.py, bubblewrap.py, profiles.py)
+  scripts/  (HK)
   skills/  (__init__.py, discovery.py, loader.py, manifest.py)
+    bash-usage/
     code-review/
+    python-venv/
   storage/  (__init__.py, database.py, sessions.py)
   tests/  (__init__.py, conftest.py)
     fixtures/
     integration/  (test_agent_loop.py, test_basalt_live.py, test_live_network.py, test_live_performance.py, test_model_client.py, test_performance.py, test_turn_bounds.py, test_ui_smoke.py)
     sandbox/  (__init__.py, conftest.py, test_bubblewrap.py, test_isolation.py, test_profiles.py)
-    unit/  (__init__.py, test_browser_tools.py, test_config_loader.py, test_context_compaction.py, test_contracts.py, test_editing_tools.py, test_filesystem_tools.py, test_fuzz.py, test_http_tool.py, test_memory.py, test_model_events.py, test_netpolicy.py, test_permissions_policy.py, test_prompts.py, test_registry.py, test_skills.py, test_storage.py, test_streaming.py, test_terminal_tool.py)
+    unit/  (__init__.py, test_browser_tools.py, test_config_loader.py, test_context_compaction.py, test_contracts.py, test_editing_tools.py, test_filesystem_tools.py, test_fuzz.py, test_http_tool.py, test_main_cli.py, test_memory.py, test_model_events.py, test_netpolicy.py, test_permissions_policy.py, test_prompts.py, test_registry.py, test_roots.py, test_skills.py, test_storage.py, test_streaming.py, test_terminal_tool.py)
   tools/  (__init__.py, browser.py, editing.py, filesystem.py, http.py, netpolicy.py, protocol.py, registry.py, terminal.py)
   ui/  (__init__.py, chat.py, messages.py, status.py)
   workspaces/
-(root)  (errors.py, main.py, CODE_REVIEW.md, HANDOVER.md, README.md, local_agent_harness_spec.md, pyproject.toml)
+(root)  (errors.py, main.py, CODE_REVIEW_local-agent.md, HANDOVER.md, README.md, local_agent_harness_spec.md, pyproject.toml)
 
 HOW THE PIECES FIT (short version)
 ==================================
@@ -81,6 +84,7 @@ tool results, and without mutating the session.
 """
 from __future__ import annotations
 
+import json
 from typing import Sequence
 
 from agent.prompts import NoteContext, SkillContext
@@ -94,19 +98,37 @@ from tools.protocol import ToolResult
 MIN_RECENT_MESSAGES = 8
 
 
-def estimate_message_tokens(messages: Sequence[ChatMessage]) -> int:
-    """Rough token estimate (chars/4 plus per-message overhead), matching
-    the UI's context estimate.
-    """
-    total = 0
-    for m in messages:
-        total += len(m.content) // 4 + 4
-    return total
-
-
 def _estimate_text_tokens(text: str) -> int:
     """Same chars/4 + overhead estimate for a single text blob."""
     return len(text) // 4 + 4
+
+
+def _estimate_message_tokens(message: ChatMessage) -> int:
+    """Estimate for one message: content plus serialized tool calls.
+
+    M-01: an assistant message carrying tool calls often has empty
+    ``content``, but its ``metadata["tool_calls"]`` (names + JSON arguments)
+    is sent to the model in full.  Counting only ``content``
+    under-estimated the budget, so real prompts could exceed the configured
+    limit.  This helper is the single source of the formula; both
+    :func:`estimate_message_tokens` and :func:`compact_history` call it.
+    """
+    total = _estimate_text_tokens(message.content)
+    calls = message.metadata.get("tool_calls") if message.metadata else None
+    if calls:
+        try:
+            serialized = json.dumps(calls, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            serialized = str(calls)
+        total += _estimate_text_tokens(serialized)
+    return total
+
+
+def estimate_message_tokens(messages: Sequence[ChatMessage]) -> int:
+    """Rough token estimate (chars/4 plus per-message overhead, including
+    serialized tool-call arguments), matching the UI's context estimate.
+    """
+    return sum(_estimate_message_tokens(m) for m in messages)
 
 
 #: Template of the compaction marker message; its estimate is reserved
@@ -205,6 +227,41 @@ def _has_tool_calls(message: ChatMessage) -> bool:
     return bool(calls)
 
 
+def _drop_groups_from_front(
+    messages: Sequence[ChatMessage],
+    estimates: list[int],
+    total: int,
+    stop_at: int,
+    target: int,
+) -> int:
+    """Drop whole groups from the front until the remainder fits ``target``.
+
+    A group is either one plain message or an assistant tool-call message
+    plus its contiguous run of tool results.  Dropping stops at ``stop_at``
+    even if the budget is still exceeded (a bounded window beats an
+    unbounded prompt).  Returns the new front index.
+    """
+    n = len(messages)
+    kept_from = 0
+    used = total
+    while kept_from < stop_at and used > target:
+        msg = messages[kept_from]
+        if msg.role == "tool":
+            # Stray tool result whose assistant was already dropped: it
+            # is orphaned, so drop it too.
+            used -= estimates[kept_from]
+            kept_from += 1
+            continue
+        end = kept_from + 1
+        if msg.role == "assistant" and _has_tool_calls(msg):
+            while end < n and messages[end].role == "tool":
+                end += 1
+        group_size = sum(estimates[kept_from:end])
+        used -= group_size
+        kept_from = end
+    return kept_from
+
+
 def compact_history(
     messages: Sequence[ChatMessage],
     budget_tokens: int,
@@ -226,35 +283,59 @@ def compact_history(
     n = len(messages)
     if n == 0:
         return [], 0
-    estimates = [len(m.content) // 4 + 4 for m in messages]
+    estimates = [_estimate_message_tokens(m) for m in messages]
     total = sum(estimates)
     if total <= budget_tokens:
         return list(messages), 0
-
-    # Walk from the front, dropping groups while over budget.  A group is
-    # either one plain message or an assistant tool-call message plus its
-    # contiguous run of tool results.  Dropping stops at the trailing
-    # recent window even if the budget is still exceeded (a bounded window
-    # beats an unbounded prompt).
-    kept_from = 0
-    used = total
     stop_at = n - min(min_recent, n)
-    while kept_from < stop_at and used > budget_tokens:
-        msg = messages[kept_from]
-        if msg.role == "tool":
-            # Stray tool result whose assistant was already dropped: it
-            # is orphaned, so drop it too.
-            used -= estimates[kept_from]
-            kept_from += 1
-            continue
-        end = kept_from + 1
-        if msg.role == "assistant" and _has_tool_calls(msg):
-            while end < n and messages[end].role == "tool":
-                end += 1
-        group_size = sum(estimates[kept_from:end])
-        used -= group_size
-        kept_from = end
+    kept_from = _drop_groups_from_front(messages, estimates, total, stop_at, budget_tokens)
     return list(messages[kept_from:]), kept_from
+
+
+#: P-02 hysteresis target: when compaction triggers, trim down to this
+#: fraction of the history budget in one go, so the window front stays put
+#: for many turns instead of sliding one group per new message (a sliding
+#: front changes the request prefix every turn and defeats the local
+#: server's KV-cache reuse).
+_HYSTERESIS_FRACTION = 0.7
+
+
+def _compact_sticky(
+    messages: Sequence[ChatMessage],
+    budget_tokens: int,
+    front: int,
+    min_recent: int = MIN_RECENT_MESSAGES,
+) -> tuple[list[ChatMessage], int, int]:
+    """Anchored-front compaction with hysteresis (P-02).
+
+    ``front`` is the index into ``messages`` where the previous request's
+    window started (``Session.compaction_front``).  If the window from that
+    front still fits the budget, keep it: the new request's prefix then
+    *extends* the previous one instead of sliding.  When it no longer
+    fits, drop whole groups once, down to ~70% of the budget, so the front
+    stays put for many turns before moving again.
+
+    Returns ``(kept, omitted_count, new_front)``.
+    """
+    n = len(messages)
+    if n == 0:
+        return [], 0, 0
+    if budget_tokens <= 0:
+        return list(messages), 0, 0
+    estimates = [_estimate_message_tokens(m) for m in messages]
+    total = sum(estimates)
+    if total <= budget_tokens:
+        # Nothing to compact: the whole history is the window.
+        return list(messages), 0, 0
+    stop_at = n - min(min_recent, n)
+    front = max(0, min(front, stop_at))
+    used_from_front = total - sum(estimates[:front])
+    if used_from_front <= budget_tokens:
+        # Hysteresis: the anchored window still fits — keep it.
+        return list(messages[front:]), front, front
+    target = int(budget_tokens * _HYSTERESIS_FRACTION)
+    new_front = _drop_groups_from_front(messages, estimates, total, stop_at, target)
+    return list(messages[new_front:]), new_front, new_front
 
 
 def build_model_messages(
@@ -287,6 +368,15 @@ def build_model_messages(
     budget.  When the fixed overhead alone exceeds the budget, the
     bounded recent window is kept (a bounded window beats an unbounded
     prompt).  A summarize-then-drop step remains a follow-up.
+
+    P-01: the notes message is appended *after* the history (it changes
+    every turn), keeping the system + history prefix identical across
+    turns so the local server can reuse its KV cache.
+
+    P-02: compaction uses an anchored front with hysteresis (see
+    :func:`_compact_sticky`); the front is remembered on the session
+    (``compaction_front``, a projection cursor — never persisted, never
+    part of the message history).
     """
     del skill_context, tool_results
     messages: list[ChatMessage] = []
@@ -297,9 +387,9 @@ def build_model_messages(
     # Review #24: retrieved notes ride along as a separate delimited
     # user-role message (untrusted context, never system policy).  Their
     # tokens are reserved from the budget; the session is never mutated.
+    # P-01: appended after the history, not before it.
     notes_msg = _build_notes_message(note_context)
     if notes_msg is not None:
-        messages.append(notes_msg)
         reserved += _estimate_text_tokens(notes_msg.content)
     if tool_specs_chars > 0:
         reserved += tool_specs_chars // 4 + 4
@@ -312,7 +402,11 @@ def build_model_messages(
             kept = history[-MIN_RECENT_MESSAGES:]
             omitted = len(history) - len(kept)
         else:
-            kept, omitted = compact_history(history, history_budget)
+            front = getattr(session, "compaction_front", 0)
+            kept, omitted, new_front = _compact_sticky(
+                history, history_budget, front
+            )
+            session.compaction_front = new_front
         if omitted:
             messages.append(
                 ChatMessage.create(
@@ -322,6 +416,8 @@ def build_model_messages(
             )
         history = kept
     messages.extend(_project_message(m) for m in history)
+    if notes_msg is not None:
+        messages.append(notes_msg)
     return messages
 
 ##############################################################################
@@ -375,6 +471,7 @@ from agent.state import (
     STOP_COMPLETE,
     STOP_CONTINUE,
     STOP_STOP,
+    STOP_SUMMARIZE,
     AgentConfig,
     AgentResult,
     AgentState,
@@ -405,10 +502,11 @@ from permissions.policy import (
     scrub_secrets,
 )
 from storage.sessions import Session
-from tools.browser import default_browser_tools
 from tools.editing import default_editing_tools
 from tools.filesystem import default_filesystem_tools
-from tools.http import default_http_tools
+# P-11: tools.browser and tools.http are imported lazily inside
+# default_registry — they pull in heavy/optional dependencies and must not
+# cost import time when [tools].http / [tools].browser are off.
 from tools.protocol import ToolCall, ToolContext, ToolResult
 from tools.registry import (
     ToolRegistry,
@@ -428,6 +526,16 @@ _ACTIVE_RUNS: dict[str, asyncio.Event] = {}
 _RETRYABLE_READ_CODES = frozenset({"timeout", "io_error"})
 
 _RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
+
+#: M-03: system note appended to the final tools-disabled request when the
+#: step limit is reached.  It asks for a progress summary instead of letting
+#: the turn fail with the model mid-thought.
+_SUMMARY_NOTE = (
+    "[system note] The configured step limit has been reached.  Tools are "
+    "disabled for this final request: do not attempt any further tool "
+    "calls.  Summarize the progress made so far, the results obtained, and "
+    "what remains for the user."
+)
 
 
 @dataclass(slots=True)
@@ -478,9 +586,15 @@ def default_registry(tools_config: "ToolsConfig | None" = None) -> ToolRegistry:
     for tool in default_editing_tools():
         register_tool(registry, tool)
     if cfg.http:
+        # P-11: lazy import — only when the flag is on.
+        from tools.http import default_http_tools
+
         for tool in default_http_tools():
             register_tool(registry, tool)
     if cfg.browser:
+        # P-11: lazy import — only when the flag is on.
+        from tools.browser import default_browser_tools
+
         for tool in default_browser_tools():
             register_tool(registry, tool)
     return registry
@@ -506,7 +620,11 @@ def should_continue(state: AgentState, config: AgentConfig, response: ModelRespo
     if not response.tool_calls:
         return StopDecision(STOP_COMPLETE)
     if state.step >= config.max_steps:
-        return StopDecision(STOP_STOP, f"max_steps ({config.max_steps}) reached")
+        # M-03: the limit was reached while the model still wants tools.
+        # Rather than failing the turn (the final step could never run the
+        # tools and the model got no chance to summarize), the loop makes
+        # one last request with tools disabled and a summary note.
+        return StopDecision(STOP_SUMMARIZE, f"max_steps ({config.max_steps}) reached")
     if state.tool_calls + len(response.tool_calls) > config.max_tool_calls:
         return StopDecision(STOP_STOP, f"max_tool_calls ({config.max_tool_calls}) reached")
     return StopDecision(STOP_CONTINUE)
@@ -902,12 +1020,17 @@ def _skill_contexts(
     if not skill_roots:
         return []
     names = [n for n in config.enabled_skills if n.strip()]
+    # L-04: one discovery pass per turn; the manifests are handed to the
+    # loader instead of it rediscovering per skill.
+    discovered_all = discover_skills(skill_roots)
     if not names and auto_select:
-        discovered = [m for m in discover_skills(skill_roots) if m.enabled]
+        discovered = [m for m in discovered_all if m.enabled]
         names = [m.name for m in rank_skills(user_input, discovered, limit=_AUTO_SELECT_LIMIT)]
     if not names:
         return []
-    contexts, diagnostics = load_selected_skills(names, skill_roots)
+    contexts, diagnostics = load_selected_skills(
+        names, skill_roots, manifests=discovered_all
+    )
     for diagnostic in diagnostics:
         logger.warning("skill: %s", diagnostic)
     return contexts
@@ -990,16 +1113,21 @@ async def run_agent(
     tools_config: "ToolsConfig | None" = None,
     memory_store: "MemoryStore | None" = None,
     sandbox_check: "SandboxCheck | None" = None,
+    write_denylist: Sequence[str] | None = None,
+    read_roots: Sequence[Path] | None = None,
+    write_roots: Sequence[Path] | None = None,
 ) -> AgentResult:
     """Run one agent turn from user input to final assistant response.
 
     ``policy``, ``workspace``, ``sandbox_config``, ``skill_roots``,
-    ``skill_auto_select``, ``tools_config``, ``memory_store`` and
-    ``sandbox_check`` are documented extensions to the spec §6.3
-    signature (permission knobs, the authorized root, sandbox profile
-    selection, skill-root configuration, the ``[tools]`` group toggles,
-    the user-managed note store, and the application's sandbox capability
-    probe cannot be derived from :class:`AgentConfig` alone).
+    ``skill_auto_select``, ``tools_config``, ``memory_store``,
+    ``sandbox_check``, ``write_denylist``, ``read_roots`` and ``write_roots``
+    are documented extensions to the spec §6.3 signature (permission knobs,
+    the authorized root, sandbox profile selection, skill-root
+    configuration, the ``[tools]`` group toggles, the user-managed note
+    store, the application's sandbox capability probe, the H-07 write deny
+    list, and the §6 extra read/write roots cannot be derived from
+    :class:`AgentConfig` alone).
     """
     state = AgentState.start(session.id)
     _ACTIVE_RUNS[state.run_id] = cancel_event
@@ -1008,7 +1136,7 @@ async def run_agent(
         return await _run_turn(
             session, user_input, config, emit, cancel_event, state, policy, workspace,
             sandbox_config, skill_roots, skill_auto_select, tools_config, turn_resources,
-            memory_store, sandbox_check,
+            memory_store, sandbox_check, write_denylist, read_roots, write_roots,
         )
     finally:
         _ACTIVE_RUNS.pop(state.run_id, None)
@@ -1058,13 +1186,21 @@ async def _run_turn(
     turn_resources: dict | None = None,
     memory_store: "MemoryStore | None" = None,
     sandbox_check: "SandboxCheck | None" = None,
+    write_denylist: Sequence[str] | None = None,
+    read_roots: Sequence[Path] | None = None,
+    write_roots: Sequence[Path] | None = None,
 ) -> AgentResult:
     registry = default_registry(tools_config)
     if policy is None:
         policy = _policy_from_config(config, registry)
     workspace = Path(workspace) if workspace is not None else Path.cwd()
     context = ToolContext(
-        session_id=session.id, workspace=workspace, cancel_event=cancel_event
+        session_id=session.id,
+        workspace=workspace,
+        cancel_event=cancel_event,
+        # §6: extra directories for the file tools (empty by default).
+        read_roots=tuple(read_roots) if read_roots else (),
+        write_roots=tuple(write_roots) if write_roots else (),
     )
     if turn_resources is not None:
         turn_resources["context"] = context
@@ -1075,7 +1211,29 @@ async def _run_turn(
     allowed_profiles = ["workspace"]
     if sandbox_config is not None and getattr(sandbox_config, "network", False):
         allowed_profiles.append("workspace-network")
+    # §7: the python-family profiles stay out of the allowlist until the
+    # user explicitly enables [sandbox].python_profile.
+    if sandbox_config is not None and getattr(sandbox_config, "python_profile", False):
+        allowed_profiles.extend(["workspace-python", "workspace-gpu"])
     context.extra["allowed_profiles"] = tuple(allowed_profiles)
+    # M-07: [sandbox].default_profile decides the profile a shell uses when
+    # the model does not name one; the allowlist above is still the gate.
+    context.extra["sandbox_default_profile"] = (
+        str(getattr(sandbox_config, "default_profile", "workspace") or "workspace")
+        if sandbox_config is not None
+        else "workspace"
+    )
+    # §7 step 3: extra sandbox roots for the terminal tool, from the
+    # harness config (never model arguments).  read_roots are bound
+    # read-only; write_roots only when [sandbox].bind_write_roots is on.
+    context.extra["sandbox_ro_roots"] = tuple(read_roots) if read_roots else ()
+    context.extra["sandbox_rw_roots"] = (
+        tuple(write_roots)
+        if write_roots
+        and sandbox_config is not None
+        and getattr(sandbox_config, "bind_write_roots", False)
+        else ()
+    )
     # Review #46: [sandbox].enabled is honored — disabling the sandbox
     # disables the terminal tool (fail closed; never host execution).
     context.extra["sandbox_enabled"] = (
@@ -1086,6 +1244,11 @@ async def _run_turn(
     # tool's own cache remains only as a headless fallback.
     if sandbox_check is not None:
         context.extra["sandbox_check"] = sandbox_check
+    # H-07: the write deny list for the editing tools.  None means "use the
+    # built-in default" (the tools also fall back to it when the key is
+    # absent, so headless callers keep the safe default).
+    if write_denylist is not None:
+        context.extra["write_denylist"] = tuple(write_denylist)
 
     # Ensure the user message is present exactly once (the UI may have
     # appended and persisted it already).
@@ -1107,6 +1270,11 @@ async def _run_turn(
 
     aggregate_chars = 0
     repeat_counts: dict[str, int] = {}
+    warned_repeat_keys: set[str] = set()
+    # M-03: when the step limit is reached with tools still requested, the
+    # loop makes one final tools-disabled request for a progress summary.
+    summarize_request = False
+    summarize_warning: str | None = None
 
     while True:
         if cancel_event.is_set():
@@ -1120,10 +1288,11 @@ async def _run_turn(
                 error="cancelled",
             )
 
-        state.step += 1
+        if not summarize_request:
+            state.step += 1
+            if emit is not None:
+                emit(AgentStep(state.step, state.tool_calls))
         state.status = STATUS_THINKING
-        if emit is not None:
-            emit(AgentStep(state.step, state.tool_calls))
 
         model_messages = build_model_messages(
             session,
@@ -1132,6 +1301,13 @@ async def _run_turn(
             tool_specs_chars=tool_specs_chars,
             note_context=note_context,
         )
+        request_tools = specs
+        if summarize_request:
+            # M-03: the final request carries no tools and appends a system
+            # note asking the model to summarize progress instead of
+            # requesting more tools.
+            model_messages = [*model_messages, ChatMessage.create("system", _SUMMARY_NOTE)]
+            request_tools = None
         stream_events: list[ModelEvent] = []
         usage: dict = {}
         timings: dict = {}
@@ -1141,7 +1317,7 @@ async def _run_turn(
                 model_messages,
                 model=session.model or "",
                 temperature=temperature,
-                tools=specs,
+                tools=request_tools,
                 stop_event=cancel_event,
             ):
                 if emit is not None:
@@ -1219,6 +1395,26 @@ async def _run_turn(
             ChatMessage.create("assistant", response.content, metadata=_assistant_metadata(response))
         )
 
+        if summarize_request:
+            # M-03: the summary answer ends the turn as completed-with-
+            # warning.  Tools were disabled for this request; any tool calls
+            # the model still emitted are ignored and closed so the
+            # persisted history stays provider-valid.
+            if response.tool_calls:
+                _close_open_tool_calls(
+                    session, "step limit reached; summary request has no tools"
+                )
+            state.status = STATUS_COMPLETED
+            return AgentResult(
+                run_id=state.run_id,
+                session_id=session.id,
+                status=STATUS_COMPLETED,
+                content=response.content,
+                steps=state.step,
+                tool_calls=state.tool_calls,
+                warning=summarize_warning,
+            )
+
         decision = should_continue(state, config, response)
         if decision.action == STOP_COMPLETE:
             state.status = STATUS_COMPLETED
@@ -1242,21 +1438,46 @@ async def _run_turn(
                 tool_calls=state.tool_calls,
                 error=decision.reason,
             )
+        if decision.action == STOP_SUMMARIZE:
+            # M-03: the tool calls requested at the limit are not executed;
+            # close them so the history stays coherent, then make one final
+            # tools-disabled request for a progress summary.
+            _close_open_tool_calls(session, decision.reason or "step limit reached")
+            summarize_request = True
+            summarize_warning = decision.reason or "step limit reached"
+            continue
 
         # ---- execute allowed tool calls ----
         state.status = STATUS_EXECUTING_TOOL
         calls = response.tool_calls
 
+        # M-02: the first identical-call violation hands the model a
+        # synthetic tool error ("change approach") instead of killing the
+        # turn; only repeating the call *again* after that warning fails the
+        # turn.  Legitimate repeats (e.g. reading a file after editing it)
+        # are not punished: a successful state-changing call resets the
+        # counters below.
         stop_reason = ""
+        synthetic: dict[str, ToolResult] = {}
         for call in calls:
             key = call.name + "\x00" + json.dumps(call.arguments, sort_keys=True, default=str)
             repeat_counts[key] = repeat_counts.get(key, 0) + 1
-            if repeat_counts[key] > config.max_repeated_identical_calls:
+            if repeat_counts[key] <= config.max_repeated_identical_calls:
+                continue
+            if key in warned_repeat_keys:
                 stop_reason = (
                     f"repeated identical call to {call.name} exceeds the limit "
                     f"({config.max_repeated_identical_calls})"
                 )
                 break
+            warned_repeat_keys.add(key)
+            synthetic[call.id] = _fail(
+                call,
+                f"identical call to {call.name} was repeated more than "
+                f"{config.max_repeated_identical_calls} time(s) and was NOT executed. "
+                "Change approach or vary the arguments; repeating it again ends the turn.",
+                "repeated_call",
+            )
         if stop_reason:
             _close_open_tool_calls(session, stop_reason)
             state.status = STATUS_FAILED
@@ -1270,29 +1491,53 @@ async def _run_turn(
                 error=stop_reason,
             )
 
-        try:
-            results = await execute_tool_calls(
-                calls,
-                registry,
-                policy,
-                max_parallel=config.max_parallel_tools,
-                timeout_seconds=config.tool_timeout_seconds,
-                context=context,
-                emit=emit,
-                approval_timeout_seconds=config.approval_timeout_seconds,
-            )
-        except asyncio.CancelledError:
-            # Review #5/#40: cancelling mid-tool-batch — including while an
-            # approval is pending — must not leave the assistant's
-            # tool_calls unanswered in the session (providers reject that
-            # shape).  Close the group, then propagate: the UI treats a
-            # cancelled run as "stopped".
-            _close_open_tool_calls(session, "cancelled by user")
-            state.status = STATUS_CANCELLED
-            raise
-        state.tool_calls += len(calls)
+        executable = [c for c in calls if c.id not in synthetic]
+        results: list[ToolResult] = []
+        if executable:
+            try:
+                results = await execute_tool_calls(
+                    executable,
+                    registry,
+                    policy,
+                    max_parallel=config.max_parallel_tools,
+                    timeout_seconds=config.tool_timeout_seconds,
+                    context=context,
+                    emit=emit,
+                    approval_timeout_seconds=config.approval_timeout_seconds,
+                )
+            except asyncio.CancelledError:
+                # Review #5/#40: cancelling mid-tool-batch — including while an
+                # approval is pending — must not leave the assistant's
+                # tool_calls unanswered in the session (providers reject that
+                # shape).  Close the group, then propagate: the UI treats a
+                # cancelled run as "stopped".
+                _close_open_tool_calls(session, "cancelled by user")
+                state.status = STATUS_CANCELLED
+                raise
+        state.tool_calls += len(executable)
 
+        # M-02: a successful state-changing (medium/high risk) tool call
+        # proves progress — reset the identical-call counters so legitimate
+        # repeats later in the turn are not punished.
         for result in results:
+            spec = registry.spec(result.name)
+            if (
+                result.ok
+                and spec is not None
+                and _RISK_ORDER.get(spec.risk, 0) >= _RISK_ORDER["medium"]
+            ):
+                repeat_counts.clear()
+                break
+
+        # Merge synthetic and executed results back in the original call
+        # order so every tool_call has exactly one matching tool message.
+        by_id = {r.tool_call_id: r for r in results}
+        for call in calls:
+            result = synthetic.get(call.id)
+            if result is None:
+                result = by_id.get(call.id)
+            if result is None:  # pragma: no cover — defensive only
+                continue
             session.messages.append(
                 ChatMessage.create(
                     "tool",
@@ -1489,6 +1734,10 @@ APPROVAL_MODES = frozenset({"ask", "auto"})
 STOP_CONTINUE = "continue"
 STOP_COMPLETE = "complete"
 STOP_STOP = "stop"
+# M-03: the step limit was reached while the model still wanted tools.
+# Instead of failing the turn, the loop makes one final request with tools
+# disabled and a system note asking for a progress summary.
+STOP_SUMMARIZE = "summarize"
 
 
 @dataclass(slots=True)
@@ -1549,7 +1798,7 @@ class AgentState:
 class StopDecision:
     """Result of :func:`agent.loop.should_continue` (added in step 2)."""
 
-    action: str  # one of STOP_CONTINUE / STOP_COMPLETE / STOP_STOP
+    action: str  # one of STOP_CONTINUE / STOP_COMPLETE / STOP_STOP / STOP_SUMMARIZE
     reason: str | None = None
 
 
@@ -1564,6 +1813,10 @@ class AgentResult:
     steps: int = 0
     tool_calls: int = 0
     error: str | None = None
+    # M-03: completed-with-warning carrier — the turn finished, but a limit
+    # was hit on the way (e.g. the step limit forced a tools-disabled
+    # summary request).  ``error`` stays None for such turns.
+    warning: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in {STATUS_COMPLETED, STATUS_CANCELLED, STATUS_FAILED}:
@@ -1595,7 +1848,7 @@ from config_loader.loader import AppConfig, ConfigIssue, load_config, validate_c
 from errors import ConfigError
 from model.client import close_model_client, configure_model_client
 from permissions.policy import configure_audit_log
-from sandbox.bubblewrap import SandboxCheck, validate_sandbox_environment
+from sandbox.bubblewrap import SandboxCheck
 from storage.database import Database, initialize_database
 from storage.sessions import SessionStore
 from memory.manager import MemoryStore
@@ -1651,13 +1904,13 @@ async def create_application(config_path: Path | None = None) -> Application:
     # Audit events land in the data directory (spec §6.12); redaction is
     # handled by the policy layer before anything is written.
     configure_audit_log(config.app.data_dir / "audit.log")
-    # Probe sandbox capability once so the terminal tool can fail closed and
-    # the UI can report it.  The probe is a fast, bounded subprocess; run it
-    # off the event loop.
-    sandbox_check = await asyncio.to_thread(validate_sandbox_environment)
+    # P-10: the sandbox capability probe moved to a background UI task
+    # (ChatApp._probe_sandbox) so startup never blocks on it.  Until the
+    # probe completes, ``sandbox_check`` stays None and the terminal tool
+    # fails closed.
     return Application(
         services=Services(
-            config=config, db=db, store=store, memory=MemoryStore(db), sandbox_check=sandbox_check
+            config=config, db=db, store=store, memory=MemoryStore(db)
         ),
         config_path=config_path,
         warnings=[i for i in issues if i.severity == "warning"],
@@ -1785,10 +2038,22 @@ ENV_BASE_URL_LEGACY = "BCHAT_URL"
 ENV_DATA_DIR = "LOCAL_AGENT_DATA_DIR"
 ENV_WORKSPACE = "LOCAL_AGENT_WORKSPACE"
 
-VALID_PROFILES = frozenset({"workspace", "workspace-network", "browser"})
+VALID_PROFILES = frozenset(
+    {"workspace", "workspace-network", "workspace-python", "workspace-gpu", "browser"}
+)
 VALID_MODES = frozenset({"chat", "agent"})
 VALID_APPROVAL_MODES = frozenset({"ask", "auto"})
 VALID_RISK_MODES = VALID_APPROVAL_MODES
+
+#: H-07: path components the write tools must never touch — locations where
+#: a planted file gets executed on the host later (git hooks/config, editor
+#: task runners, shell rc files, SSH material).  Configurable via
+#: ``[workspace].write_denylist`` so the user can relax it; an empty list
+#: disables the check.  The same list applies to extra write roots (§6).
+DEFAULT_WRITE_DENYLIST: tuple[str, ...] = (
+    ".git", ".hg", ".svn", ".vscode", ".idea",
+    ".envrc", ".bashrc", ".zshrc", ".profile", ".gitconfig", ".ssh",
+)
 
 
 @dataclass(slots=True)
@@ -1809,8 +2074,20 @@ class AppSection:
 @dataclass(slots=True)
 class WorkspaceConfig:
     default_root: Path = field(default_factory=lambda: _expand("~/Agents/workspace"))
-    allowed_roots: list[Path] = field(
-        default_factory=lambda: [_expand("~/Agents/workspace")]
+    # M-07: the former ``allowed_roots`` knob was removed — it was never
+    # enforced (paths were resolved against ``default_root`` only) and §6
+    # replaced it: ``default_root`` plus the read/write roots below are the
+    # authorization basis.
+    # §6: extra directories for the file tools.  read_roots are readable by
+    # the read tools (and read-only visible in the sandbox); write_roots are
+    # writable by the write tools.  The primary workspace (default_root) stays
+    # the default root for relative paths and the only sandbox working dir.
+    read_roots: list[Path] = field(default_factory=list)
+    write_roots: list[Path] = field(default_factory=list)
+    # H-07: single path-component names that block writes anywhere in the
+    # resolved path (see DEFAULT_WRITE_DENYLIST).
+    write_denylist: list[str] = field(
+        default_factory=lambda: list(DEFAULT_WRITE_DENYLIST)
     )
 
 
@@ -1819,7 +2096,18 @@ class SandboxConfig:
     enabled: bool = True
     default_profile: str = "workspace"
     network: bool = False
-    require_bwrap: bool = True
+    # M-07: the former ``require_bwrap`` knob was removed — the terminal
+    # tool already fails closed on every call when bwrap is missing (there
+    # is no host fallback), so a severity-only knob was dead weight.
+    # §6: bind write_roots into the sandbox read-write (same absolute path).
+    # Default false: the file tools can write extra roots, but run_command
+    # cannot unless the user explicitly asks for it.
+    bind_write_roots: bool = False
+    # §7: allow the workspace-python / workspace-gpu profiles (torch/CUDA
+    # workloads: no RLIMIT_AS, higher nproc/nofile caps, sandbox-local
+    # caches, longer default timeout).  Default false: the extra profiles
+    # stay out of the runtime allowlist until the user asks for them.
+    python_profile: bool = False
 
 
 @dataclass(slots=True)
@@ -1841,6 +2129,10 @@ class SkillsConfig:
         ]
     )
     auto_select: bool = False
+    # M-11: skill names pre-selected at startup (the /skills toggles then
+    # adjust this list in memory).  Unknown names degrade to a logged
+    # diagnostic at turn time, never a failure.
+    default_enabled: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -2070,13 +2362,84 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
         err("agent.max_context_tokens", "must be positive when set")
 
     w = config.workspace
-    if not w.allowed_roots:
-        err("workspace.allowed_roots", "at least one authorized root is required")
-    for root in w.allowed_roots:
+    # M-07: allowed_roots is gone; default_root is the primary workspace.
+    if not w.default_root.exists():
+        warn("workspace.default_root", f"root does not exist yet: {w.default_root}")
+    # H-07: deny-list entries are single path-component names, not paths.
+    for entry in w.write_denylist:
+        if (
+            not isinstance(entry, str)
+            or not entry
+            or entry in (".", "..")
+            or "/" in entry
+            or "\\" in entry
+        ):
+            err(
+                "workspace.write_denylist",
+                f"entries must be non-empty path component names without "
+                f"separators: {entry!r}",
+            )
+
+    # §6.3 step 2: extra read/write roots.  A root may never be `/`, `$HOME`,
+    # or a parent of the data directory, a skill root, or the sensitive
+    # home locations below.  Write roots additionally may not contain or
+    # equal a skill root, and may not live inside /usr, /etc, /boot or /opt
+    # (read roots may: read-only access to /usr is fine, §7.2).
+    home = Path.home()
+    sensitive_parents: list[Path] = [config.app.data_dir]
+    for rel in (".ssh", ".gnupg", ".config", ".local/share/local-agent"):
+        sensitive_parents.append(home / rel)
+    for root in config.skills.roots:
+        sensitive_parents.append(root)
+
+    def _resolved(root: Path) -> Path:
+        try:
+            return root.resolve()
+        except (OSError, RuntimeError):
+            return root
+
+    def _check_root(field_name: str, root: Path, *, writable: bool) -> None:
         if not root.exists():
-            warn("workspace.allowed_roots", f"root does not exist yet: {root}")
-    if w.default_root not in w.allowed_roots:
-        warn("workspace.default_root", "default root is not listed in allowed_roots")
+            warn(field_name, f"root does not exist yet: {root}")
+        # The rules below are lexical (resolve() works on missing paths).
+        resolved = _resolved(root)
+        if resolved == Path("/"):
+            err(field_name, f"root must not be /: {root}")
+            return
+        if resolved == _resolved(home):
+            err(field_name, f"root must not be $HOME: {root}")
+            return
+        for sensitive in sensitive_parents:
+            s_resolved = _resolved(sensitive)
+            if resolved == s_resolved or resolved in s_resolved.parents:
+                err(
+                    field_name,
+                    f"root must not contain {sensitive}: {root}",
+                )
+                return
+        if writable:
+            for skill_root in config.skills.roots:
+                skill_resolved = _resolved(skill_root)
+                if resolved == skill_resolved or resolved in skill_resolved.parents:
+                    err(
+                        field_name,
+                        f"write root must not contain skill root {skill_root}: {root}",
+                    )
+                    return
+            for guarded in ("/usr", "/etc", "/boot", "/opt"):
+                guard = Path(guarded)
+                # "inside" means the guard is an ancestor of the root.
+                if resolved == guard or guard in resolved.parents:
+                    err(
+                        field_name,
+                        f"write root must not be inside {guarded}: {root}",
+                    )
+                    return
+
+    for root in w.read_roots:
+        _check_root("workspace.read_roots", root, writable=False)
+    for root in w.write_roots:
+        _check_root("workspace.write_roots", root, writable=True)
 
     t = config.tools
     s = config.sandbox
@@ -2091,6 +2454,28 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
         )
     if s.default_profile not in VALID_PROFILES:
         err("sandbox.default_profile", f"must be one of: {', '.join(sorted(VALID_PROFILES))}")
+    # M-07: warn when the default profile can never pass the runtime
+    # allowlist — run_command would be denied on every call.
+    if s.default_profile == "browser":
+        warn(
+            "sandbox.default_profile",
+            "the browser profile is never in the runtime allowlist; "
+            "run_command will be denied with this default profile",
+        )
+    elif s.default_profile == "workspace-network" and not s.network:
+        warn(
+            "sandbox.default_profile",
+            "workspace-network is not in the runtime allowlist unless "
+            "[sandbox].network is true; run_command will be denied with "
+            "this default profile",
+        )
+    elif s.default_profile in ("workspace-python", "workspace-gpu") and not s.python_profile:
+        warn(
+            "sandbox.default_profile",
+            "the python-family profile is not in the runtime allowlist "
+            "unless [sandbox].python_profile is true; run_command will be "
+            "denied with this default profile",
+        )
     if s.network and s.default_profile == "workspace":
         warn(
             "sandbox.network",
@@ -2102,6 +2487,13 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
     sk = config.skills
     if sk.enabled and not sk.roots:
         err("skills.roots", "at least one skill root is required when skills are enabled")
+    # M-11: default_enabled entries are skill names, never empty.
+    for entry in sk.default_enabled:
+        if not isinstance(entry, str) or not entry.strip():
+            err(
+                "skills.default_enabled",
+                f"entries must be non-empty skill names: {entry!r}",
+            )
     # Review #45: a missing skill root is not fatal (skills degrade to no
     # matches) but the user should know nothing will be discovered there.
     if sk.enabled:
@@ -2113,7 +2505,8 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
     # into the system prompt (skill injection).  Skill roots must live outside
     # every workspace root.
     resolved_workspace_roots: list[tuple[Path, Path]] = []
-    for wroot in w.allowed_roots:
+    # M-07: every authorized root (primary workspace plus the §6 extras).
+    for wroot in [w.default_root, *w.read_roots, *w.write_roots]:
         try:
             resolved_workspace_roots.append((wroot, wroot.resolve()))
         except (OSError, RuntimeError):
@@ -2775,23 +3168,79 @@ if __name__ == "__main__":
 """local-agent entry point (step 1: chat UI over Basalt).
 
 Usage:
-    python main.py [path/to/settings.toml]
+    python main.py [path/to/settings.toml] [--workspace DIR] [--version]
 
 Environment overrides: LOCAL_AGENT_BASE_URL (legacy BCHAT_URL),
 LOCAL_AGENT_WORKSPACE (workspace root), LOCAL_AGENT_DATA_DIR.
+
+L-07: ``--workspace`` is the flag form of LOCAL_AGENT_WORKSPACE (the flag
+wins); ``--help`` and ``--version`` come from argparse.  The HK launcher
+(§5) passes remaining arguments through to this entry point.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
+import os
 import sys
+import tomllib
 from pathlib import Path
 
 from app.application import create_application, shutdown_application, start_application
 from errors import ConfigError, HarnessError
 
 
-async def amain(argv: list[str]) -> int:
-    config_path = Path(argv[0]) if argv else None
+def _version_string() -> str:
+    """Package version when installed; otherwise read pyproject.toml."""
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            return version("local-agent")
+        except PackageNotFoundError:
+            pass
+    except Exception:  # pragma: no cover - defensive
+        pass
+    try:
+        pyproject = Path(__file__).resolve().parent / "pyproject.toml"
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        return str(data["project"]["version"])
+    except Exception:  # pragma: no cover - defensive
+        return "0.1.0"
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="HK",
+        description=(
+            "local-agent TUI: chat and agent mode over an "
+            "OpenAI-compatible server."
+        ),
+    )
+    parser.add_argument(
+        "config",
+        nargs="?",
+        metavar="SETTINGS",
+        help=(
+            "path to settings.toml (default: config/settings.toml in the "
+            "project tree)"
+        ),
+    )
+    parser.add_argument(
+        "--workspace",
+        metavar="DIR",
+        help=(
+            "workspace root for the file tools (same as "
+            "LOCAL_AGENT_WORKSPACE; the flag wins)"
+        ),
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"HK {_version_string()}"
+    )
+    return parser
+
+
+async def amain(config_path: Path | None) -> int:
     try:
         app = await create_application(config_path)
     except ConfigError as exc:
@@ -2808,8 +3257,17 @@ async def amain(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    return asyncio.run(amain(args))
+    args = _build_parser().parse_args(
+        list(sys.argv[1:] if argv is None else argv)
+    )
+    if args.workspace:
+        # The config loader reads LOCAL_AGENT_WORKSPACE at load time.
+        os.environ["LOCAL_AGENT_WORKSPACE"] = str(
+            Path(args.workspace).expanduser()
+        )
+    return asyncio.run(
+        amain(Path(args.config) if args.config else None)
+    )
 
 
 if __name__ == "__main__":
@@ -3093,17 +3551,48 @@ def _split_terms(query: str) -> list[str]:
     return [t for t in query.replace(",", " ").split() if t]
 
 
+# M-06: a small stopword list.  OR-ing common words ("the", "how", "do")
+# makes unrelated notes match and get injected every turn.
+_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "but", "by", "can",
+        "did", "do", "does", "for", "from", "had", "has", "have", "how",
+        "i", "if", "in", "is", "it", "its", "of", "on", "or", "should",
+        "so", "than", "that", "the", "then", "there", "these", "this",
+        "to", "was", "were", "what", "when", "where", "which", "who",
+        "why", "will", "with", "would", "you", "your",
+    }
+)
+
+#: M-06: words shorter than this carry too little signal to match on.
+_MIN_TERM_CHARS = 3
+
+
+def _salient_terms(query: str) -> list[str]:
+    """Terms worth searching for: not stopwords, at least 3 characters.
+
+    M-06: a query of only stopwords/short words yields no terms, so no
+    notes are injected rather than everything.
+    """
+    return [
+        t
+        for t in _split_terms(query)
+        if len(t) >= _MIN_TERM_CHARS and t.lower() not in _STOPWORDS
+    ]
+
+
 def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _fts_match_query(query: str) -> str:
-    """Build a safe FTS5 MATCH expression: each term is double-quoted and
-    OR-joined, so user text can never inject FTS syntax and natural
-    questions match on any salient term (bm25 then ranks by relevance).
-    Empty query → "" (no results).
+    """Build a safe FTS5 MATCH expression: each salient term is
+    double-quoted and OR-joined, so user text can never inject FTS syntax
+    and natural questions match on any salient term (bm25 then ranks by
+    relevance).  M-06: stopwords and words shorter than 3 characters are
+    dropped first; a query with no remaining term → "" (no results).
     """
-    terms = _split_terms(query)
+    terms = _salient_terms(query)
     if not terms:
         return ""
     quoted = ' OR '.join('"' + t.replace('"', '""') + '"' for t in terms[:8])
@@ -4143,26 +4632,41 @@ def _normalize_arguments(arguments: Mapping[str, object]) -> dict:
     return out
 
 
+def _has_marker(name: str, marker: str) -> bool:
+    """Whole-word marker match (L-02).
+
+    The marker must occupy complete underscore-separated segments of the
+    tool name: ``stat`` matches ``stat_file`` but not ``status_report``,
+    and ``install_package`` matches ``install_package_foo``.  Plain
+    substring matching classified unrelated names by accident.
+    """
+    return re.search(r"(?:^|_)" + re.escape(marker) + r"(?:$|_)", name) is not None
+
+
 def classify_tool_action(tool_name: str, arguments: Mapping[str, object]) -> RiskLevel:
     """Classify a requested action before execution.
 
     Deterministic rules from the tool name/group and argument shape.  The
-    model cannot set or lower its own risk level.
+    model cannot set or lower its own risk level.  Markers match whole
+    underscore-separated words (L-02), never substrings.
     """
     lowered = tool_name.lower()
     # Privilege escalation and host-level operations are always high.
     if any(
-        marker in lowered
+        _has_marker(lowered, marker)
         for marker in ("sudo", "pkexec", "install_package", "system_service", "kernel")
     ):
         return "high"
     # Write-capable filesystem operations.
-    if any(marker in lowered for marker in ("write", "edit", "patch", "delete", "remove")):
+    if any(
+        _has_marker(lowered, marker)
+        for marker in ("write", "edit", "patch", "delete", "remove")
+    ):
         return "medium"
     # Browser automation is network-capable: high.  HTTP APIs: medium — but
     # review #12: a non-idempotent method mutates remote state or can
     # exfiltrate data through the request body, so it is high risk.
-    if "browser" in lowered:
+    if _has_marker(lowered, "browser"):
         return "high"
     if lowered.startswith("http"):
         raw_method = arguments.get("method") if isinstance(arguments, Mapping) else None
@@ -4172,7 +4676,7 @@ def classify_tool_action(tool_name: str, arguments: Mapping[str, object]) -> Ris
         return "medium"
     # Read-only filesystem operations are low risk.
     if any(
-        marker in lowered
+        _has_marker(lowered, marker)
         for marker in ("read", "list", "search", "grep", "find", "stat")
     ):
         return "low"
@@ -4206,9 +4710,17 @@ def evaluate_permission(action: ToolAction, policy: PermissionPolicy) -> Permiss
         return PermissionDecision(DECISION_ALLOW, "writes permitted by policy")
 
     # High risk: commands, browsers, privilege escalation.
-    if policy.deny_privilege_escalation and _looks_like_escalation(name):
+    # M-07: the escalation check covers command arguments too — the realistic
+    # case is a run_command call whose command string invokes
+    # sudo/su/pkexec, which the tool-name check alone never saw.
+    escalation = _looks_like_escalation(name) or (
+        policy.deny_privilege_escalation
+        and _looks_like_command(name)
+        and _command_arguments_escalate(action.arguments)
+    )
+    if policy.deny_privilege_escalation and escalation:
         return PermissionDecision(DECISION_DENY, "privilege escalation denied")
-    if policy.approval_mode == "auto" and not _looks_like_escalation(name):
+    if policy.approval_mode == "auto" and not escalation:
         return PermissionDecision(DECISION_ALLOW, "auto mode")
     # Review #27: ask_before_commands governs command-like high-risk actions
     # (the knob was previously ignored — high risk always asked).  Symmetric
@@ -4216,7 +4728,7 @@ def evaluate_permission(action: ToolAction, policy: PermissionPolicy) -> Permiss
     # privilege-escalation deny above still wins.
     if (
         not policy.ask_before_commands
-        and not _looks_like_escalation(name)
+        and not escalation
         and _looks_like_command(name)
     ):
         return PermissionDecision(DECISION_ALLOW, "commands permitted by policy")
@@ -4224,16 +4736,50 @@ def evaluate_permission(action: ToolAction, policy: PermissionPolicy) -> Permiss
 
 
 def _looks_like_escalation(tool_name: str) -> bool:
+    # L-02: whole underscore-separated words, not substrings.
+    lowered = tool_name.lower()
     return any(
-        marker in tool_name.lower()
+        _has_marker(lowered, marker)
         for marker in ("sudo", "pkexec", "privilege", "system_service", "kernel")
     )
 
 
+# M-07: privilege-escalation tokens inside command strings.  A token must
+# sit at a command position (start of string, or after a shell separator,
+# operator, or quote) so ordinary text that merely mentions the word
+# ("grep sudo log") is not denied.  Defense in depth only — the sandbox is
+# the real boundary, and shell tricks (aliases, encoding) are not caught
+# here.
+_ESCALATION_COMMAND_RE = re.compile(
+    r"""(?:^|[;&|(`"']|\$\(|&&|\|\|)\s*"""
+    r"""(sudo|pkexec|doas|runas|su)(?=$|[\s;&|)`"'])""",
+    re.IGNORECASE,
+)
+
+
+def _command_arguments_escalate(arguments: Mapping[str, object]) -> bool:
+    """True when a command-like tool's arguments carry an escalation token
+    (e.g. ``run_command`` with ``command="sudo ..."``).
+    """
+    for value in arguments.values():
+        if isinstance(value, str) and _ESCALATION_COMMAND_RE.search(value):
+            return True
+    return False
+
+
 def _looks_like_command(tool_name: str) -> bool:
-    """Command-like tool names (the terminal tool; review #27)."""
+    """Command-like tool names (the terminal tool; review #27).
+
+    M-07: also gates argument inspection — only command-like tools have
+    their arguments scanned for escalation tokens, so file content
+    mentioning "sudo" never trips the deny.
+    """
+    # L-02: whole underscore-separated words, not substrings.
     lowered = tool_name.lower()
-    return any(marker in lowered for marker in ("command", "shell", "terminal"))
+    return any(
+        _has_marker(lowered, marker)
+        for marker in ("command", "shell", "terminal")
+    )
 
 
 _audit_path: Path | None = None
@@ -4409,6 +4955,25 @@ _READ_CHUNK = 65536
 # sandbox, so ``/lib64`` is bound explicitly when present.
 _RUNTIME_MOUNT_CANDIDATES = ("/usr", "/lib64", "/lib")
 
+# §7/H-06: a handful of /etc files Python and other runtimes need inside
+# the sandbox (the dynamic loader cache, name resolution for the sandboxed
+# uid, timezone).  /etc as a whole is never bound — only these paths, and
+# only when they exist on the host.
+_ETC_FILE_MOUNTS = (
+    "/etc/ld.so.cache",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/localtime",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+)
+
+# §7: GPU device nodes bound read-write for the workspace-gpu profile.
+# Only nodes that exist on the host are listed (discovery at argv build
+# time, never model-controlled).
+_GPU_DEVICE_GLOBS = ("nvidia*",)
+_GPU_DEVICE_EXTRA = ("/dev/dri",)
+
 
 class SandboxPathError(ValueError):
     """Raised when a path escapes the authorized workspace."""
@@ -4532,12 +5097,37 @@ def _with_prlimit(profile: SandboxProfile, command: Sequence[str]) -> list[str]:
     return [prlimit, *flags, "--", *command]
 
 
+def _etc_file_mounts() -> list[str]:
+    """Existing /etc runtime files/directories for the sandbox (H-06)."""
+    return [m for m in _ETC_FILE_MOUNTS if Path(m).exists()]
+
+
+def _gpu_device_mounts() -> list[str]:
+    """Existing NVIDIA device nodes and the DRI folder (§7, GPU profile).
+
+    Listed at argv build time; only paths present on the host are bound.
+    """
+    mounts: list[str] = []
+    dev = Path("/dev")
+    for pattern in _GPU_DEVICE_GLOBS:
+        for path in sorted(dev.glob(pattern)):
+            if str(path) not in mounts:
+                mounts.append(str(path))
+    for extra in _GPU_DEVICE_EXTRA:
+        if Path(extra).exists() and extra not in mounts:
+            mounts.append(extra)
+    return mounts
+
+
 def build_bwrap_argv(
     profile: SandboxProfile,
     workspace: Path,
     cwd: Path,
     command: Sequence[str],
     env: Mapping[str, str],
+    *,
+    ro_roots: Sequence[Path] = (),
+    rw_roots: Sequence[Path] = (),
 ) -> list[str]:
     """Build a Bubblewrap argument vector without invoking a shell.
 
@@ -4545,8 +5135,16 @@ def build_bwrap_argv(
     system runtime paths read-only, creates private temporary directories,
     binds only the authorized workspace (writable for shell profiles), sets
     the sandbox working directory, and clears the host environment before
-    applying the profile's allowlist.  Returns argv only; process
-    supervision performs execution.
+    applying the profile's allowlist (and the profile's fixed_env).  Returns
+    argv only; process supervision performs execution.
+
+    ``ro_roots``/``rw_roots`` (§7 step 3) are harness-provided extra
+    directories, never model-controlled.  Each is bound at the *same*
+    absolute path inside the sandbox (venv scripts and pyvenv.cfg contain
+    absolute paths, so remapping would break them).  ``--ro-bind-try`` /
+    ``--bind-try`` tolerate roots that do not exist yet.  Roots are bound
+    only for workspace-writable profiles; the caller decides whether write
+    roots are passed at all (``[sandbox].bind_write_roots``).
     """
     workspace = Path(workspace).resolve()
     if not workspace.is_dir():
@@ -4574,8 +5172,23 @@ def build_bwrap_argv(
     for mount in _system_runtime_mounts():
         argv += ["--ro-bind", mount, mount]
 
+    # H-06: /proc is required for real workloads (multiprocessing, CPU
+    # affinity, /proc/self reads); a fresh procfs over the pid namespace.
+    argv += ["--proc", "/proc"]
+
+    # H-06: a few /etc files read-only (loader cache, passwd/group,
+    # timezone, loader config).  /etc as a whole is never bound.
+    for mount in _etc_file_mounts():
+        argv += ["--ro-bind", mount, mount]
+
     # Minimal /dev and a private /tmp.
     argv += ["--dev", "/dev", "--tmpfs", "/tmp"]
+
+    # §7: GPU device nodes (workspace-gpu only), bound read-write.  Only
+    # nodes that exist on the host; discovery happens here at call time.
+    if profile.gpu_devices:
+        for dev in _gpu_device_mounts():
+            argv += ["--bind", dev, dev]
 
     # Workspace bind + working directory.
     if profile.workspace_writable:
@@ -4596,8 +5209,28 @@ def build_bwrap_argv(
         # Browser-style profile: no workspace access; work in private /tmp.
         argv += ["--chdir", "/tmp"]
 
+    # §7 step 3: extra roots (harness-provided, never model-provided).
+    # Same absolute path inside the sandbox; try-variants tolerate missing
+    # sources.  Only workspace-writable profiles bind extra roots at all.
+    if profile.workspace_writable:
+        for root in ro_roots:
+            root_path = Path(root)
+            if not root_path.is_absolute():
+                raise SandboxPathError(
+                    f"sandbox root must be an absolute path: {root}"
+                )
+            argv += ["--ro-bind-try", str(root_path), str(root_path)]
+        for root in rw_roots:
+            root_path = Path(root)
+            if not root_path.is_absolute():
+                raise SandboxPathError(
+                    f"sandbox write root must be an absolute path: {root}"
+                )
+            argv += ["--bind-try", str(root_path), str(root_path)]
+
     # Environment: clear the host env, then apply the allowlist and a
-    # sandbox-local HOME (never the host home).
+    # sandbox-local HOME (never the host home), then the profile's fixed
+    # env (§7: cache locations, thread caps).
     argv += ["--clearenv"]
     for key in profile.env_allowlist:
         value = env.get(key)
@@ -4605,6 +5238,8 @@ def build_bwrap_argv(
             argv += ["--setenv", key, value]
     home = WORKSPACE_MOUNT_POINT if profile.workspace_writable else "/tmp"
     argv += ["--setenv", "HOME", home]
+    for key, value in profile.fixed_env:
+        argv += ["--setenv", key, value]
 
     # Separator, then the command (optionally under prlimit).
     argv += ["--"]
@@ -4847,12 +5482,29 @@ class SandboxProfile:
     rlimit_nofile: int | None = 4096
     rlimit_as: int | None = DEFAULT_RLIMIT_AS_BYTES
     description: str = ""
+    # §7: fixed environment applied after the allowlist (declarative, never
+    # model-controlled): pairs of (key, value) set via ``--setenv`` after the
+    # host env was cleared.  Used for sandbox-local cache locations and
+    # thread caps so a workload cannot write caches into the workspace or
+    # saturate every core.
+    fixed_env: tuple[tuple[str, str], ...] = ()
+    # §7: may bind GPU device nodes (NVIDIA devices, /dev/dri) that exist
+    # on the host.  Discovery happens in ``build_bwrap_argv`` at call time;
+    # only the declarative permission lives here.
+    gpu_devices: bool = False
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("profile name must be non-empty")
         if not isinstance(self.env_allowlist, tuple):
             raise ValueError("env_allowlist must be a tuple")
+        if not isinstance(self.fixed_env, tuple):
+            raise ValueError("fixed_env must be a tuple of (key, value) pairs")
+        for pair in self.fixed_env:
+            if not isinstance(pair, tuple) or len(pair) != 2 or not all(
+                isinstance(part, str) for part in pair
+            ):
+                raise ValueError("fixed_env entries must be (str, str) pairs")
         if self.max_output_bytes <= 0:
             raise ValueError("max_output_bytes must be positive")
         if self.timeout_seconds <= 0:
@@ -4886,6 +5538,75 @@ def _workspace_network_profile() -> SandboxProfile:
     )
 
 
+# §7: thread caps for the python-family profiles.  Without them a single
+# torch command can saturate every core on the host; the cap keeps the
+# sandboxed workload polite while still using multiple threads.
+_PYTHON_THREAD_ENV: tuple[tuple[str, str], ...] = (
+    ("OMP_NUM_THREADS", "8"),
+    ("MKL_NUM_THREADS", "8"),
+    ("OPENBLAS_NUM_THREADS", "8"),
+    ("NUMEXPR_NUM_THREADS", "8"),
+)
+
+# §7: cache locations inside the sandbox's private /tmp.  HOME is
+# workspace-bound, so without these a torch/triton/matplotlib import would
+# write its caches into the workspace (or fail when the workspace is not
+# writable).  Apps create the directories themselves when missing.
+_PYTHON_CACHE_ENV: tuple[tuple[str, str], ...] = (
+    ("XDG_CACHE_HOME", "/tmp/.cache"),
+    ("TORCH_HOME", "/tmp/.cache/torch"),
+    ("TRITON_CACHE_DIR", "/tmp/.cache/triton"),
+    ("CUDA_CACHE_PATH", "/tmp/.cache/cuda"),
+    ("MPLCONFIGDIR", "/tmp/.cache/matplotlib"),
+    ("NUMBA_CACHE_DIR", "/tmp/.cache/numba"),
+)
+
+
+def _workspace_python_profile() -> SandboxProfile:
+    return SandboxProfile(
+        name="workspace-python",
+        network=False,
+        workspace_writable=True,
+        # H-06/§7: torch/CUDA reserve large virtual address ranges at
+        # import time; a 4 GiB RLIMIT_AS makes ``import torch`` fail before
+        # any real work happens.  The cap is disabled for this profile;
+        # the process/fd caps still bound fork bombs and fd leaks.
+        rlimit_as=None,
+        rlimit_nproc=4096,
+        rlimit_nofile=4096,
+        # §7: longer default wall-clock (the tool schema still caps at 300s).
+        timeout_seconds=120.0,
+        fixed_env=(*_PYTHON_CACHE_ENV, *_PYTHON_THREAD_ENV),
+        description=(
+            "Python workload sandbox: no host network, writable workspace, "
+            "no address-space cap (torch/CUDA reserve large virtual ranges), "
+            "higher process/fd caps, longer timeout, sandbox-local caches, "
+            "and bounded thread counts."
+        ),
+    )
+
+
+def _workspace_gpu_profile() -> SandboxProfile:
+    return SandboxProfile(
+        name="workspace-gpu",
+        network=False,
+        workspace_writable=True,
+        rlimit_as=None,
+        rlimit_nproc=4096,
+        rlimit_nofile=4096,
+        timeout_seconds=120.0,
+        fixed_env=(*_PYTHON_CACHE_ENV, *_PYTHON_THREAD_ENV),
+        # Device nodes (NVIDIA devices, /dev/dri) that exist on the host are
+        # bound read-write by build_bwrap_argv at call time.
+        gpu_devices=True,
+        description=(
+            "GPU workload sandbox: like workspace-python plus read-write "
+            "binds of the NVIDIA device nodes and /dev/dri that exist on "
+            "the host.  Off unless explicitly enabled by configuration."
+        ),
+    )
+
+
 def _browser_profile() -> SandboxProfile:
     return SandboxProfile(
         name="browser",
@@ -4904,6 +5625,8 @@ _PROFILES: dict[str, SandboxProfile] = {
     for p in (
         _workspace_profile(),
         _workspace_network_profile(),
+        _workspace_python_profile(),
+        _workspace_gpu_profile(),
         _browser_profile(),
     )
 }
@@ -4929,6 +5652,22 @@ def get_sandbox_profile(name: str) -> SandboxProfile:
 
 def all_profile_names() -> tuple[str, ...]:
     return tuple(sorted(_PROFILES))
+
+
+#: Profile reserved for the browser tool; never selectable for shell commands.
+_BROWSER_PROFILE_NAME = "browser"
+
+
+def model_selectable_profile_names() -> tuple[str, ...]:
+    """Profile names the terminal tool lists in its tool schema (H-04).
+
+    Every profile a shell command may run under appears in the enum —
+    including network-capable ones — so the model can request a profile
+    the harness allows via ``allowed_profiles``.  The runtime check in
+    the terminal tool remains the real gate: a profile the harness does
+    not allow is denied even when it appears in the enum.
+    """
+    return tuple(sorted(name for name in _PROFILES if name != _BROWSER_PROFILE_NAME))
 
 ##############################################################################
 # FILE: skills/__init__.py
@@ -4964,6 +5703,50 @@ logger = logging.getLogger(__name__)
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 
+#: P-12: small discovery cache.  Discovery runs every turn, so re-reading
+#: and re-validating every manifest each time is wasted work.  The cache is
+#: keyed on the roots plus a signature of their directory state: the root's
+#: own mtime plus, for every candidate skill directory, the directory mtime
+#: and its SKILL.toml mtime.  Any add/remove/rename or manifest edit
+#: changes a signature and forces a fresh scan.  Manifests are frozen
+#: dataclasses, so cached instances can be shared safely; only the returned
+#: list is copied.
+_CACHE_MAX_ENTRIES = 32
+_DISCOVERY_CACHE: dict[tuple, list[SkillManifest]] = {}
+
+
+def _root_signature(root_path: Path) -> tuple | None:
+    """Mtime signature of one skill root (P-12), or ``None`` when the root
+    cannot be scanned (missing/unreadable — discovery logs and skips it)."""
+    try:
+        root_mtime = root_path.stat().st_mtime_ns
+    except OSError:
+        return None
+    parts: list[tuple] = [(root_path, root_mtime)]
+    try:
+        children = sorted(root_path.iterdir())
+    except OSError:
+        return None
+    for child in children:
+        try:
+            if not child.is_dir():
+                continue
+            manifest_path = child / MANIFEST_FILENAME
+            if not manifest_path.is_file():
+                continue
+            child_mtime = child.stat().st_mtime_ns
+            manifest_mtime = manifest_path.stat().st_mtime_ns
+        except OSError:
+            continue
+        parts.append((child, child_mtime, manifest_mtime))
+    return tuple(parts)
+
+
+def clear_discovery_cache() -> None:
+    """Drop the P-12 discovery cache (used by tests and tooling)."""
+    _DISCOVERY_CACHE.clear()
+
+
 def discover_skills(roots: Sequence[Path]) -> list[SkillManifest]:
     """Discover valid skill manifests under ``roots`` (spec §6.11).
 
@@ -4971,11 +5754,27 @@ def discover_skills(roots: Sequence[Path]) -> list[SkillManifest]:
     precedence then directory name.  Missing roots, unreadable manifests,
     and schema violations are logged and skipped — discovery never raises
     for a single bad skill.
+
+    P-12: results are cached on the roots' mtime signatures; an unchanged
+    directory tree is served from the cache without re-reading manifests.
     """
+    root_list = tuple(Path(root) for root in roots)
+    cache_key = (root_list, tuple(_root_signature(r) for r in root_list))
+    cached = _DISCOVERY_CACHE.get(cache_key)
+    if cached is not None:
+        return list(cached)
+    manifests = _discover_uncached(root_list)
+    if len(_DISCOVERY_CACHE) >= _CACHE_MAX_ENTRIES:
+        # Simple bound: the cache is a performance hint, never correctness.
+        _DISCOVERY_CACHE.clear()
+    _DISCOVERY_CACHE[cache_key] = manifests
+    return list(manifests)
+
+
+def _discover_uncached(root_list: tuple[Path, ...]) -> list[SkillManifest]:
     manifests: list[SkillManifest] = []
     seen: dict[str, Path] = {}
-    for root in roots:
-        root_path = Path(root)
+    for root_path in root_list:
         if not root_path.is_dir():
             logger.warning("skill root not found or not a directory: %s", root_path)
             continue
@@ -5105,6 +5904,15 @@ def load_skill(
     manifest = _find_manifest(name, roots)
     if manifest is None:
         raise SkillLoadError(f"skill not found: {name!r}")
+    return _load_manifest(manifest, max_chars=max_chars)
+
+
+def _load_manifest(
+    manifest: SkillManifest, *, max_chars: int = DEFAULT_MAX_INSTRUCTION_CHARS
+) -> SkillContext:
+    """Load one already-discovered manifest (L-04: discovery is done once
+    by the caller, not per skill)."""
+    name = manifest.name
     if not manifest.enabled:
         raise SkillLoadError(f"skill {name!r} is disabled in its manifest")
 
@@ -5134,19 +5942,35 @@ def load_skill(
 
 
 def load_selected_skills(
-    names: Sequence[str], roots: Sequence[Path], max_chars: int = DEFAULT_MAX_INSTRUCTION_CHARS
+    names: Sequence[str],
+    roots: Sequence[Path],
+    max_chars: int = DEFAULT_MAX_INSTRUCTION_CHARS,
+    manifests: Sequence[SkillManifest] | None = None,
 ) -> tuple[list[SkillContext], list[str]]:
     """Load several skills by name; failures become diagnostics.
 
     Returns ``(contexts, diagnostics)`` — one diagnostic string per skill
     that could not be loaded.  Used by the agent loop so a broken or
     missing selection degrades gracefully instead of failing the turn.
+
+    L-04: discovery runs **once per call** (one agent turn) instead of
+    once per skill.  When the caller already discovered the manifests
+    (e.g. for auto-select ranking), pass them as ``manifests``; earlier
+    roots win on name collisions, matching :func:`_find_manifest`'s order.
     """
+    if manifests is None:
+        manifests = discover_skills(roots)
+    by_name: dict[str, SkillManifest] = {}
+    for manifest in manifests:
+        by_name.setdefault(manifest.name, manifest)  # first root wins
     contexts: list[SkillContext] = []
     diagnostics: list[str] = []
     for name in names:
         try:
-            contexts.append(load_skill(name, roots, max_chars=max_chars))
+            manifest = by_name.get(name)
+            if manifest is None:
+                raise SkillLoadError(f"skill not found: {name!r}")
+            contexts.append(_load_manifest(manifest, max_chars=max_chars))
         except SkillLoadError as exc:
             diagnostics.append(str(exc))
             logger.warning("skill load failed: %s", exc)
@@ -5433,6 +6257,14 @@ CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes (updated_at DESC);
 """,
     ),
     (
+        # L-06 downgrade note: this migration runs `ALTER TABLE ... ADD
+        # COLUMN` inside `executescript` (which implicitly commits any
+        # open transaction first).  SQLite cannot undo the column
+        # automatically.  To downgrade to schema v2, run
+        #     ALTER TABLE messages DROP COLUMN tool_call_id;
+        # (SQLite >= 3.35) against a copy of the database, or rebuild the
+        # table.  Older binaries ignore the extra column, so downgrading
+        # the app usually needs no database change at all.
         3,
         """
 ALTER TABLE messages ADD COLUMN tool_call_id TEXT;
@@ -5501,7 +6333,18 @@ def initialize_database(path: Path) -> Database:
 
     db = Database(path=path, conn=conn)
     try:
-        for pragma in ("journal_mode = WAL", "foreign_keys = ON", "busy_timeout = 5000", "synchronous = NORMAL"):
+        for pragma in (
+            "journal_mode = WAL",
+            "foreign_keys = ON",
+            "busy_timeout = 5000",
+            "synchronous = NORMAL",
+            # P-13: larger page cache and in-memory temp store — the DB is
+            # small and read-heavy per turn (session load, note search), so
+            # keeping pages cached cuts re-reads; temp tables never touch
+            # disk for these query shapes.
+            "cache_size = -8192",
+            "temp_store = MEMORY",
+        ):
             db.execute(f"PRAGMA {pragma}")
         check = db.query("PRAGMA quick_check")
         result = str(check[0][0]) if check else ""
@@ -5578,6 +6421,11 @@ class Session:
     system_prompt_id: str | None
     settings_json: str
     messages: list[ChatMessage] = field(default_factory=list)
+    # P-02 (prompt-cache hysteresis): index into ``messages`` where the
+    # previous model request's compaction window started.  A projection
+    # cursor only — never persisted, never part of the history.  Resets
+    # to 0 when the session is reloaded from the database.
+    compaction_front: int = 0
 
     @property
     def settings(self) -> dict:
@@ -5892,12 +6740,14 @@ class TestShouldContinue:
         assert decision.action == "complete"
 
     def test_max_steps(self):
+        # M-03: at the step limit the loop does not fail — it makes one
+        # final tools-disabled summary request (STOP_SUMMARIZE).
         state = AgentState.start("r")
         state.step = 3
         response = ModelResponse()
         response.tool_calls = [ToolCall("c", "read_file")]
         decision = should_continue(state, make_config(max_steps=3), response)
-        assert decision.action == "stop"
+        assert decision.action == "summarize"
         assert "max_steps" in decision.reason
 
     def test_max_tool_calls(self):
@@ -5967,6 +6817,123 @@ class TestRunAgent:
         assert [s.step for s in steps] == [1, 2]
 
     @pytest.mark.anyio
+    async def test_extra_roots_reach_the_tool_context(self, monkeypatch, workspace, tmp_path):
+        # §6: run_agent passes the configured read/write roots through to
+        # the ToolContext, so an absolute path inside a read root works.
+        extra = tmp_path / "extra"
+        extra.mkdir()
+        (extra / "data.py").write_text("DATA = 42\n")
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": str(extra / "data.py")}),
+                content_events("read the extra root"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "look",
+            make_config(),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            read_roots=[extra],
+        )
+        assert result.status == "completed"
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is True
+        assert "DATA = 42" in tool_msg.content
+
+    @pytest.mark.anyio
+    async def test_absolute_path_outside_roots_denied(self, monkeypatch, workspace):
+        # §6: without the root configured, an absolute path is denied by the
+        # resolver (the argument validator no longer rejects leading slashes).
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": "/etc/passwd"}),
+                content_events("denied"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "look",
+            make_config(),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is False
+        assert tool_msg.metadata["error_code"] == "path_denied"
+
+    @pytest.mark.anyio
+    async def test_python_profile_gated_by_config(self, monkeypatch, workspace):
+        # §7: workspace-python is only allowed when [sandbox].python_profile
+        # is on.  A down sandbox check keeps the test from spawning bwrap.
+        from config_loader.loader import SandboxConfig
+        from sandbox.bubblewrap import SandboxCheck
+
+        down = SandboxCheck(bwrap_available=False, probe_ok=False, notes=("test",))
+
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events(
+                    "run_command",
+                    {"command": "true", "profile": "workspace-python"},
+                ),
+                content_events("ok"),
+            ],
+        )
+        session = make_session()
+        await run_agent(
+            session,
+            "run",
+            make_config(approval_mode="auto", enabled_tools=["run_command"]),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            sandbox_config=SandboxConfig(python_profile=False),
+            sandbox_check=down,
+        )
+        tool_msg = next(m for m in session.messages if m.role == "tool")
+        assert tool_msg.metadata["ok"] is False
+        # The profile gate fires before any sandbox capability check.
+        assert "not allowed" in tool_msg.content
+
+        # With the flag on, the profile passes the gate; the down-sandbox
+        # check then fails closed (proving the gate, without spawning bwrap).
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events(
+                    "run_command",
+                    {"command": "true", "profile": "workspace-python"},
+                    call_id="c2",
+                ),
+                content_events("ok"),
+            ],
+        )
+        session2 = make_session()
+        await run_agent(
+            session2,
+            "run",
+            make_config(approval_mode="auto", enabled_tools=["run_command"]),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+            sandbox_config=SandboxConfig(python_profile=True),
+            sandbox_check=down,
+        )
+        tool_msg2 = next(m for m in session2.messages if m.role == "tool")
+        assert tool_msg2.metadata["ok"] is False
+        assert tool_msg2.metadata["error_code"] == "sandbox_unavailable"
+
+    @pytest.mark.anyio
     async def test_unknown_tool_not_executed(self, monkeypatch, workspace):
         install_fake_stream(
             monkeypatch,
@@ -6014,8 +6981,15 @@ class TestRunAgent:
 
     @pytest.mark.anyio
     async def test_max_steps_limit(self, monkeypatch, workspace):
+        # M-03: hitting the step limit while the model still wants tools
+        # completes the turn with a warning after one final tools-disabled
+        # summary request — instead of failing it.
         install_fake_stream(
-            monkeypatch, [tool_call_events("read_file", {"path": "README.md"})]
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": "README.md"}),
+                content_events("summary of progress"),
+            ],
         )
         session = make_session()
         result = await run_agent(
@@ -6026,9 +7000,58 @@ class TestRunAgent:
             asyncio.Event(),
             workspace=workspace,
         )
-        assert result.status == "failed"
-        assert "max_steps" in (result.error or "")
+        assert result.status == "completed"
+        assert "max_steps" in (result.warning or "")
+        assert result.error is None
+        assert result.content == "summary of progress"
         assert result.tool_calls == 0  # never got to execute
+
+    @pytest.mark.anyio
+    async def test_step_limit_triggers_tools_disabled_summary_request(
+        self, monkeypatch, workspace
+    ):
+        # M-03: the final request carries no tools and appends the summary
+        # system note to the end of the model messages.
+        seen: list[dict] = []
+        calls = {"n": 0}
+
+        async def fake(
+            messages,
+            model="",
+            tools=None,
+            temperature=None,
+            max_tokens=None,
+            stop_event=None,
+        ):
+            calls["n"] += 1
+            seen.append({"tools": tools, "messages": list(messages)})
+            events = (
+                tool_call_events("read_file", {"path": "README.md"})
+                if calls["n"] == 1
+                else content_events("progress summary")
+            )
+            for ev in events:
+                yield ev
+
+        monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(max_steps=1),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        assert result.content == "progress summary"
+        assert "max_steps" in (result.warning or "")
+        assert len(seen) == 2
+        assert seen[0]["tools"] is not None
+        assert seen[1]["tools"] is None  # tools disabled for the summary
+        last_msg = seen[1]["messages"][-1]
+        assert last_msg.role == "system"
+        assert "step limit has been reached" in last_msg.content
 
     @pytest.mark.anyio
     async def test_repeated_identical_calls_stop(self, monkeypatch, workspace):
@@ -6046,7 +7069,83 @@ class TestRunAgent:
         )
         assert result.status == "failed"
         assert "repeated identical call" in (result.error or "")
-        assert result.tool_calls == 2  # two allowed, third refused
+        assert result.tool_calls == 2  # two executed; M-02: the third gets a
+        # synthetic error, the fourth (identical again) fails the turn
+
+    @pytest.mark.anyio
+    async def test_first_identical_repeat_returns_synthetic_error(self, monkeypatch, workspace):
+        # M-02: the first identical-call violation hands the model a
+        # synthetic tool error instead of killing the turn; the model can
+        # then change approach and answer.
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": "README.md"}),
+                tool_call_events("read_file", {"path": "README.md"}),
+                tool_call_events("read_file", {"path": "README.md"}),
+                content_events("changed approach"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(max_steps=10, max_repeated_identical_calls=2),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        assert result.content == "changed approach"
+        assert result.tool_calls == 2  # only the first two executed
+        synthetic = [
+            m
+            for m in session.messages
+            if m.role == "tool" and "was NOT executed" in m.content
+        ]
+        assert len(synthetic) == 1
+        assert synthetic[0].metadata["ok"] is False
+        assert synthetic[0].metadata["error_code"] == "repeated_call"
+
+    @pytest.mark.anyio
+    async def test_successful_write_resets_repeat_counters(self, monkeypatch, workspace):
+        # M-02: reading the same file before and after editing it is a
+        # legitimate repeat — a successful state-changing (medium/high
+        # risk) call resets the identical-call counters.
+        install_fake_stream(
+            monkeypatch,
+            [
+                tool_call_events("read_file", {"path": "README.md"}, call_id="r1"),
+                tool_call_events("read_file", {"path": "README.md"}, call_id="r2"),
+                tool_call_events(
+                    "write_file", {"path": "note.txt", "content": "hi"}, call_id="w1"
+                ),
+                tool_call_events("read_file", {"path": "README.md"}, call_id="r3"),
+                tool_call_events("read_file", {"path": "README.md"}, call_id="r4"),
+                content_events("done"),
+            ],
+        )
+        session = make_session()
+        result = await run_agent(
+            session,
+            "loop",
+            make_config(
+                max_steps=10,
+                max_repeated_identical_calls=2,
+                approval_mode="auto",
+                enabled_tools=["read_file", "list_directory", "search_files", "write_file"],
+            ),
+            lambda e: None,
+            asyncio.Event(),
+            workspace=workspace,
+        )
+        assert result.status == "completed"
+        assert result.content == "done"
+        assert result.tool_calls == 5  # r1, r2, w1, r3, r4 — none synthetic
+        assert not any(
+            m.role == "tool" and "was NOT executed" in m.content
+            for m in session.messages
+        )
 
     @pytest.mark.anyio
     async def test_aggregate_limit_reports_concrete_numbers(self, monkeypatch, workspace):
@@ -6077,7 +7176,10 @@ class TestRunAgent:
         """
         install_fake_stream(
             monkeypatch,
-            [tool_call_events("read_file", {"path": "README.md"}, call_id="c-orphan")],
+            [
+                tool_call_events("read_file", {"path": "README.md"}, call_id="c-orphan"),
+                content_events("summary"),
+            ],
         )
         session = make_session()
         result = await run_agent(
@@ -6088,11 +7190,17 @@ class TestRunAgent:
             asyncio.Event(),
             workspace=workspace,
         )
-        assert result.status == "failed"
+        # M-03: the turn now completes (with warning) after closing the
+        # orphan group and one summary request.
+        assert result.status == "completed"
         assert result.tool_calls == 0  # the call never executed
-        last = session.messages[-1]
-        assert last.role == "tool"
-        assert last.tool_call_id == "c-orphan"
+        synthetic = [
+            m
+            for m in session.messages
+            if m.role == "tool" and m.tool_call_id == "c-orphan"
+        ]
+        assert len(synthetic) == 1
+        last = synthetic[0]
         assert last.metadata.get("synthetic") is True
         assert last.metadata.get("ok") is False
         # History is provider-coherent: every assistant tool_call is answered.
@@ -7138,6 +8246,33 @@ class TestStep6Network:
         names = {t.name for t in (recorded["tools"] or [])}
         assert "http_request" not in names
         assert not names.intersection(self.BROWSER_TOOLS)
+
+    def test_p11_browser_http_imported_lazily(self):
+        # P-11: agent.loop must not import the browser/http tool modules at
+        # module level — they are only loaded when default_registry sees
+        # the flag on.  Checked in a fresh interpreter because other tests
+        # may have imported them already.
+        import subprocess
+        import sys
+
+        code = (
+            "import sys\n"
+            "import agent.loop\n"
+            "agent.loop.default_registry()\n"
+            "assert 'tools.browser' not in sys.modules, 'browser imported eagerly'\n"
+            "assert 'tools.http' not in sys.modules, 'http imported eagerly'\n"
+            "from config_loader.loader import ToolsConfig\n"
+            "reg = agent.loop.default_registry(ToolsConfig(http=True, browser=True))\n"
+            "assert 'tools.browser' in sys.modules\n"
+            "assert 'tools.http' in sys.modules\n"
+            "assert reg is not None\n"
+            "print('lazy-imports-ok')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "lazy-imports-ok" in proc.stdout
 
     @pytest.mark.anyio
     async def test_http_tool_exposed_when_enabled(self, monkeypatch, workspace):
@@ -8564,9 +9699,10 @@ from app.application import Application, Services
 from config_loader.loader import load_config
 from model.schemas import ChatMessage, ModelEvent, ModelEventKind, ModelInfo, ToolCallDelta
 from memory.manager import MemoryStore
+from permissions.approval import ApprovalRequest
 from storage.database import initialize_database
 from storage.sessions import SessionStore
-from ui.chat import ChatApp, Prompt
+from ui.chat import ApprovalPrompt, ChatApp, Prompt
 from ui.messages import AssistantMsg, SysMsg, ToolActivityMsg, UserMsg
 
 
@@ -8796,6 +9932,203 @@ async def test_agent_mode_runs_tools_and_persists(tmp_path, monkeypatch):
         roles = [m.role for m in session.messages]
         assert roles == ["user", "assistant", "tool", "assistant"]
         assert "agent note" in session.messages[2].content
+
+
+@pytest.mark.anyio
+async def test_temp_and_model_changes_apply_in_agent_mode(tmp_path, monkeypatch):
+    """H-01: /temp and the probe's model choice must reach the agent loop,
+    not just SQLite — run_agent reads model/settings from the in-memory
+    session."""
+    import agent.loop as loop_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    captured: dict = {}
+
+    async def fake(*args, **kwargs):
+        captured["temperature"] = kwargs.get("temperature")
+        captured["model"] = kwargs.get("model")
+        yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="ok")
+        yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    host.services.config.workspace.default_root = ws
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+
+        prompt.text = "/agent"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+
+        prompt.text = "/temp 0.9"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app.temp == 0.9
+
+        prompt.text = "hi"
+        prompt.post_message(Prompt.Submit())
+        for _ in range(100):
+            if app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        for _ in range(300):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        # The agent turn ran with the UI's temperature, not the default.
+        assert captured.get("temperature") == 0.9
+        # H-01: the in-memory session (what run_agent reads) is in sync.
+        assert app.session.settings.get("temp") == 0.9
+        # The probe auto-selected test-model; UI and session agree, and the
+        # turn used it.
+        assert app.model == "test-model"
+        assert app.session.model == "test-model"
+        assert captured.get("model") == "test-model"
+
+
+@pytest.mark.anyio
+async def test_agent_steps_render_separate_bubbles(tmp_path, monkeypatch):
+    """H-02: narration from intermediate steps must not be merged into the
+    final answer — each model step renders its own bubble."""
+    import agent.loop as loop_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "note.txt").write_text("agent note")
+    calls = {"n": 0}
+
+    async def fake(*args, **kwargs):
+        calls["n"] += 1
+        await asyncio.sleep(0.01)
+        if calls["n"] == 1:
+            yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="Let me read the file.")
+            yield ModelEvent(
+                kind=ModelEventKind.TOOL_CALL_DELTA,
+                delta=ToolCallDelta(
+                    index=0,
+                    call_id="c1",
+                    name="read_file",
+                    arguments_fragment='{"path": "note.txt"}',
+                ),
+            )
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="tool_calls")
+        else:
+            yield ModelEvent(
+                kind=ModelEventKind.CONTENT_DELTA, text="The note says: agent note"
+            )
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    host.services.config.workspace.default_root = ws
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+
+        prompt.text = "/agent"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        prompt.text = "read note.txt"
+        prompt.post_message(Prompt.Submit())
+        for _ in range(100):
+            if app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        for _ in range(300):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        # Before H-02 both steps' text landed in one merged bubble; now each
+        # step keeps its own bubble with its own answer.
+        answers = [a.answer for a in app.query(AssistantMsg)]
+        assert answers == ["Let me read the file.", "The note says: agent note"]
+
+
+@pytest.mark.anyio
+async def test_agent_turn_keeps_work_when_tools_ran_but_answer_empty(tmp_path, monkeypatch):
+    """H-03: when tools ran and had real effects, an empty final answer must
+    not roll the whole turn back (the old behaviour deleted the user prompt
+    and all tool work)."""
+    import agent.loop as loop_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "note.txt").write_text("agent note")
+    calls = {"n": 0}
+
+    async def fake(*args, **kwargs):
+        calls["n"] += 1
+        await asyncio.sleep(0.01)
+        if calls["n"] == 1:
+            yield ModelEvent(
+                kind=ModelEventKind.TOOL_CALL_DELTA,
+                delta=ToolCallDelta(
+                    index=0,
+                    call_id="c1",
+                    name="read_file",
+                    arguments_fragment='{"path": "note.txt"}',
+                ),
+            )
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="tool_calls")
+        else:
+            # Finish with no content: nothing usable for the answer.
+            yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    monkeypatch.setattr(loop_mod, "stream_chat_completion", fake)
+
+    host = make_host(tmp_path)
+    host.services.config.workspace.default_root = ws
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        prompt.text = "/agent"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        prompt.text = "read note.txt"
+        prompt.post_message(Prompt.Submit())
+        for _ in range(100):
+            if app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        for _ in range(300):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        # The tool ran and its result is kept — no rollback.
+        session = host.services.store.load_session(
+            host.services.store.get_last_session_id()
+        )
+        roles = [m.role for m in session.messages]
+        assert roles == ["user", "assistant", "tool", "assistant"]
+        assert "agent note" in session.messages[2].content
+        # The user's prompt was NOT put back in the box, and the user
+        # message widget is still rendered.
+        assert app.query_one(Prompt).text == ""
+        assert list(app.query(UserMsg))
 
 
 @pytest.mark.anyio
@@ -9596,6 +10929,199 @@ async def test_regen_removes_whole_tool_turn(tmp_path, monkeypatch):
         persisted = store.load_session(app.session.id)
         assert [m.role for m in persisted.messages] == ["user", "assistant"]
 
+
+def test_default_enabled_skills_initialized_from_config(tmp_path):
+    # M-11: the app's skill selection starts from [skills].default_enabled
+    # instead of an empty in-memory list.
+    host = make_host(tmp_path)
+    host.services.config.skills.default_enabled = ["code-review"]
+    app = ChatApp(host)
+    assert app._enabled_skills == ["code-review"]
+
+
+def test_default_enabled_skills_empty_by_default(tmp_path):
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    assert app._enabled_skills == []
+
+
+# ---------------------------------------------------------------- M-10
+
+
+def _make_ws_host(tmp_path):
+    """Host whose workspace is a temp dir (for write-approval tests)."""
+    host = make_host(tmp_path)
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    host.services.config.workspace.default_root = ws
+    return host, ws
+
+
+def _write_request(rid: str, path: str, tool: str = "write_file") -> ApprovalRequest:
+    args = {"path": path, "content": "x"} if tool != "apply_patch" else {"path": path, "patch": "--- a\n"}
+    return ApprovalRequest(
+        request_id=rid, tool_name=tool, arguments=args, reason="test write", risk="medium"
+    )
+
+
+async def _wait_pending(app, timeout_ticks: int = 30) -> None:
+    for _ in range(timeout_ticks):
+        await asyncio.sleep(0.01)
+        if app._pending_approvals:
+            return
+    raise AssertionError("no approval prompt appeared")
+
+
+def test_write_scope_dir(tmp_path):
+    # M-10 scope resolution: write tools only, resolved inside the roots.
+    from ui.chat import ChatApp
+
+    host, ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    scope = app._write_scope_dir(_write_request("r1", "sub/a.txt"))
+    assert scope == (ws / "sub").resolve()
+    # apply_patch scopes to the base directory itself.
+    scope = app._write_scope_dir(_write_request("r2", "sub", tool="apply_patch"))
+    assert scope == (ws / "sub").resolve()
+    # Non-write tools never qualify.
+    assert app._write_scope_dir(_write_request("r3", "sub/a.txt", tool="run_command")) is None
+    # Paths outside the authorized roots fail closed.
+    outside = ApprovalRequest(
+        request_id="r4", tool_name="write_file",
+        arguments={"path": "/etc/passwd", "content": "x"}, reason="t", risk="medium",
+    )
+    assert app._write_scope_dir(outside) is None
+    # Missing path argument fails closed.
+    no_path = ApprovalRequest(
+        request_id="r5", tool_name="write_file", arguments={}, reason="t", risk="medium"
+    )
+    assert app._write_scope_dir(no_path) is None
+
+
+@pytest.mark.anyio
+async def test_approval_keybinding_y_approves(tmp_path):
+    # M-10: the prompt auto-focuses; "y" approves without the mouse.
+    host, _ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        task = asyncio.create_task(
+            app.handle_approval_request(_write_request("r1", "sub/a.txt"))
+        )
+        await _wait_pending(app)
+        assert isinstance(app.focused, ApprovalPrompt)
+        await pilot.press("y")
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result.approved is True
+        assert not app._pending_approvals
+
+
+@pytest.mark.anyio
+async def test_approval_keybinding_n_denies(tmp_path):
+    host, _ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        task = asyncio.create_task(
+            app.handle_approval_request(_write_request("r1", "sub/a.txt"))
+        )
+        await _wait_pending(app)
+        await pilot.press("n")
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result.approved is False
+
+
+@pytest.mark.anyio
+async def test_y_typing_not_stolen_while_input_focused(tmp_path):
+    # M-10: the app-level y/n fallback must not steal keys from the input
+    # box — typing "y" there must insert the character, not approve.
+    host, _ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        task = asyncio.create_task(
+            app.handle_approval_request(_write_request("r1", "sub/a.txt"))
+        )
+        await _wait_pending(app)
+        prompt = app.query_one(Prompt)
+        prompt.focus()
+        await pilot.pause()
+        prompt.text = ""
+        await pilot.press("y")
+        await pilot.pause()
+        assert prompt.text == "y"
+        assert not task.done()  # still pending: the key was typed, not decided
+        # The oldest-pending fallback action decides when nothing consumed
+        # the key (app-level y/n route here).
+        app.action_approve_pending()
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result.approved is True
+
+
+@pytest.mark.anyio
+async def test_session_write_approval_always_button(tmp_path):
+    # M-10: "Always in <dir>" pre-approves later writes under that exact
+    # directory for this session only; other directories still prompt.
+    host, ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        task1 = asyncio.create_task(
+            app.handle_approval_request(_write_request("r1", "sub/a.txt"))
+        )
+        await _wait_pending(app)
+        # Write requests offer the session-scoped choice.
+        btn = app.query_one("#approval-always")
+        btn.press()
+        result1 = await asyncio.wait_for(task1, timeout=5)
+        assert result1.approved is True
+        assert (ws / "sub").resolve() in app._session_write_approvals
+
+        # Same directory: auto-approved without a prompt.
+        result2 = await asyncio.wait_for(
+            app.handle_approval_request(_write_request("r2", "sub/b.txt")), timeout=5
+        )
+        assert result2.approved is True
+        assert "session approval" in result2.reason
+        assert not app._pending_approvals
+
+        # Different directory: still prompts.
+        task3 = asyncio.create_task(
+            app.handle_approval_request(_write_request("r3", "other/c.txt"))
+        )
+        await _wait_pending(app)
+        assert app.query_one("#approval-always") is not None
+        await pilot.press("n")
+        result3 = await asyncio.wait_for(task3, timeout=5)
+        assert result3.approved is False
+
+        # /new clears the session scope.
+        await app.action_new()
+        assert app._session_write_approvals == set()
+
+
+@pytest.mark.anyio
+async def test_session_write_approval_non_write_tools_not_affected(tmp_path):
+    # M-10: the session scope never applies to non-write tools, even when
+    # the directory is pre-approved.
+    host, ws = _make_ws_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._session_write_approvals.add((ws / "sub").resolve())
+        task = asyncio.create_task(
+            app.handle_approval_request(
+                ApprovalRequest(
+                    request_id="r1", tool_name="run_command",
+                    arguments={"command": "ls"}, reason="t", risk="high",
+                )
+            )
+        )
+        await _wait_pending(app)  # a command still prompts
+        await pilot.press("n")
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result.approved is False
+
 ##############################################################################
 # FILE: tests/sandbox/__init__.py
 ##############################################################################
@@ -9609,6 +11135,11 @@ async def test_regen_removes_whole_tool_turn(tmp_path, monkeypatch):
 The real-Bubblewrap tests are skipped when bwrap or the required kernel
 namespaces are unavailable, so the suite stays green on hosts without
 sandbox support (the terminal tool itself fails closed in that case).
+
+L-08 CI note: the skip is deliberate, but it hides sandbox regressions.
+For full coverage, CI runners should install ``bubblewrap`` and allow
+unprivileged user namespaces (``sysctl kernel.unprivileged_userns_clone=1``
+on Debian/Ubuntu, or a container with the right seccomp/apparmor profile).
 """
 from __future__ import annotations
 
@@ -9836,10 +11367,16 @@ class TestBuildBwrapArgv:
         assert profile.rlimit_as == DEFAULT_RLIMIT_AS_BYTES
         assert profile.rlimit_as > 0
 
-    def test_all_profiles_declare_memory_limit(self):
+    def test_all_profiles_declare_memory_limit_except_python_family(self):
+        # H-06/§7: torch/CUDA reserve large virtual ranges at import time,
+        # so the python-family profiles disable RLIMIT_AS.  Every other
+        # profile keeps the RAM-first cap.
         for name in all_profile_names():
             profile = get_sandbox_profile(name)
-            assert profile.rlimit_as is not None and profile.rlimit_as > 0
+            if name in ("workspace-python", "workspace-gpu"):
+                assert profile.rlimit_as is None
+            else:
+                assert profile.rlimit_as is not None and profile.rlimit_as > 0
 
     def test_memory_limit_is_passed_to_prlimit(self, workspace):
         profile = get_sandbox_profile("workspace")
@@ -9864,6 +11401,149 @@ class TestBuildBwrapArgv:
     def test_nonpositive_memory_limit_rejected(self):
         with pytest.raises(ValueError):
             SandboxProfile(name="bad-mem", rlimit_as=0)
+
+    # -- H-06: /proc and selective /etc ------------------------------------
+
+    def test_proc_is_mounted(self, workspace):
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        assert "--proc" in argv
+        assert "/proc" in argv
+
+    def test_etc_files_bound_read_only(self, workspace):
+        # H-06: a few /etc files are bound read-only; /etc as a whole is
+        # never bound.
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        pairs = list(zip(argv, argv[1:], argv[2:]))
+        ro_triples = [(a, b, c) for a, b, c in pairs if a == "--ro-bind"]
+        for src, _dest1, dest2 in ro_triples:
+            assert not (src == "/etc" or src.startswith("/etc/")) or dest2 == src
+        # When the host has them, the loader cache and passwd are present.
+        if Path("/etc/ld.so.cache").exists():
+            assert "/etc/ld.so.cache" in argv
+        if Path("/etc/passwd").exists():
+            assert "/etc/passwd" in argv
+        # The whole /etc directory is never bound.
+        assert ("--ro-bind", "/etc", "/etc") not in [
+            (argv[i], argv[i + 1], argv[i + 2]) for i in range(len(argv) - 2)
+        ]
+
+    # -- §7 step 3: extra roots, fixed env, GPU devices ---------------------
+
+    def test_ro_roots_bound_read_only_at_same_path(self, workspace, tmp_path):
+        extra = tmp_path / "extra"
+        extra.mkdir()
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin"},
+            ro_roots=[extra],
+        )
+        assert "--ro-bind-try" in argv
+        i = argv.index("--ro-bind-try")
+        assert argv[i + 1] == str(extra)
+        assert argv[i + 2] == str(extra)
+
+    def test_rw_roots_bound_read_write(self, workspace, tmp_path):
+        extra = tmp_path / "writable"
+        extra.mkdir()
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin"},
+            rw_roots=[extra],
+        )
+        assert "--bind-try" in argv
+        i = argv.index("--bind-try")
+        assert argv[i + 1] == str(extra)
+        assert argv[i + 2] == str(extra)
+
+    def test_relative_roots_rejected(self, workspace):
+        profile = get_sandbox_profile("workspace")
+        with pytest.raises(SandboxPathError):
+            build_bwrap_argv(
+                profile,
+                workspace,
+                workspace,
+                ["/usr/bin/true"],
+                {"PATH": "/usr/bin"},
+                ro_roots=[Path("relative/root")],
+            )
+
+    def test_ro_roots_not_bound_for_non_workspace_profiles(self, workspace, tmp_path):
+        # The browser profile has no workspace access; extra roots are not
+        # bound for it either.
+        extra = tmp_path / "extra"
+        extra.mkdir()
+        profile = get_sandbox_profile("browser")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin"},
+            ro_roots=[extra],
+        )
+        assert "--ro-bind-try" not in argv
+
+    def test_fixed_env_applied_after_allowlist(self, workspace):
+        profile = get_sandbox_profile("workspace-python")
+        assert profile.fixed_env  # the python family declares fixed env
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        # Cache locations point inside the sandbox-private /tmp ...
+        for key in ("XDG_CACHE_HOME", "TORCH_HOME", "TRITON_CACHE_DIR"):
+            i = argv.index("--setenv")
+            # find this key specifically
+            found = False
+            for j, token in enumerate(argv):
+                if token == "--setenv" and argv[j + 1] == key:
+                    assert argv[j + 2].startswith("/tmp/")
+                    found = True
+            assert found, f"{key} not set"
+        # ... and thread caps are present.
+        for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+            assert key in argv
+        # fixed_env comes after the allowlist entries (order in argv).
+        assert argv.index("--setenv", argv.index("--clearenv")) < argv.index(
+            "--setenv", argv.index("XDG_CACHE_HOME") - 2
+        )
+
+    def test_gpu_devices_only_for_gpu_profile(self, workspace):
+        base = get_sandbox_profile("workspace-python")
+        argv = build_bwrap_argv(
+            base, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        assert "--bind" in argv  # workspace bind
+        # No nvidia device binds without the gpu profile.
+        assert not any(t.startswith("/dev/nvidia") for t in argv)
+        gpu = get_sandbox_profile("workspace-gpu")
+        argv_gpu = build_bwrap_argv(
+            gpu, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        # Existing host device nodes are bound read-write at the same path.
+        for dev in sorted(Path("/dev").glob("nvidia*")):
+            i = argv_gpu.index("--bind")
+            # find the bind pair for this device
+            found = any(
+                argv_gpu[j] == "--bind" and argv_gpu[j + 1] == str(dev)
+                for j in range(len(argv_gpu) - 1)
+            )
+            assert found, f"{dev} not bound"
+        if Path("/dev/dri").exists():
+            assert "/dev/dri" in argv_gpu
 
 
 # ---------------------------------------------------------------------------
@@ -9955,6 +11635,22 @@ class TestSuperviseProcess:
         proc = await task
         assert proc.cancelled
         assert proc.elapsed_seconds < 10
+
+    @pytest.mark.anyio
+    async def test_python_profile_runs_python_with_proc(self, workspace, bwrap_ready):
+        # H-06/§7: the workspace-python profile must be able to run a real
+        # interpreter (proc mount, /etc loader files, no RLIMIT_AS).
+        profile = get_sandbox_profile("workspace-python")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/bash", "-c", "python3 -c 'import os; print(os.getpid() > 0)'"],
+            os.environ,
+        )
+        proc = await supervise_process(argv, timeout_seconds=30, output_limit_bytes=100000)
+        assert proc.exit_code == 0, proc.stderr
+        assert "True" in proc.stdout
 
 ##############################################################################
 # FILE: tests/sandbox/test_isolation.py
@@ -10161,6 +11857,7 @@ from sandbox.profiles import (
     WORKSPACE_MOUNT_POINT,
     all_profile_names,
     get_sandbox_profile,
+    model_selectable_profile_names,
 )
 
 
@@ -10183,6 +11880,45 @@ class TestProfileLookup:
         assert p.workspace_writable is False
         assert p.network is True
 
+    def test_workspace_python_profile(self):
+        # §7: torch/CUDA workloads need no RLIMIT_AS, higher nproc/fd caps,
+        # a longer default timeout, and sandbox-local caches.
+        p = get_sandbox_profile("workspace-python")
+        assert p.network is False
+        assert p.workspace_writable is True
+        assert p.rlimit_as is None  # H-06: the 4 GiB cap breaks import torch
+        assert p.rlimit_nproc is not None and p.rlimit_nproc >= 4096
+        assert p.rlimit_nofile is not None and p.rlimit_nofile >= 4096
+        assert p.timeout_seconds == 120.0
+        assert p.gpu_devices is False
+        keys = {k for k, _ in p.fixed_env}
+        assert "XDG_CACHE_HOME" in keys
+        assert "TORCH_HOME" in keys
+        assert "TRITON_CACHE_DIR" in keys
+        assert "OMP_NUM_THREADS" in keys
+        assert "MKL_NUM_THREADS" in keys
+        # Cache locations live inside the sandbox-private /tmp.
+        for k, v in p.fixed_env:
+            if k in ("XDG_CACHE_HOME", "TORCH_HOME", "TRITON_CACHE_DIR", "CUDA_CACHE_PATH"):
+                assert v.startswith("/tmp/"), (k, v)
+
+    def test_workspace_gpu_profile_is_python_plus_devices(self):
+        # §7: workspace-gpu mirrors workspace-python and adds device binds.
+        py = get_sandbox_profile("workspace-python")
+        gpu = get_sandbox_profile("workspace-gpu")
+        assert gpu.gpu_devices is True
+        assert gpu.rlimit_as == py.rlimit_as is None
+        assert gpu.timeout_seconds == py.timeout_seconds
+        assert dict(gpu.fixed_env) == dict(py.fixed_env)
+
+    def test_fixed_env_rejects_bad_construction(self):
+        from sandbox.profiles import SandboxProfile
+
+        with pytest.raises(ValueError):
+            SandboxProfile(name="bad-env", fixed_env="X=1")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            SandboxProfile(name="bad-env", fixed_env=(("A",),))  # type: ignore[arg-type]
+
     def test_unknown_profile_fails_closed(self):
         with pytest.raises(ValueError):
             get_sandbox_profile("does-not-exist")
@@ -10194,6 +11930,20 @@ class TestProfileLookup:
     def test_valid_names_match_registry(self):
         assert VALID_PROFILE_NAMES == frozenset(all_profile_names())
         assert "workspace" in VALID_PROFILE_NAMES
+
+    def test_model_selectable_names_exclude_browser(self):
+        # H-04: the terminal tool schema lists every shell-selectable
+        # profile (including network-capable ones); the browser profile is
+        # reserved for the browser tool and must not appear.
+        names = model_selectable_profile_names()
+        assert "workspace" in names
+        assert "workspace-network" in names
+        # §7: the python-family profiles are model-selectable in the schema;
+        # the runtime allowlist ([sandbox].python_profile) is the real gate.
+        assert "workspace-python" in names
+        assert "workspace-gpu" in names
+        assert "browser" not in names
+        assert set(names) <= VALID_PROFILE_NAMES
 
 
 class TestProfileSafety:
@@ -10562,6 +12312,7 @@ import pytest
 
 from config_loader.loader import (
     DEFAULT_CONFIG_PATH,
+    DEFAULT_WRITE_DENYLIST,
     PROJECT_ROOT,
     load_config,
     validate_config,
@@ -10580,6 +12331,7 @@ def test_shipped_settings_file_loads():
     assert config.model.base_url.startswith("http")
     assert config.agent.max_steps == 20
     assert config.tools.terminal is True
+    assert config.sandbox.python_profile is False
     assert config.unknown_sections == []
     assert validate_config(config) == [] or all(
         i.severity == "warning" for i in validate_config(config)
@@ -10608,6 +12360,149 @@ def test_empty_file_gives_documented_defaults(tmp_path):
     assert config.permissions.approval_mode == "ask"
     assert config.tools.browser is False
     assert config.tools.http is False
+    # H-07: the write deny list ships with the built-in default.
+    assert config.workspace.write_denylist == list(DEFAULT_WRITE_DENYLIST)
+    # M-11: no skills are pre-selected by default.
+    assert config.skills.default_enabled == []
+
+
+def test_skills_default_enabled(tmp_path):
+    # M-11: [skills].default_enabled pre-selects skills at startup; the
+    # /skills toggles then adjust the in-memory list.
+    text = """
+[skills]
+default_enabled = ["bash-usage", "code-review"]
+"""
+    config = load_config(write_toml(tmp_path, text))
+    assert config.skills.default_enabled == ["bash-usage", "code-review"]
+    assert not [i for i in validate_config(config) if i.severity == "error"]
+
+    # Blank entries are config errors (malformed lists fail closed).
+    bad = """
+[skills]
+default_enabled = ["ok", "  "]
+"""
+    config = load_config(write_toml(tmp_path, bad))
+    assert any(
+        i.field == "skills.default_enabled" and i.severity == "error"
+        for i in validate_config(config)
+    )
+
+    # A bare string is not a list.
+    with pytest.raises(ConfigError):
+        load_config(
+            write_toml(tmp_path, '[skills]\ndefault_enabled = "bash-usage"\n')
+        )
+
+
+def test_write_denylist_override_and_relaxation(tmp_path):
+    # H-07: the deny list is a config key; the user can relax it and an
+    # empty list disables the check entirely.
+    text = """
+[workspace]
+write_denylist = [".git", "build"]
+"""
+    config = load_config(write_toml(tmp_path, text))
+    assert config.workspace.write_denylist == [".git", "build"]
+    assert not [i for i in validate_config(config) if i.severity == "error"]
+
+    empty = """
+[workspace]
+write_denylist = []
+"""
+    config = load_config(write_toml(tmp_path, empty))
+    assert config.workspace.write_denylist == []
+    assert not [i for i in validate_config(config) if i.severity == "error"]
+
+
+def test_extra_root_lists_defaults(tmp_path):
+    # §6: read_roots / write_roots default to empty; bind_write_roots is off.
+    # §7: the python-family profiles stay disabled by default.
+    config = load_config(write_toml(tmp_path, ""))
+    assert config.workspace.read_roots == []
+    assert config.workspace.write_roots == []
+    assert config.sandbox.bind_write_roots is False
+    assert config.sandbox.python_profile is False
+
+
+def test_python_profile_toggle(tmp_path):
+    # §7: [sandbox].python_profile is a strict boolean config key.
+    text = """
+[sandbox]
+python_profile = true
+"""
+    config = load_config(write_toml(tmp_path, text))
+    assert config.sandbox.python_profile is True
+    assert not [i for i in validate_config(config) if i.severity == "error"]
+
+    bad = """
+[sandbox]
+python_profile = 1
+"""
+    with pytest.raises(ConfigError):
+        load_config(write_toml(tmp_path, bad))
+
+
+def test_extra_roots_validation(tmp_path, monkeypatch):
+    # §6.3 step 2: a root may not be / or $HOME or contain sensitive
+    # locations; write roots may not contain skill roots nor live inside
+    # /usr, /etc, /boot, /opt (read roots may).
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    def load(text: str):
+        return load_config(write_toml(tmp_path, text))
+
+    def errored(config) -> set[str]:
+        return {i.field for i in validate_config(config) if i.severity == "error"}
+
+    # $HOME and / are rejected for both lists.
+    assert "workspace.read_roots" in errored(load(f'[workspace]\nread_roots = ["{home}"]'))
+    assert "workspace.write_roots" in errored(load(f'[workspace]\nwrite_roots = ["{home}"]'))
+    assert "workspace.read_roots" in errored(load('[workspace]\nread_roots = ["/"]'))
+
+    # A root containing ~/.ssh (or the data dir, or a skill root) is rejected.
+    assert "workspace.read_roots" in errored(load(f'[workspace]\nread_roots = ["{tmp_path}"]'))
+    assert "workspace.write_roots" in errored(
+        load(f'[workspace]\nwrite_roots = ["{tmp_path}"]\n\n[skills]\nroots = ["{skills}"]')
+    )
+
+    # Write roots inside /usr, /etc, /boot or /opt are hard errors; read
+    # roots inside /usr are fine (§7.2).
+    for guard in ("/usr/lib", "/etc", "/boot", "/opt"):
+        assert "workspace.write_roots" in errored(
+            load(f'[workspace]\nwrite_roots = ["{guard}"]')
+        ), guard
+    assert "workspace.read_roots" not in errored(load('[workspace]\nread_roots = ["/usr/lib"]'))
+
+    # A missing root is a warning, not an error.
+    missing = tmp_path / "not-there"
+    config = load(f'[workspace]\nread_roots = ["{missing}"]')
+    issues = validate_config(config)
+    assert "workspace.read_roots" not in {i.field for i in issues if i.severity == "error"}
+    assert any(
+        i.field == "workspace.read_roots" and i.severity == "warning" for i in issues
+    )
+
+    # A plain existing directory is valid for both lists.
+    data = tmp_path / "data"
+    data.mkdir()
+    config = load(f'[workspace]\nread_roots = ["{data}"]\nwrite_roots = ["{data}"]')
+    assert not [i for i in validate_config(config) if i.severity == "error"]
+
+
+def test_write_denylist_rejects_path_like_entries(tmp_path):
+    # H-07: entries are single path-component names, not paths.
+    text = """
+[workspace]
+write_denylist = ["a/b", "..", ""]
+"""
+    issues = validate_config(load_config(write_toml(tmp_path, text)))
+    errored = {i.field for i in issues if i.severity == "error"}
+    assert "workspace.write_denylist" in errored
 
 
 def test_toml_overrides(tmp_path):
@@ -10667,10 +12562,12 @@ def test_int_not_accepted_as_bool(tmp_path):
 
 
 def test_path_expansion(tmp_path):
-    text = '[workspace]\ndefault_root = "~/Agents/wk"\nallowed_roots = ["relroot"]\n'
+    # M-07: allowed_roots is gone; relative §6 roots still resolve against
+    # the project root.
+    text = '[workspace]\ndefault_root = "~/Agents/wk"\nread_roots = ["relroot"]\n'
     config = load_config(write_toml(tmp_path, text))
     assert config.workspace.default_root == Path.home() / "Agents" / "wk"
-    assert config.workspace.allowed_roots == [PROJECT_ROOT / "relroot"]
+    assert config.workspace.read_roots == [PROJECT_ROOT / "relroot"]
 
 
 def test_unknown_section_reported(tmp_path):
@@ -10700,9 +12597,6 @@ max_parallel_tools = 0
 
 [permissions]
 approval_mode = "weird"
-
-[workspace]
-allowed_roots = []
 """
     issues = validate_config(load_config(write_toml(tmp_path, text)))
     errored = {i.field for i in issues if i.severity == "error"}
@@ -10712,7 +12606,6 @@ allowed_roots = []
         "agent.max_steps",
         "agent.max_parallel_tools",
         "permissions.approval_mode",
-        "workspace.allowed_roots",
     } <= errored
 
 
@@ -10724,7 +12617,6 @@ def test_skill_root_inside_workspace_warns(tmp_path):
     text = f"""
 [workspace]
 default_root = "{ws}"
-allowed_roots = ["{ws}"]
 
 [skills]
 enabled = true
@@ -10742,7 +12634,6 @@ def test_skill_root_outside_workspace_not_flagged(tmp_path):
     text = f"""
 [workspace]
 default_root = "{ws}"
-allowed_roots = ["{ws}"]
 
 [skills]
 enabled = true
@@ -10767,6 +12658,30 @@ enabled = false
     issues = validate_config(load_config(write_toml(tmp_path, text)))
     assert any(
         i.field == "tools.terminal" and i.severity == "warning" for i in issues
+    )
+
+
+def test_default_profile_allowlist_warnings(tmp_path):
+    # M-07: a default profile that can never pass the runtime allowlist is
+    # warned about instead of silently denying every run_command.
+    def warnings_for(sandbox_toml: str):
+        config = load_config(write_toml(tmp_path, f"[sandbox]\n{sandbox_toml}"))
+        return [
+            i for i in validate_config(config)
+            if i.field == "sandbox.default_profile" and i.severity == "warning"
+        ]
+
+    assert warnings_for('default_profile = "workspace-network"\n')
+    assert warnings_for('default_profile = "workspace-python"\n')
+    assert warnings_for('default_profile = "workspace-gpu"\n')
+    assert warnings_for('default_profile = "browser"\n')
+    # Consistent combinations produce no warning.
+    assert not warnings_for('default_profile = "workspace"\n')
+    assert not warnings_for(
+        'default_profile = "workspace-network"\nnetwork = true\n'
+    )
+    assert not warnings_for(
+        'default_profile = "workspace-python"\npython_profile = true\n'
     )
 
 
@@ -10859,6 +12774,36 @@ def test_compact_drops_oldest_to_fit():
     assert kept[-1] is messages[-1]
     # session list untouched
     assert len(messages) == 6
+
+
+def test_estimate_counts_tool_call_arguments():
+    # M-01: an assistant message with empty content but a large tool-call
+    # argument must not be estimated as nearly free; the serialized
+    # tool_calls travel to the model in full.
+    big_arg = "x" * 4000
+    m = msg(
+        "assistant",
+        "",
+        metadata={
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "write_file", "arguments": big_arg},
+                }
+            ]
+        },
+    )
+    assert estimate_message_tokens([m]) > 900  # not just the ~4-token overhead
+
+    # compact_history uses the same shared formula: a budget too small for
+    # the tool-call group must drop that group.
+    messages = [m, msg("user", "tail"), msg("assistant", "done")]
+    kept, omitted = compact_history(messages, budget_tokens=50, min_recent=1)
+    assert omitted >= 1
+    assert all(
+        not (mm.metadata and mm.metadata.get("tool_calls")) for mm in kept
+    )
 
 
 def test_compact_keeps_min_recent_even_over_budget():
@@ -11113,6 +13058,92 @@ def test_notes_present_even_under_tight_budget():
     session = make_session([msg("user", "hello"), msg("assistant", "hi")])
     out = build_model_messages(session, "sys", budget=100, note_context=note)
     assert any("<|user_notes|>" in m.content for m in out)
+
+
+# ---------- P-01: notes message after the history (KV-cache stability) ----
+
+
+def test_notes_message_appended_after_history():
+    # P-01: the notes message changes every turn, so it must sit AFTER the
+    # history; the system + history prefix then stays identical across
+    # turns and the local server can reuse its KV cache.
+    session = make_session([msg("user", "hello"), msg("assistant", "hi")])
+    out = build_model_messages(session, "sys", note_context=_notes(("Deploy", "run migrations")))
+    assert out[0].role == "system"
+    assert [m.content for m in out[1:-1]] == ["hello", "hi"]  # history intact
+    last = out[-1]
+    assert last.role == "user"
+    assert "<|user_notes|>" in last.content
+
+
+def test_notes_after_history_under_budget():
+    session = make_session([msg("user", "q"), msg("assistant", "a")])
+    out = build_model_messages(session, "sys", budget=10_000, note_context=_notes(("N", "s")))
+    assert "<|user_notes|>" in out[-1].content
+
+
+# ---------- P-02: anchored front with hysteresis --------------------------
+
+
+def test_compaction_front_sticky_then_hysteretic():
+    # P-02: after compaction the window front stays put while new messages
+    # fit in the hysteresis slack (request prefix extends instead of
+    # sliding); one big trim happens when it overflows, then stable again.
+    big = "x" * 400  # ~104 tokens each
+    messages = [msg("user", f"q{i} {big}") for i in range(40)]
+    session = make_session(messages)
+    budget = 3000
+
+    out1 = build_model_messages(session, "sys", budget=budget)
+    front1 = session.compaction_front
+    assert front1 > 0  # compaction triggered
+    kept1 = [m for m in out1 if m.role != "system"]
+
+    # A few small messages: the anchored window still fits — front stays,
+    # and the kept list extends the previous one (stable prefix).
+    messages.append(msg("assistant", "small"))
+    messages.append(msg("user", "small q"))
+    out2 = build_model_messages(session, "sys", budget=budget)
+    assert session.compaction_front == front1
+    kept2 = [m for m in out2 if m.role != "system"]
+    assert kept2[: len(kept1)] == kept1
+    # The marker is identical too (same omitted count) — prefix byte-stable.
+    marker1 = [m.content for m in out1 if m.role == "system" and "compacted" in m.content]
+    marker2 = [m.content for m in out2 if m.role == "system" and "compacted" in m.content]
+    assert marker1 and marker1 == marker2
+
+    # Enough new content to overflow: one big trim moves the front...
+    for i in range(15):
+        messages.append(msg("user", f"more {i} {big}"))
+    build_model_messages(session, "sys", budget=budget)
+    front3 = session.compaction_front
+    assert front3 > front1
+
+    # ...and the front is sticky again afterwards.
+    messages.append(msg("assistant", "tail"))
+    build_model_messages(session, "sys", budget=budget)
+    assert session.compaction_front == front3
+
+
+def test_compaction_front_resets_when_under_budget():
+    # No compaction needed: the whole history is the window, front 0.
+    messages = [msg("user", "hi"), msg("assistant", "hello")]
+    session = make_session(messages)
+    out = build_model_messages(session, "sys", budget=10_000)
+    assert session.compaction_front == 0
+    assert len([m for m in out if m.role != "system"]) == 2
+
+
+def test_compaction_front_clamped_when_history_shrinks():
+    # A stale front beyond the recent window is clamped (defensive: the
+    # session normally only grows).
+    messages = [msg("user", "x" * 400) for i in range(12)]
+    session = make_session(messages)
+    session.compaction_front = 50
+    out = build_model_messages(session, "sys", budget=200)
+    kept = [m for m in out if m.role != "system"]
+    assert len(kept) <= 12
+    assert kept[-1] is messages[-1]
 
 ##############################################################################
 # FILE: tests/unit/test_contracts.py
@@ -12220,6 +14251,114 @@ class TestExpectFingerprintToucou:
         assert result.error_code == "state_changed"
         assert "print('hello')" in (workspace / "src" / "main.py").read_text()
 
+
+class TestWriteDenylist:
+    """H-07: git hooks/config, editor task runners, shell rc files and SSH
+    material are blocked for every write tool — planted files there run on
+    the host later."""
+
+    @pytest.mark.anyio
+    async def test_write_file_git_hook_denied(self, workspace):
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {
+                "path": ".git/hooks/post-commit",
+                "content": "#!/bin/sh\necho owned\n",
+                "create_parents": True,
+                "_call_id": "c1",
+            },
+            ctx(workspace),
+        )
+        assert not result.ok
+        assert result.error_code == "path_denied"
+        assert not (workspace / ".git" / "hooks" / "post-commit").exists()
+
+    @pytest.mark.anyio
+    async def test_write_file_nested_denied_component(self, workspace):
+        # A denied component below the workspace root is blocked too.
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {"path": "src/.vscode/tasks.json", "content": "{}", "_call_id": "c1"},
+            ctx(workspace),
+        )
+        assert not result.ok
+        assert result.error_code == "path_denied"
+        assert not (workspace / "src" / ".vscode").exists()
+
+    @pytest.mark.anyio
+    async def test_edit_file_denied(self, workspace):
+        (workspace / ".gitconfig").write_text("[user]\n\tname = x\n")
+        tool = EditFileTool()
+        result = await tool.execute(
+            {
+                "path": ".gitconfig",
+                "old_text": "[user]",
+                "new_text": "[core]",
+                "_call_id": "c1",
+            },
+            ctx(workspace),
+        )
+        assert not result.ok
+        assert result.error_code == "path_denied"
+        assert (workspace / ".gitconfig").read_text() == "[user]\n\tname = x\n"
+
+    @pytest.mark.anyio
+    async def test_apply_patch_target_denied(self, workspace):
+        (workspace / ".git").mkdir()
+        (workspace / ".git" / "config").write_text("[core]\n\tpaide = false\n")
+        tool = ApplyPatchTool()
+        patch = (
+            "--- a/.git/config\n+++ b/.git/config\n"
+            "@@ -1,2 +1,2 @@\n"
+            " [core]\n"
+            "-\tpaide = false\n"
+            "+\tpaide = true\n"
+        )
+        result = await tool.execute({"patch": patch, "_call_id": "c1"}, ctx(workspace))
+        assert not result.ok
+        assert result.error_code == "path_denied"
+        # All-or-nothing: the denied target was not written.
+        assert "paide = false" in (workspace / ".git" / "config").read_text()
+
+    @pytest.mark.anyio
+    async def test_empty_denylist_allows(self, workspace):
+        # The user explicitly relaxed the list via config: writes go through.
+        context = ctx(workspace)
+        context.extra["write_denylist"] = ()
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {
+                "path": ".git/hooks/post-commit",
+                "content": "#!/bin/sh\n",
+                "create_parents": True,
+                "_call_id": "c1",
+            },
+            context,
+        )
+        assert result.ok
+        assert (workspace / ".git" / "hooks" / "post-commit").exists()
+
+    @pytest.mark.anyio
+    async def test_malformed_denylist_falls_back_to_default(self, workspace):
+        context = ctx(workspace)
+        context.extra["write_denylist"] = "not-a-list"  # fail closed
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {"path": ".envrc", "content": "export X=1\n", "_call_id": "c1"},
+            context,
+        )
+        assert not result.ok
+        assert result.error_code == "path_denied"
+
+    @pytest.mark.anyio
+    async def test_normal_paths_unaffected(self, workspace):
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {"path": "src/main.py", "content": "print('hi')\n", "_call_id": "c1"},
+            ctx(workspace),
+        )
+        assert result.ok
+
 ##############################################################################
 # FILE: tests/unit/test_filesystem_tools.py
 ##############################################################################
@@ -12343,6 +14482,48 @@ class TestReadFile:
         (workspace / "blob.bin").write_bytes(b"\x00\x01\x02binary")
         tool = ReadFileTool()
         result = await tool.execute({"path": "blob.bin", "_call_id": "c1"}, ctx(workspace))
+        assert not result.ok
+        assert result.error_code == "binary_file"
+
+    @pytest.mark.anyio
+    async def test_multibyte_cut_at_limit_does_not_fail(self, workspace):
+        # M-04: a limit that cuts a multibyte character mid-sequence must
+        # not report a valid text file as binary; the incomplete trailing
+        # sequence is dropped and bytes_read still reports the bytes
+        # consumed from the file, so paging continues correctly.
+        (workspace / "uni.txt").write_bytes("aé€z".encode("utf-8"))
+        tool = ReadFileTool()
+        # bytes: a(1) é(2) €(3) z(1); limit 2 cuts inside é
+        result = await tool.execute(
+            {"path": "uni.txt", "offset": 0, "limit": 2, "_call_id": "c1"}, ctx(workspace)
+        )
+        assert result.ok
+        assert result.error_code is None
+        assert result.content == "a"
+        assert result.truncated is True
+        assert result.metadata["bytes_read"] == 2
+
+    @pytest.mark.anyio
+    async def test_multibyte_cut_at_offset_skips_continuation(self, workspace):
+        # M-04: an offset landing mid-character skips the leading
+        # continuation bytes instead of failing the decode.
+        (workspace / "uni.txt").write_bytes("aé€z".encode("utf-8"))
+        tool = ReadFileTool()
+        # offset 2 lands inside é (its second byte is a continuation byte)
+        result = await tool.execute(
+            {"path": "uni.txt", "offset": 2, "limit": 10, "_call_id": "c1"}, ctx(workspace)
+        )
+        assert result.ok
+        assert result.content == "€z"
+        assert result.metadata["eof"] is True
+
+    @pytest.mark.anyio
+    async def test_invalid_utf8_still_rejected(self, workspace):
+        # The boundary tolerance applies only to range cuts; genuinely
+        # invalid UTF-8 from offset 0 is still a binary file.
+        (workspace / "bad.bin").write_bytes(b"ok\x80\x80\xff")
+        tool = ReadFileTool()
+        result = await tool.execute({"path": "bad.bin", "_call_id": "c1"}, ctx(workspace))
         assert not result.ok
         assert result.error_code == "binary_file"
 
@@ -12928,6 +15109,82 @@ class TestRedirects:
         assert result.ok
         assert result.metadata["status"] == 304
 
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("status", [301, 302, 303])
+    async def test_redirect_after_post_becomes_get_without_body(self, status):
+        # M-08: 301/302/303 rewrite the request to GET and drop the body.
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.url.path == "/start":
+                return httpx.Response(
+                    status, headers={"location": "https://example.com/next"}
+                )
+            return httpx.Response(200, text="done")
+
+        tool = HttpRequestTool(client_factory=lambda: _mock_client(handler))
+        result = await _run(
+            tool,
+            {
+                "url": "https://example.com/start",
+                "method": "POST",
+                "body": "payload",
+            },
+            _ctx(),
+        )
+        assert result.ok
+        assert len(seen) == 2
+        assert seen[1].method == "GET"
+        assert seen[1].content == b""
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("status", [307, 308])
+    async def test_redirect_preserves_method_and_body(self, status):
+        # M-08: 307/308 keep the original method and body.
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.url.path == "/start":
+                return httpx.Response(
+                    status, headers={"location": "https://example.com/next"}
+                )
+            return httpx.Response(200, text="done")
+
+        tool = HttpRequestTool(client_factory=lambda: _mock_client(handler))
+        result = await _run(
+            tool,
+            {
+                "url": "https://example.com/start",
+                "method": "POST",
+                "body": "payload",
+            },
+            _ctx(),
+        )
+        assert result.ok
+        assert len(seen) == 2
+        assert seen[1].method == "POST"
+        assert seen[1].content == b"payload"
+
+
+class TestEnvTrust:
+    @pytest.mark.anyio
+    async def test_default_client_never_trusts_environment(self, monkeypatch):
+        # H-05: HTTP_PROXY/ALL_PROXY/netrc must never be honored, even
+        # when the environment sets them — a proxy would bypass the SSRF
+        # destination checks and inherit host proxy credentials.
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+        monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:3128")
+        monkeypatch.setenv("ALL_PROXY", "socks5://proxy.example:1080")
+        from tools.http import _default_client
+
+        client = _default_client()
+        try:
+            assert client.trust_env is False
+        finally:
+            await client.aclose()
+
 
 class TestBoundedReads:
     @pytest.mark.anyio
@@ -13043,6 +15300,91 @@ class TestMisc:
         tools = default_http_tools()
         assert [t.spec().name for t in tools] == ["http_request"]
         assert tools[0].spec().risk == "medium"
+
+##############################################################################
+# FILE: tests/unit/test_main_cli.py
+##############################################################################
+"""L-07: main.py CLI flags (--help, --workspace, --version)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+import main as main_mod
+from errors import HarnessError
+
+
+@pytest.fixture()
+def _no_workspace_env(monkeypatch):
+    monkeypatch.delenv("LOCAL_AGENT_WORKSPACE", raising=False)
+
+
+def test_help_flag_lists_options(capsys, _no_workspace_env):
+    with pytest.raises(SystemExit) as excinfo:
+        main_mod.main(["--help"])
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "--workspace" in out
+    assert "--version" in out
+    assert "SETTINGS" in out
+
+
+def test_version_flag(capsys, _no_workspace_env):
+    with pytest.raises(SystemExit) as excinfo:
+        main_mod.main(["--version"])
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    # Version comes from pyproject.toml when the package is not installed.
+    assert "0.1.0" in out
+
+
+def test_positional_config_still_works(tmp_path, monkeypatch, _no_workspace_env):
+    seen: dict = {}
+
+    async def fake_create(config_path):
+        seen["config"] = config_path
+        raise HarnessError("stop before the TUI")
+
+    monkeypatch.setattr(main_mod, "create_application", fake_create)
+    cfg = tmp_path / "settings.toml"
+    code = main_mod.main([str(cfg)])
+    assert code == 2
+    assert seen["config"] == cfg
+
+
+def test_no_args_means_default_config(monkeypatch, _no_workspace_env):
+    seen: dict = {}
+
+    async def fake_create(config_path):
+        seen["config"] = config_path
+        raise HarnessError("stop before the TUI")
+
+    monkeypatch.setattr(main_mod, "create_application", fake_create)
+    assert main_mod.main([]) == 2
+    assert seen["config"] is None
+
+
+def test_workspace_flag_sets_env_and_wins(tmp_path, monkeypatch, _no_workspace_env):
+    seen: dict = {}
+
+    async def fake_create(config_path):
+        seen["ws"] = os.environ.get("LOCAL_AGENT_WORKSPACE")
+        raise HarnessError("stop before the TUI")
+
+    monkeypatch.setattr(main_mod, "create_application", fake_create)
+    monkeypatch.setenv("LOCAL_AGENT_WORKSPACE", "/from/env")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    assert main_mod.main(["--workspace", str(ws)]) == 2
+    assert seen["ws"] == str(ws)  # the flag wins over the env var
+
+
+def test_unknown_flag_errors(_no_workspace_env):
+    with pytest.raises(SystemExit) as excinfo:
+        main_mod.main(["--bogus"])
+    assert excinfo.value.code == 2
 
 ##############################################################################
 # FILE: tests/unit/test_memory.py
@@ -13166,6 +15508,26 @@ def test_fts_query_cannot_inject_syntax(store):
     # FTS operators must be treated as literal text, never syntax.
     hits = store.fts_search('NEAR("a" OR b)', limit=5)
     assert hits == []  # no match, and no exception
+
+
+def test_fts_search_stopwords_do_not_match_unrelated_notes(store):
+    # M-06: a note that only shares stopwords with the query must not be
+    # retrieved; only salient terms (>= 3 chars, not stopwords) match.
+    store.save_note("Migration runbook", "The migration script moves tables.")
+    store.save_note("Chat log", "Do you remember the thing we discussed?")
+    hits = store.fts_search("how do I run the migration", limit=5)
+    titles = [h.title for h in hits]
+    assert "Migration runbook" in titles
+    assert "Chat log" not in titles
+
+
+def test_all_stopword_query_returns_nothing(store):
+    # M-06: a query with no remaining salient term matches nothing rather
+    # than dragging in every note.
+    store.save_note("Any note", "the and of is are here")
+    assert store.fts_search("how do I do that", limit=5) == []
+    # Short words alone are not salient either.
+    assert store.fts_search("uv pi", limit=5) == []
 
 
 def test_lexical_fallback(lexical_store):
@@ -13617,6 +15979,26 @@ class TestClassify:
         assert classify_tool_action("sudo_rm", {}) == "high"
         assert classify_tool_action("install_package", {}) == "high"
 
+    def test_l02_whole_word_markers(self):
+        # L-02: markers match whole underscore-separated words, never
+        # substrings ("stat" must not match "status_report").
+        assert classify_tool_action("status_report", {}) == "high"  # unknown -> strictest
+        assert classify_tool_action("stat_file", {}) == "low"
+        assert classify_tool_action("readme_notes", {}) == "high"
+        assert classify_tool_action("delete_user_record", {}) == "medium"
+        assert classify_tool_action("kernel_panic_report", {}) == "high"
+
+    def test_l02_command_helper_whole_word(self):
+        # The command-like helper also matches whole words: a tool named
+        # "discommand" is not command-like, so ask_before_commands=False
+        # must not auto-allow it.
+        policy = _policy(
+            ask_before_commands=False,
+            known_tools=frozenset({"discommand"}),
+        )
+        decision = evaluate_permission(ToolAction("discommand", {}, "high"), policy)
+        assert decision.decision == DECISION_ASK
+
     def test_unknown_category_high(self):
         assert classify_tool_action("mystery_tool", {}) == "high"
 
@@ -13658,6 +16040,58 @@ class TestEvaluate:
         policy = _policy(approval_mode="auto")
         decision = evaluate_permission(ToolAction("sudo_run", {}, "high"), policy)
         assert decision.decision == DECISION_DENY
+
+    def test_escalation_in_command_string_denied(self):
+        # M-07: deny_privilege_escalation also inspects command arguments —
+        # a run_command call invoking sudo inside the command string is the
+        # realistic case the tool-name check never saw.
+        policy = _policy()
+        decision = evaluate_permission(
+            ToolAction("run_command", {"command": "sudo apt install foo"}, "high"),
+            policy,
+        )
+        assert decision.decision == DECISION_DENY
+
+    def test_escalation_after_separator_denied(self):
+        policy = _policy()
+        decision = evaluate_permission(
+            ToolAction("run_command", {"command": "echo hi; su root"}, "high"),
+            policy,
+        )
+        assert decision.decision == DECISION_DENY
+
+    def test_escalation_command_position_required(self):
+        # M-07: a token that is not at a command position (ordinary text
+        # merely mentioning the word) is not denied.
+        policy = _policy()
+        decision = evaluate_permission(
+            ToolAction("run_command", {"command": "grep sudo access.log"}, "high"),
+            policy,
+        )
+        assert decision.decision == DECISION_ASK
+
+    def test_escalation_argument_scan_only_for_command_tools(self):
+        # M-07: file content mentioning sudo must not trip the deny.
+        policy = _policy()
+        decision = evaluate_permission(
+            ToolAction(
+                "write_file",
+                {"path": "notes.md", "content": "sudo rm -rf /"},
+                "medium",
+            ),
+            policy,
+        )
+        assert decision.decision == DECISION_ASK  # medium-risk write, not denied
+
+    def test_escalation_knob_off_does_not_scan_arguments(self):
+        # M-07: with the knob off, the argument scan is disabled and auto
+        # mode behaves as it did before the wiring.
+        policy = _policy(approval_mode="auto", deny_privilege_escalation=False)
+        decision = evaluate_permission(
+            ToolAction("run_command", {"command": "sudo rm -rf /"}, "high"),
+            policy,
+        )
+        assert decision.decision == DECISION_ALLOW
 
     def test_high_risk_auto_allowed_when_not_escalation(self):
         policy = _policy(approval_mode="auto")
@@ -14200,8 +16634,14 @@ class TestValidateArguments:
         )
         assert validate_tool_arguments(spec, {"path": "src/main.py"}).ok
         assert not validate_tool_arguments(spec, {"path": "../etc/passwd"}).ok
-        assert not validate_tool_arguments(spec, {"path": "/etc/passwd"}).ok
         assert not validate_tool_arguments(spec, {"path": "a/../../b"}).ok
+        # §6.3 step 8: absolute paths pass validation now — the resolver is
+        # the containment guard — but traversal stays rejected, including
+        # inside absolute paths, and drive/UNC forms stay rejected.
+        assert validate_tool_arguments(spec, {"path": "/etc/passwd"}).ok
+        assert not validate_tool_arguments(spec, {"path": "/a/../b"}).ok
+        assert not validate_tool_arguments(spec, {"path": "C:\\Windows\\x"}).ok
+        assert not validate_tool_arguments(spec, {"path": "\\\\server\\share"}).ok
 
     def test_non_object_arguments(self, registry):
         result = validate_tool_arguments(self._spec(registry), "nope")  # type: ignore[arg-type]
@@ -14213,6 +16653,304 @@ def test_tool_registry_error_has_no_error_code():
     # still raises with a useful message.
     assert not hasattr(ToolRegistryError, "error_code")
     assert "duplicate" in str(ToolRegistryError("duplicate"))
+
+##############################################################################
+# FILE: tests/unit/test_roots.py
+##############################################################################
+"""§6 multi-root tests: extra read/write directories for the file tools.
+
+Covers the roots-aware resolver, the read/write tool root lists (§6.3 steps
+5-7), the H-07 deny list inside write roots, and the approval-prompt label
+(§6.3 step 10).
+"""
+from __future__ import annotations
+
+import pytest
+
+from tools.editing import ApplyPatchTool, EditFileTool, WriteFileTool
+from tools.filesystem import (
+    WorkspacePathError,
+    read_roots_for,
+    resolve_authorized_roots,
+    write_roots_for,
+)
+from tools.protocol import ToolContext
+
+
+@pytest.fixture()
+def roots(tmp_path):
+    """Primary workspace + one read root + one write root, all populated."""
+    primary = tmp_path / "ws"
+    primary.mkdir()
+    (primary / "main.py").write_text("print('hi')\n")
+    read = tmp_path / "read"
+    read.mkdir()
+    (read / "lib.py").write_text("X = 1\n")
+    write = tmp_path / "write"
+    write.mkdir()
+    (write / "out.py").write_text("Y = 2\n")
+    return primary, read, write
+
+
+def ctx(primary, read, write) -> ToolContext:
+    return ToolContext(
+        session_id="s1", workspace=primary, read_roots=(read,), write_roots=(write,)
+    )
+
+
+class TestResolveAuthorizedRoots:
+    def test_relative_inside_primary(self, roots):
+        primary, read, write = roots
+        assert (
+            resolve_authorized_roots(primary, "main.py", (read, write))
+            == primary / "main.py"
+        )
+
+    def test_absolute_inside_read_root(self, roots):
+        primary, read, write = roots
+        assert (
+            resolve_authorized_roots(primary, str(read / "lib.py"), (read, write))
+            == read / "lib.py"
+        )
+
+    def test_absolute_inside_write_root(self, roots):
+        primary, read, write = roots
+        assert (
+            resolve_authorized_roots(primary, str(write / "out.py"), (read, write))
+            == write / "out.py"
+        )
+
+    def test_absolute_outside_roots_rejected(self, roots):
+        primary, read, write = roots
+        with pytest.raises(WorkspacePathError) as excinfo:
+            resolve_authorized_roots(primary, "/etc/passwd", (read, write))
+        # The error lists the allowed roots (and nothing else).
+        message = str(excinfo.value)
+        assert str(primary) in message
+        assert str(read) in message
+        assert str(write) in message
+
+    def test_relative_traversal_rejected(self, roots):
+        primary, read, write = roots
+        with pytest.raises(WorkspacePathError):
+            resolve_authorized_roots(primary, "../secrets", (read, write))
+
+    def test_absolute_traversal_rejected_by_containment(self, roots):
+        primary, read, write = roots
+        with pytest.raises(WorkspacePathError):
+            resolve_authorized_roots(primary, str(read / ".." / "secret"), (read, write))
+
+    def test_symlink_escape_from_read_root_rejected(self, roots, tmp_path_factory):
+        # §6.4: symlink resolution stays on; a link in a read root pointing
+        # outside every root is denied.
+        primary, read, write = roots
+        outside = tmp_path_factory.mktemp("outside")
+        (outside / "secret.txt").write_text("secret")
+        link = read / "leak"
+        link.symlink_to(outside / "secret.txt")
+        with pytest.raises(WorkspacePathError):
+            resolve_authorized_roots(primary, str(link), (read, write))
+
+    def test_symlink_into_another_root_allowed(self, roots):
+        # A link whose target is itself inside an authorized root is fine.
+        primary, read, write = roots
+        link = read / "to-write"
+        link.symlink_to(write / "out.py")
+        assert (
+            resolve_authorized_roots(primary, str(link), (read, write))
+            == write / "out.py"
+        )
+
+    def test_must_exist(self, roots):
+        primary, read, write = roots
+        with pytest.raises(WorkspacePathError):
+            resolve_authorized_roots(primary, str(read / "ghost.py"), (read, write), must_exist=True)
+
+
+class TestRootListHelpers:
+    def test_read_roots_include_workspace_and_both_lists(self, roots):
+        primary, read, write = roots
+        assert read_roots_for(ctx(primary, read, write)) == (primary, read, write)
+
+    def test_write_roots_exclude_read_roots(self, roots):
+        primary, read, write = roots
+        assert write_roots_for(ctx(primary, read, write)) == (primary, write)
+
+    def test_defaults_are_empty(self, tmp_path):
+        context = ToolContext(session_id="s1", workspace=tmp_path)
+        assert context.read_roots == ()
+        assert context.write_roots == ()
+        assert read_roots_for(context) == (tmp_path,)
+        assert write_roots_for(context) == (tmp_path,)
+
+
+class TestReadToolsWithRoots:
+    @pytest.mark.anyio
+    async def test_read_file_absolute_in_read_root(self, roots):
+        from tools.filesystem import ReadFileTool
+
+        primary, read, write = roots
+        tool = ReadFileTool()
+        result = await tool.execute(
+            {"path": str(read / "lib.py"), "_call_id": "c1"}, ctx(primary, read, write)
+        )
+        assert result.ok
+        assert "X = 1" in result.content
+
+    @pytest.mark.anyio
+    async def test_list_directory_read_root(self, roots):
+        from tools.filesystem import ListDirectoryTool
+
+        primary, read, write = roots
+        tool = ListDirectoryTool()
+        result = await tool.execute(
+            {"path": str(read), "_call_id": "c1"}, ctx(primary, read, write)
+        )
+        assert result.ok
+        assert "lib.py" in result.content
+
+    @pytest.mark.anyio
+    async def test_search_files_in_read_root(self, roots):
+        from tools.filesystem import SearchFilesTool
+
+        primary, read, write = roots
+        tool = SearchFilesTool()
+        result = await tool.execute(
+            {"query": "X", "path": str(read), "_call_id": "c1"},
+            ctx(primary, read, write),
+        )
+        assert result.ok
+        assert "lib.py" in result.content
+
+    @pytest.mark.anyio
+    async def test_read_outside_roots_denied(self, roots):
+        from tools.filesystem import ReadFileTool
+
+        primary, read, write = roots
+        tool = ReadFileTool()
+        result = await tool.execute(
+            {"path": "/etc/passwd", "_call_id": "c1"}, ctx(primary, read, write)
+        )
+        assert not result.ok
+        assert result.error_code == "path_denied"
+
+
+class TestWriteToolsWithRoots:
+    @pytest.mark.anyio
+    async def test_write_file_in_write_root(self, roots):
+        primary, read, write = roots
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {"path": str(write / "new.py"), "content": "Z = 3\n", "_call_id": "c1"},
+            ctx(primary, read, write),
+        )
+        assert result.ok
+        assert (write / "new.py").read_text() == "Z = 3\n"
+
+    @pytest.mark.anyio
+    async def test_write_to_read_root_denied(self, roots):
+        # Read roots are not write roots: writing there is denied.
+        primary, read, write = roots
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {"path": str(read / "new.py"), "content": "Z\n", "_call_id": "c1"},
+            ctx(primary, read, write),
+        )
+        assert not result.ok
+        assert result.error_code == "path_denied"
+        assert not (read / "new.py").exists()
+
+    @pytest.mark.anyio
+    async def test_denylist_applies_inside_write_root(self, roots):
+        # H-07: the deny list still applies below a write root.
+        primary, read, write = roots
+        tool = WriteFileTool()
+        result = await tool.execute(
+            {
+                "path": str(write / ".git" / "hooks" / "post-commit"),
+                "content": "#!/bin/sh\n",
+                "create_parents": True,
+                "_call_id": "c1",
+            },
+            ctx(primary, read, write),
+        )
+        assert not result.ok
+        assert result.error_code == "path_denied"
+
+    @pytest.mark.anyio
+    async def test_edit_file_in_write_root(self, roots):
+        primary, read, write = roots
+        tool = EditFileTool()
+        result = await tool.execute(
+            {
+                "path": str(write / "out.py"),
+                "old_text": "Y = 2",
+                "new_text": "Y = 3",
+                "_call_id": "c1",
+            },
+            ctx(primary, read, write),
+        )
+        assert result.ok
+        assert (write / "out.py").read_text() == "Y = 3\n"
+
+    @pytest.mark.anyio
+    async def test_apply_patch_base_in_write_root(self, roots):
+        primary, read, write = roots
+        tool = ApplyPatchTool()
+        patch = (
+            "--- a/out.py\n+++ b/out.py\n"
+            "@@ -1 +1 @@\n"
+            "-Y = 2\n"
+            "+Y = 3\n"
+        )
+        result = await tool.execute(
+            {"path": str(write), "patch": patch, "_call_id": "c1"},
+            ctx(primary, read, write),
+        )
+        assert result.ok
+        assert (write / "out.py").read_text() == "Y = 3\n"
+
+    @pytest.mark.anyio
+    async def test_apply_patch_targets_stay_relative(self, roots):
+        # §6.3 step 7: patch target paths inside the diff remain relative-only.
+        primary, read, write = roots
+        tool = ApplyPatchTool()
+        patch = (
+            "--- a//etc/passwd\n+++ b//etc/passwd\n"
+            "@@ -1 +1 @@\n"
+            "-root:x:0:0\n"
+            "+root:x:0:0\n"
+        )
+        result = await tool.execute(
+            {"path": str(write), "patch": patch, "_call_id": "c1"},
+            ctx(primary, read, write),
+        )
+        assert not result.ok
+        assert result.error_code == "patch_error"
+
+
+class TestApprovalLabel:
+    @pytest.mark.anyio
+    async def test_write_root_target_is_labelled(self, roots):
+        primary, read, write = roots
+        tool = WriteFileTool()
+        preview = await tool.preview_change(
+            {"path": str(write / "out.py"), "content": "Z = 3\n"},
+            ctx(primary, read, write),
+        )
+        assert preview is not None
+        assert preview.startswith("[write root] ")
+
+    @pytest.mark.anyio
+    async def test_primary_workspace_target_is_not_labelled(self, roots):
+        primary, read, write = roots
+        tool = WriteFileTool()
+        preview = await tool.preview_change(
+            {"path": "main.py", "content": "print('hi')\n"},
+            ctx(primary, read, write),
+        )
+        assert preview is not None
+        assert not preview.startswith("[write root] ")
 
 ##############################################################################
 # FILE: tests/unit/test_skills.py
@@ -14565,6 +17303,89 @@ class TestLoader:
         assert ctx.suggested_tools == ("run_command", "browse_web")
         assert not hasattr(ctx, "enabled_tools")
 
+class TestDiscoveryOncePerTurn:
+    def test_load_selected_discovers_once(self, tmp_path, monkeypatch):
+        # L-04: one discovery pass per load_selected_skills call, not one
+        # per skill.
+        import skills.loader as loader_mod
+
+        make_skill(tmp_path, "demo-a")
+        make_skill(tmp_path, "demo-b")
+        calls = {"n": 0}
+        real = loader_mod.discover_skills
+
+        def counting(roots):
+            calls["n"] += 1
+            return real(roots)
+
+        monkeypatch.setattr(loader_mod, "discover_skills", counting)
+        contexts, diagnostics = loader_mod.load_selected_skills(
+            ["demo-a", "demo-b"], [tmp_path]
+        )
+        assert [c.name for c in contexts] == ["demo-a", "demo-b"]
+        assert diagnostics == []
+        assert calls["n"] == 1
+
+    def test_explicit_manifests_skip_discovery(self, tmp_path):
+        # The loop hands over its already-discovered manifests (auto-select
+        # ranking) so the turn discovers exactly once.
+        import skills.loader as loader_mod
+
+        make_skill(tmp_path, "demo-a")
+        discovered = discover_skills([tmp_path])
+        contexts, diagnostics = loader_mod.load_selected_skills(
+            ["demo-a"], [tmp_path], manifests=discovered
+        )
+        assert [c.name for c in contexts] == ["demo-a"]
+        assert diagnostics == []
+
+
+class TestDiscoveryCache:
+    def test_cache_avoids_rereading_manifests(self, tmp_path, monkeypatch):
+        # P-12: an unchanged root tree is served from the cache without
+        # re-reading manifests; any edit invalidates the entry.
+        import skills.discovery as disc
+
+        make_skill(tmp_path)
+        calls = {"n": 0}
+        real_validate = disc.validate_skill_manifest
+
+        def counting_validate(path):
+            calls["n"] += 1
+            return real_validate(path)
+
+        monkeypatch.setattr(disc, "validate_skill_manifest", counting_validate)
+        disc.clear_discovery_cache()
+        first = disc.discover_skills([tmp_path])
+        assert calls["n"] == 1
+        second = disc.discover_skills([tmp_path])
+        assert calls["n"] == 1  # cache hit — no revalidation
+        assert [m.name for m in second] == [m.name for m in first]
+
+        # Editing the manifest changes its mtime -> fresh scan.
+        (tmp_path / "demo" / "SKILL.toml").write_text(
+            MINIMAL_TOML.replace(
+                'description = "demo skill"', 'description = "edited"'
+            )
+        )
+        third = disc.discover_skills([tmp_path])
+        assert calls["n"] == 2
+        assert third[0].description == "edited"
+
+        # Adding a skill changes the root mtime -> fresh scan.
+        make_skill(tmp_path, "second-skill")
+        fourth = disc.discover_skills([tmp_path])
+        assert {m.name for m in fourth} == {"demo", "second-skill"}
+
+    def test_cache_bounded(self, tmp_path):
+        # The cache is a performance hint and never grows without bound.
+        import skills.discovery as disc
+
+        disc.clear_discovery_cache()
+        for i in range(disc._CACHE_MAX_ENTRIES + 5):
+            disc.discover_skills([tmp_path / f"missing-{i}"])
+        assert len(disc._DISCOVERY_CACHE) <= disc._CACHE_MAX_ENTRIES
+
 ##############################################################################
 # FILE: tests/unit/test_storage.py
 ##############################################################################
@@ -14600,6 +17421,11 @@ def test_pragmas_and_restrictive_permissions(db, tmp_path):
     assert mode[0][0].lower() == "wal"
     fk = db.query("PRAGMA foreign_keys")
     assert fk[0][0] == 1
+    # P-13: larger page cache (negative = KiB) and in-memory temp store.
+    cache = db.query("PRAGMA cache_size")
+    assert cache[0][0] == -8192
+    temp_store = db.query("PRAGMA temp_store")
+    assert temp_store[0][0] == 2  # MEMORY
     parent = tmp_path / "data"
     assert stat.S_IMODE(parent.stat().st_mode) == 0o700
 
@@ -14796,10 +17622,11 @@ from pathlib import Path
 
 import pytest
 
-from sandbox.bubblewrap import SandboxCheck
+from sandbox.bubblewrap import ProcessResult, SandboxCheck
 from tools.protocol import ToolContext
 from tools.terminal import (
     RunCommandTool,
+    _format_result,
     default_terminal_tools,
     reset_sandbox_check_cache,
 )
@@ -14856,13 +17683,60 @@ class TestSpec:
         props = spec.parameters["properties"]
         assert "command" in spec.parameters["required"]
         assert "command" in props
-        # The model can only pick an allowed profile; env is not exposed.
+        # H-04: the enum lists every model-selectable profile (including
+        # network-capable ones the harness may allow); env is not exposed.
         assert "enum" in props["profile"]
+        assert "workspace" in props["profile"]["enum"]
+        assert "workspace-network" in props["profile"]["enum"]
+        assert "browser" not in props["profile"]["enum"]
         assert "env" not in props
 
     def test_default_terminal_tools(self):
         tools = default_terminal_tools()
         assert [t.spec().name for t in tools] == ["run_command"]
+
+
+class TestFormatResultBudget:
+    def test_stderr_tail_survives_chatty_stdout(self):
+        # M-05: a chatty stdout must not swallow the error text.  stderr
+        # gets its own budget share and its tail (where tracebacks live)
+        # is always visible.
+        proc = ProcessResult(
+            exit_code=1,
+            stdout="O" * 50_000,
+            stderr="E" * 50_000,
+            elapsed_seconds=1.0,
+        )
+        result = _format_result("cmd", "/ws", "workspace", proc, max_chars=2000)
+        content = result.content
+        assert "--- stderr ---" in content
+        stderr_section = content.split("--- stderr ---", 1)[1]
+        assert "E" * 100 in stderr_section  # the tail survives
+        assert "[... output truncated ...]" in content
+        assert len(content) <= 2000
+
+    def test_stdout_keeps_head_and_tail(self):
+        # M-05: an over-budget stdout keeps head and tail with an explicit
+        # omission marker between, instead of only the head.
+        proc = ProcessResult(
+            exit_code=0,
+            stdout="H" * 1000 + "T" * 1000,
+            stderr="",
+            elapsed_seconds=0.1,
+        )
+        result = _format_result("cmd", "/ws", "workspace", proc, max_chars=2000)
+        content = result.content
+        assert "H" * 500 in content  # head kept
+        assert "T" * 200 in content  # tail kept
+        assert "[... output truncated ...]" in content
+        assert len(content) <= 2000
+
+    def test_small_streams_pass_through_untouched(self):
+        proc = ProcessResult(exit_code=0, stdout="hello", stderr="warn", elapsed_seconds=0.1)
+        result = _format_result("cmd", "/ws", "workspace", proc, max_chars=2000)
+        assert "hello" in result.content
+        assert "warn" in result.content
+        assert "[... output truncated ...]" not in result.content
 
     def test_default_registry_includes_run_command(self):
         from agent.loop import default_registry
@@ -14892,7 +17766,9 @@ class TestValidationFailClosed:
 
     @pytest.mark.anyio
     async def test_disallowed_profile_denied(self, workspace):
-        # Network-capable profiles are not exposed to the model in this step.
+        # H-04: workspace-network may appear in the schema enum, but the
+        # runtime allowed_profiles gate is the real guard: with the default
+        # allowance ("workspace" only) execution must still be denied.
         result = await RunCommandTool().execute(
             {"command": "true", "profile": "workspace-network", "_call_id": "c1"},
             _ctx(workspace),
@@ -14925,6 +17801,147 @@ class TestValidationFailClosed:
         )
         assert not result.ok
         assert result.error_code == "cancelled"
+
+
+_UP_CHECK = SandboxCheck(
+    bwrap_available=True, probe_ok=True, bwrap_path="/usr/bin/bwrap"
+)
+
+
+class TestProfileTimeoutAndRoots:
+    """§7: profile-default timeouts and harness-provided sandbox roots.
+
+    ``supervise_process`` is faked so the argv and the effective timeout
+    can be inspected without spawning a sandbox.
+    """
+
+    @staticmethod
+    def _install_fake(monkeypatch):
+        import tools.terminal as terminal_mod
+
+        calls: list[dict] = []
+
+        async def fake_supervise(argv, timeout_seconds, output_limit_bytes,
+                                 cancel_event=None, env=None):
+            calls.append({"argv": list(argv), "timeout": timeout_seconds})
+            return ProcessResult(exit_code=0, stdout="ok\n")
+
+        monkeypatch.setattr(terminal_mod, "supervise_process", fake_supervise)
+        return calls
+
+    @pytest.mark.anyio
+    async def test_timeout_default_comes_from_profile(self, workspace, monkeypatch):
+        calls = self._install_fake(monkeypatch)
+        ctx = _ctx(workspace, sandbox_check=_UP_CHECK)
+        await RunCommandTool().execute(
+            {"command": "true", "_call_id": "c1"}, ctx
+        )
+        assert calls[0]["timeout"] == 30.0  # workspace profile default
+
+        calls2 = self._install_fake(monkeypatch)
+        ctx2 = _ctx(
+            workspace,
+            sandbox_check=_UP_CHECK,
+            allowed_profiles=("workspace-python",),
+        )
+        await RunCommandTool().execute(
+            {"command": "true", "profile": "workspace-python", "_call_id": "c2"},
+            ctx2,
+        )
+        assert calls2[0]["timeout"] == 120.0  # §7 python profile default
+
+    @pytest.mark.anyio
+    async def test_explicit_timeout_wins_over_profile_default(self, workspace, monkeypatch):
+        calls = self._install_fake(monkeypatch)
+        ctx = _ctx(workspace, sandbox_check=_UP_CHECK)
+        await RunCommandTool().execute(
+            {"command": "true", "timeout_seconds": 5, "_call_id": "c1"}, ctx
+        )
+        assert calls[0]["timeout"] == 5.0
+
+    @pytest.mark.anyio
+    async def test_default_profile_from_context_extra(self, workspace, monkeypatch):
+        # M-07: [sandbox].default_profile reaches the tool via context.extra
+        # (set by the loop from config) — the python profile's 120s default
+        # timeout proves which profile was selected.
+        calls = self._install_fake(monkeypatch)
+        ctx = _ctx(
+            workspace,
+            sandbox_check=_UP_CHECK,
+            allowed_profiles=("workspace-python",),
+            sandbox_default_profile="workspace-python",
+        )
+        result = await RunCommandTool().execute(
+            {"command": "true", "_call_id": "c1"}, ctx
+        )
+        assert result.ok
+        assert calls[0]["timeout"] == 120.0
+
+        # A made-up argument key cannot change the default; an explicit
+        # "profile" argument still wins (subject to the allowlist gate).
+        calls2 = self._install_fake(monkeypatch)
+        result2 = await RunCommandTool().execute(
+            {"command": "true", "default_profile": "workspace-gpu", "_call_id": "c2"},
+            ctx,
+        )
+        assert result2.ok
+        assert calls2[0]["timeout"] == 120.0
+
+    @pytest.mark.anyio
+    async def test_default_profile_outside_allowlist_denied(self, workspace, monkeypatch):
+        # M-07: the allowlist remains the gate — a default profile that is
+        # not allowed fails closed instead of silently falling back.
+        self._install_fake(monkeypatch)
+        ctx = _ctx(
+            workspace,
+            sandbox_check=_UP_CHECK,
+            allowed_profiles=("workspace",),
+            sandbox_default_profile="workspace-network",
+        )
+        result = await RunCommandTool().execute(
+            {"command": "true", "_call_id": "c1"}, ctx
+        )
+        assert not result.ok
+        assert result.error_code == "denied"
+
+    @pytest.mark.anyio
+    async def test_roots_from_context_extra_reach_argv(self, workspace, tmp_path, monkeypatch):
+        calls = self._install_fake(monkeypatch)
+        ro = tmp_path / "ro-root"
+        rw = tmp_path / "rw-root"
+        ro.mkdir()
+        rw.mkdir()
+        ctx = _ctx(
+            workspace,
+            sandbox_check=_UP_CHECK,
+            sandbox_ro_roots=(ro,),
+            sandbox_rw_roots=(rw,),
+        )
+        await RunCommandTool().execute(
+            {"command": "true", "_call_id": "c1"}, ctx
+        )
+        argv = calls[0]["argv"]
+        assert "--ro-bind-try" in argv
+        i = argv.index("--ro-bind-try")
+        assert argv[i + 1] == str(ro) and argv[i + 2] == str(ro)
+        j = argv.index("--bind-try")
+        assert argv[j + 1] == str(rw) and argv[j + 2] == str(rw)
+
+    @pytest.mark.anyio
+    async def test_roots_cannot_be_injected_via_arguments(self, workspace, tmp_path, monkeypatch):
+        # Model arguments have no ro/rw-root fields; anything smuggled in
+        # via a made-up argument key must not reach the argv.
+        calls = self._install_fake(monkeypatch)
+        sneaky = tmp_path / "sneaky"
+        sneaky.mkdir()
+        ctx = _ctx(workspace, sandbox_check=_UP_CHECK)
+        await RunCommandTool().execute(
+            {"command": "true", "ro_roots": [str(sneaky)], "_call_id": "c1"},
+            ctx,
+        )
+        argv = calls[0]["argv"]
+        assert "--ro-bind-try" not in argv
+        assert str(sneaky) not in argv
 
 
 @pytest.mark.skipif(not BWRAP_ON_PATH, reason="bwrap not found on PATH")
@@ -15509,7 +18526,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
-from tools.filesystem import WorkspacePathError, resolve_authorized_path
+from config_loader.loader import DEFAULT_WRITE_DENYLIST
+from tools.filesystem import (
+    WorkspacePathError,
+    resolve_authorized_path,
+    resolve_authorized_roots,
+    write_roots_for,
+)
 from tools.protocol import Tool, ToolContext, ToolResult, ToolSpec
 
 # ---- bounds (spec §6.6: "enforce content-size limits") ----
@@ -15717,12 +18740,65 @@ async def _expect_fp_mismatch(
 
 def _resolve_for_write(context: ToolContext, path_raw: str, name: str, call_id: str) -> tuple[Path, ToolResult | None]:
     try:
-        resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+        resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=False)
     except (WorkspacePathError, OSError) as exc:
         return Path(), _error(call_id, name, str(exc), "path_denied")
     if resolved.is_dir():
         return Path(), _error(call_id, name, f"{path_raw} is a directory", "invalid_path")
     return resolved, None
+
+
+def write_denylist_for(context: ToolContext) -> frozenset[str]:
+    """The active write deny list for ``context`` (H-07).
+
+    The loop injects the configured list via ``context.extra["write_denylist"]``;
+    a missing value falls back to the built-in default (fail closed), while an
+    explicitly empty list disables the check (the user relaxed it on purpose).
+    A malformed value also falls back to the default.
+    """
+    raw = context.extra.get("write_denylist")
+    if raw is None:
+        return frozenset(DEFAULT_WRITE_DENYLIST)
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset(str(x) for x in raw if isinstance(x, str) and x)
+    return frozenset(DEFAULT_WRITE_DENYLIST)
+
+
+def _root_label(context: ToolContext, resolved: Path) -> str:
+    """§6.3 step 10: label targets outside the primary workspace so the
+    approval prompt shows which root a write touches."""
+    try:
+        resolved.relative_to(context.workspace.resolve())
+    except ValueError:
+        return "[write root] "
+    return ""
+
+
+def check_write_denylist(path: Path, denylist: frozenset[str]) -> str | None:
+    """Return the offending path component if ``path`` must not be written.
+
+    H-07: any path component equal to a denied name blocks the write —
+    including denied names *below* the write root (e.g. ``src/.git/hooks``).
+    The check runs on the resolved absolute path, so a denied name cannot be
+    smuggled in via a relative path.
+    """
+    for part in path.parts:
+        if part in denylist:
+            return part
+    return None
+
+
+def _denylist_error(
+    call_id: str, name: str, path_raw: str, offender: str, *, applied: bool = False
+) -> ToolResult:
+    tail = "the patch was not applied" if applied else "the file is unchanged"
+    return _error(
+        call_id,
+        name,
+        f"{path_raw}: writing to {offender!r} is denied by the write deny list "
+        f"(host-executed code risk); {tail}",
+        "path_denied",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -15778,6 +18854,11 @@ class WriteFileTool(Tool):
         resolved, err = _resolve_for_write(context, path_raw, name, call_id)
         if err is not None:
             return err
+        # H-07: never touch git hooks/config, editor task runners, shell rc
+        # files or SSH material — planted files there run on the host later.
+        offender = check_write_denylist(resolved, write_denylist_for(context))
+        if offender is not None:
+            return _denylist_error(call_id, name, path_raw, offender)
         exists = resolved.exists()
         if not exists:
             parent = resolved.parent
@@ -15819,7 +18900,7 @@ class WriteFileTool(Tool):
             content = str(arguments.get("content", ""))
             if not path_raw:
                 return None
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=False)
             old_text = ""
             if resolved.is_file():
                 old_text, err = _read_text_file(resolved, path_raw, "write_file", "")
@@ -15829,7 +18910,8 @@ class WriteFileTool(Tool):
             if not diff:
                 return f"write_file {path_raw}: no content change"
             header = "new file" if not (resolved.exists()) else "overwrite"
-            return _bound_preview(f"[write_file: {header}]\n{diff}")
+            label = _root_label(context, resolved)
+            return _bound_preview(f"{label}[write_file: {header}]\n{diff}")
         except Exception:  # noqa: BLE001 — preview is best-effort
             return None
 
@@ -15841,7 +18923,7 @@ class WriteFileTool(Tool):
             path_raw = str(arguments.get("path", ""))
             if not path_raw:
                 return None
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=False)
             return f"{path_raw}\x00{_state_fingerprint(resolved)}"
         except Exception:  # noqa: BLE001 — best-effort; None skips the check
             return None
@@ -15896,11 +18978,15 @@ class EditFileTool(Tool):
         if old_text == new_text:
             return _error(call_id, name, "new_text equals old_text; nothing to change", "invalid_arguments")
         try:
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=True)
         except (WorkspacePathError, OSError) as exc:
             return _error(call_id, name, str(exc), "path_denied")
         if resolved.is_dir():
             return _error(call_id, name, f"{path_raw} is a directory", "invalid_path")
+        # H-07: same deny list as write_file, enforced on the resolved path.
+        offender = check_write_denylist(resolved, write_denylist_for(context))
+        if offender is not None:
+            return _denylist_error(call_id, name, path_raw, offender)
         content, err = _read_text_file(resolved, path_raw, name, call_id)
         if err is not None:
             return err
@@ -15967,7 +19053,7 @@ class EditFileTool(Tool):
             replace_all = bool(arguments.get("replace_all", False))
             if not path_raw or not old_text or old_text == new_text:
                 return None
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=True)
             content, err = _read_text_file(resolved, path_raw, "edit_file", "")
             if err is not None:
                 return None
@@ -15981,7 +19067,10 @@ class EditFileTool(Tool):
                 )
             updated = content.replace(old_text, new_text) if replace_all else content.replace(old_text, new_text, 1)
             diff = render_diff(content, updated, fromfile=path_raw, tofile=path_raw)
-            return _bound_preview(f"[edit_file: {count} match(es)]\n{diff}" if diff else f"[edit_file {path_raw}: no change]")
+            label = _root_label(context, resolved)
+            if diff:
+                return _bound_preview(f"{label}[edit_file: {count} match(es)]\n{diff}")
+            return _bound_preview(f"{label}[edit_file {path_raw}: no change]")
         except Exception:  # noqa: BLE001 — preview is best-effort
             return None
 
@@ -15993,7 +19082,7 @@ class EditFileTool(Tool):
             path_raw = str(arguments.get("path", ""))
             if not path_raw:
                 return None
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            resolved = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=False)
             return f"{path_raw}\x00{_state_fingerprint(resolved)}"
         except Exception:  # noqa: BLE001 — best-effort; None skips the check
             return None
@@ -16321,7 +19410,7 @@ class ApplyPatchTool(Tool):
                 call_id, name, f"patch exceeds the {_MAX_PATCH_BYTES}-byte limit", "invalid_arguments"
             )
         try:
-            base = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            base = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=True)
         except (WorkspacePathError, OSError) as exc:
             return _error(call_id, name, str(exc), "path_denied")
         if not base.is_dir():
@@ -16336,6 +19425,13 @@ class ApplyPatchTool(Tool):
             prepared = _build_new_texts(base, files)
         except PatchError as exc:
             return _error(call_id, name, str(exc), "patch_error")
+        # H-07: every patch target must clear the write deny list (checked
+        # before any write, so the all-or-nothing guarantee is preserved).
+        denylist = write_denylist_for(context)
+        for target, rel, _new_text, _added, _removed in prepared:
+            offender = check_write_denylist(target, denylist)
+            if offender is not None:
+                return _denylist_error(call_id, name, rel, offender, applied=True)
         # All targets validated and all hunks applied in memory; write now.
         # Review #1: re-verify the approved fingerprint before any write.
         mismatch = await _expect_fp_mismatch(self, arguments, context, call_id, name)
@@ -16379,14 +19475,21 @@ class ApplyPatchTool(Tool):
             patch = str(arguments.get("patch", ""))
             if not patch.strip():
                 return None
-            base = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            base = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=True)
             if not base.is_dir():
                 return None
             files = _parse_patch(patch)
             if not files:
                 return "[apply_patch: patch contains no file changes]"
             prepared = _build_new_texts(base, files)
-            lines = [f"[apply_patch: {len(prepared)} file(s)]"]
+            # §6.3 step 10: label the prompt when any target leaves the
+            # primary workspace.
+            label = (
+                "[write root] "
+                if any(_root_label(context, target) for target, _r, _t, _a, _b in prepared)
+                else ""
+            )
+            lines = [f"{label}[apply_patch: {len(prepared)} file(s)]"]
             for _target, rel, new_text, added, removed in prepared:
                 lines.append(f"  {rel}: +{added} -{removed}")
             # bounded combined diff (per file, then truncated overall)
@@ -16414,7 +19517,7 @@ class ApplyPatchTool(Tool):
             patch = str(arguments.get("patch", ""))
             if not patch.strip():
                 return None
-            base = resolve_authorized_path(context.workspace, path_raw, must_exist=False)
+            base = resolve_authorized_roots(context.workspace, path_raw, write_roots_for(context), must_exist=False)
             files = _parse_patch(patch)
             parts: list[str] = []
             for pf in files:
@@ -16453,9 +19556,10 @@ tool output in later model messages.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import shutil
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
 from tools.protocol import Tool, ToolContext, ToolResult, ToolSpec
 
@@ -16471,26 +19575,60 @@ class WorkspacePathError(ValueError):
     """Raised when a path escapes the authorized workspace."""
 
 
-def resolve_authorized_path(root: Path, raw: str, *, must_exist: bool = False) -> Path:
-    """Resolve ``raw`` within ``root``, rejecting traversal and symlink
-    escapes.  Absolute paths must still land inside the workspace.
+def resolve_authorized_roots(
+    primary: Path, raw: str, roots: Sequence[Path], *, must_exist: bool = False
+) -> Path:
+    """Resolve ``raw`` against a primary workspace and a list of extra roots
+    (§6.3 step 5).
 
-    Note: full time-of-check/time-of-use hardening (rechecks immediately
-    before access) arrives with the sandbox work in step 3/4; this helper
-    resolves symlinks and enforces containment now.
+    Relative paths resolve against the primary workspace.  Absolute paths are
+    accepted only when the fully resolved path lands inside ``primary`` or one
+    of ``roots`` (the caller builds that list from the workspace plus the
+    configured read/write roots).  Symlinks are resolved before the
+    containment check — that resolution is the escape protection (§6.4: add
+    the real target folders as roots instead of disabling the resolution).
+    The error message lists the allowed roots and nothing else.
     """
-    root_resolved = Path(root).resolve()
+    primary_resolved = Path(primary).resolve()
+    allowed: list[Path] = [primary_resolved]
+    for root in roots:
+        resolved_root = Path(root).resolve()
+        if resolved_root not in allowed:
+            allowed.append(resolved_root)
     candidate = Path(raw)
     if candidate.is_absolute():
         target = candidate
     else:
-        target = root_resolved / candidate
+        target = primary_resolved / candidate
     resolved = target.resolve()
-    if resolved != root_resolved and root_resolved not in resolved.parents:
-        raise WorkspacePathError(f"path escapes the authorized workspace: {raw}")
+    if not any(resolved == root or root in resolved.parents for root in allowed):
+        listing = ", ".join(str(root) for root in allowed)
+        raise WorkspacePathError(
+            f"path is outside the authorized roots [{listing}]: {raw}"
+        )
     if must_exist and not resolved.exists():
         raise WorkspacePathError(f"path does not exist: {raw}")
     return resolved
+
+
+def resolve_authorized_path(root: Path, raw: str, *, must_exist: bool = False) -> Path:
+    """Resolve ``raw`` within a single ``root`` (thin wrapper, §6.3 step 5).
+
+    Kept for :mod:`sandbox.bubblewrap` and the tests; the multi-root form is
+    :func:`resolve_authorized_roots`.  Absolute paths must still land inside
+    the root.
+    """
+    return resolve_authorized_roots(root, raw, (), must_exist=must_exist)
+
+
+def read_roots_for(context: ToolContext) -> tuple[Path, ...]:
+    """§6.3 step 6: read tools see the workspace plus read and write roots."""
+    return (context.workspace, *context.read_roots, *context.write_roots)
+
+
+def write_roots_for(context: ToolContext) -> tuple[Path, ...]:
+    """§6.3 step 7: write tools see the workspace plus write roots only."""
+    return (context.workspace, *context.write_roots)
 
 
 def _error(call_id: str, name: str, message: str, code: str = "tool_error") -> ToolResult:
@@ -16538,7 +19676,10 @@ class ReadFileTool(Tool):
         if not path_raw:
             return _error(call_id, name, "path is required", "invalid_arguments")
         try:
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            # §6.3 step 6: read tools resolve against workspace + read/write roots.
+            resolved = resolve_authorized_roots(
+                context.workspace, path_raw, read_roots_for(context), must_exist=True
+            )
         except (WorkspacePathError, OSError) as exc:
             return _error(call_id, name, str(exc), "path_denied")
         if resolved.is_dir():
@@ -16562,11 +19703,25 @@ class ReadFileTool(Tool):
         except OSError as exc:
             return _error(call_id, name, f"cannot read file: {exc}", "io_error")
         truncated = len(chunk) > limit
+        bytes_read = min(len(chunk), limit)
         chunk = chunk[:limit]
         if b"\0" in chunk[:_MAX_BINARY_PROBE]:
             return _error(call_id, name, f"{path_raw} appears to be a binary file", "binary_file")
+        # M-04: the byte range [offset, offset+limit) can cut a multibyte
+        # character at either end, and strict decoding then reported a valid
+        # text file as binary.  Decode tolerantly at the boundaries: skip
+        # leading continuation bytes (the range started mid-character) and
+        # let the incremental decoder buffer an incomplete trailing sequence
+        # instead of failing the whole read.  ``bytes_read`` still reports
+        # the bytes consumed from the file, so paging continues correctly.
+        if offset > 0:
+            start = 0
+            while start < len(chunk) and (chunk[start] & 0xC0) == 0x80:
+                start += 1
+            chunk = chunk[start:]
         try:
-            text = chunk.decode("utf-8")
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            text = decoder.decode(chunk, final=not truncated)
         except UnicodeDecodeError:
             return _error(call_id, name, f"{path_raw} is not valid UTF-8 text", "binary_file")
         return ToolResult(
@@ -16578,7 +19733,7 @@ class ReadFileTool(Tool):
             metadata={
                 "path": path_raw,
                 "offset": offset,
-                "bytes_read": len(chunk),
+                "bytes_read": bytes_read,
                 "total_size": size,
                 "eof": not truncated,
             },
@@ -16617,7 +19772,10 @@ class ListDirectoryTool(Tool):
         recursive = bool(arguments.get("recursive", False))
         max_entries = int(arguments.get("max_entries", 200) or 200)
         try:
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            # §6.3 step 6: read tools resolve against workspace + read/write roots.
+            resolved = resolve_authorized_roots(
+                context.workspace, path_raw, read_roots_for(context), must_exist=True
+            )
         except (WorkspacePathError, OSError) as exc:
             return _error(call_id, name, str(exc), "path_denied")
         if not resolved.is_dir():
@@ -16732,7 +19890,10 @@ class SearchFilesTool(Tool):
         if not query:
             return _error(call_id, name, "query is required", "invalid_arguments")
         try:
-            resolved = resolve_authorized_path(context.workspace, path_raw, must_exist=True)
+            # §6.3 step 6: read tools resolve against workspace + read/write roots.
+            resolved = resolve_authorized_roots(
+                context.workspace, path_raw, read_roots_for(context), must_exist=True
+            )
         except (WorkspacePathError, OSError) as exc:
             return _error(call_id, name, str(exc), "path_denied")
         if not resolved.is_dir():
@@ -16936,6 +20097,12 @@ class HttpLimits:
 def _default_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         follow_redirects=False,
+        # H-05: never trust the environment.  ``trust_env=True`` (the
+        # httpx default) would honor HTTP_PROXY/ALL_PROXY/NO_PROXY and netrc
+        # credentials, contradicting the no-inherited-secrets guarantee and
+        # letting a proxy bypass the SSRF destination checks (the proxy
+        # resolves the hostname, not us).
+        trust_env=False,
         limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
         timeout=httpx.Timeout(DEFAULT_TIMEOUT_SECONDS, connect=10.0),
         headers={"User-Agent": "local-agent-http/1.0"},
@@ -17099,7 +20266,8 @@ class HttpRequestTool(Tool):
                     timeout=httpx.Timeout(timeout, connect=10.0),
                 )
                 response = await client.send(request, stream=True)
-                location = response.headers.get("location") if 300 <= response.status_code < 400 else None
+                redirect_status = response.status_code if 300 <= response.status_code < 400 else None
+                location = response.headers.get("location") if redirect_status else None
                 if location:
                     await response.aclose()
                     response = None
@@ -17110,6 +20278,12 @@ class HttpRequestTool(Tool):
                             f"redirect limit exceeded ({limits.max_redirects})",
                             "io_error",
                         )
+                    if redirect_status in (301, 302, 303):
+                        # M-08: 301/302/303 historically rewrite the request
+                        # to GET and drop the body; 307/308 must preserve
+                        # both method and body.
+                        method = "GET"
+                        body = None
                     try:
                         current_url = await check_destination(urljoin(current_url, location))
                     except BlockedDestinationError as exc:
@@ -17347,6 +20521,10 @@ from pathlib import Path
 from typing import Mapping
 
 RISK_LEVELS = frozenset({"low", "medium", "high"})
+# L-05: the ``memory`` group is reserved — no tool belongs to it today.
+# User memory is prompt-injected as bounded, untrusted notes (spec §6.14)
+# rather than exposed as a tool; the group exists so future memory tools
+# have a valid classification target.
 TOOL_GROUPS = frozenset({"filesystem", "terminal", "browser", "http", "memory"})
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -17414,12 +20592,18 @@ class ToolContext:
     """Per-run context handed to tools.
 
     Tools receive the session id and the authorized workspace root; they
-    must resolve every path against it and honor ``cancel_event``.
+    must resolve every path against it (plus the extra ``read_roots`` /
+    ``write_roots`` of §6) and honor ``cancel_event``.
     """
 
     session_id: str
     workspace: Path
     cancel_event: asyncio.Event | None = None
+    # §6: extra directories beyond the primary workspace.  Read tools see
+    # workspace + read_roots + write_roots; write tools see workspace +
+    # write_roots only (see tools.filesystem.read_roots_for/write_roots_for).
+    read_roots: tuple[Path, ...] = ()
+    write_roots: tuple[Path, ...] = ()
     extra: dict[str, object] = field(default_factory=dict)
 
 
@@ -17670,7 +20854,7 @@ def _validate_value(key: str, value: object, prop: Mapping[str, object], errors:
         if "maxLength" in prop and len(value) > prop["maxLength"]:
             errors.append(f"{key}: longer than maxLength {prop['maxLength']}")
         if prop.get("format") == "path" and _path_unsafe(value):
-            errors.append(f"{key}: unsafe path (absolute paths or traversal are not allowed)")
+            errors.append(f"{key}: unsafe path (traversal or drive/UNC forms are not allowed)")
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in prop and value < prop["minimum"]:
@@ -17704,17 +20888,29 @@ def _validate_value(key: str, value: object, prop: Mapping[str, object], errors:
 
 
 def _path_unsafe(value: str) -> bool:
-    """True for absolute paths, traversal segments, or drive/UNC forms."""
+    """True for traversal segments or drive/UNC forms.
+
+    §6.3 step 8: a leading slash is no longer rejected — absolute paths are
+    legitimate for extra roots, and the resolver (:func:
+    ``tools.filesystem.resolve_authorized_roots``) is the containment guard.
+    Traversal and drive/UNC forms stay rejected here.
+    """
     if not value:
         return False
-    if value.startswith(("/", "\\")) or ":" in value.split("/", 1)[0]:
-        return True
     from pathlib import PurePosixPath, PureWindowsPath
 
     for part in PurePosixPath(value).parts:
         if part == "..":
             return True
-    return PureWindowsPath(value).drive != ""
+    if PureWindowsPath(value).drive != "":
+        return True
+    # UNC form: \\server\share (two leading backslashes).
+    if value.startswith("\\\\"):
+        return True
+    # A colon in the first segment is a drive-like marker (C:...).  Split on
+    # both separators so \\?\C:\... style forms are caught too.
+    first = value.replace("\\", "/", 1).split("/", 1)[0]
+    return ":" in first
 
 ##############################################################################
 # FILE: tools/terminal.py
@@ -17752,7 +20948,11 @@ from sandbox.bubblewrap import (
     validate_sandbox_environment,
     validate_workspace_path,
 )
-from sandbox.profiles import SandboxProfile, get_sandbox_profile
+from sandbox.profiles import (
+    SandboxProfile,
+    get_sandbox_profile,
+    model_selectable_profile_names,
+)
 from tools.protocol import Tool, ToolContext, ToolResult, ToolSpec
 
 # Fixed shell entry point inside the sandbox (never a host shell).
@@ -17788,6 +20988,30 @@ def _error(call_id: str, name: str, message: str, code: str = "tool_error") -> T
     return ToolResult(tool_call_id=call_id, name=name, content=message, ok=False, error_code=code)
 
 
+#: Marker inserted between the kept head and tail of an over-budget stream.
+_OMISSION_MARKER = "\n[... output truncated ...]\n"
+
+
+def _fit_stream(text: str, budget: int, tail_share: float) -> str:
+    """Fit one output stream into ``budget`` chars, keeping head and tail.
+
+    M-05: cutting only the head loses the end of a stream — exactly where
+    tracebacks and error summaries live.  When the text does not fit,
+    ``tail_share`` of the usable budget goes to the tail and the remainder
+    (minus the omission marker) to the head.
+    """
+    if len(text) <= budget:
+        return text
+    if budget <= len(_OMISSION_MARKER):
+        return text[:budget]
+    usable = budget - len(_OMISSION_MARKER)
+    tail_budget = max(1, int(usable * tail_share))
+    head_budget = usable - tail_budget
+    if head_budget <= 0:
+        return _OMISSION_MARKER + text[-tail_budget:]
+    return f"{text[:head_budget]}{_OMISSION_MARKER}{text[-tail_budget:]}"
+
+
 def _format_result(command: str, cwd: str, profile_name: str, proc, max_chars: int) -> ToolResult:
     """Build a bounded, clearly-delimited ToolResult from a ProcessResult."""
     name = "run_command"
@@ -17808,12 +21032,17 @@ def _format_result(command: str, cwd: str, profile_name: str, proc, max_chars: i
         lines.append("output TRUNCATED at the configured limit")
     lines.append(f"cwd: {cwd}  profile: {profile_name}")
 
-    stdout = proc.stdout
-    stderr = proc.stderr
-    if len(stdout) > max_chars:
-        stdout = stdout[:max_chars]
-    if len(stderr) > max_chars:
-        stderr = stderr[:max_chars]
+    # M-05: allocate the output budget between the streams so a chatty
+    # stdout can never swallow the error text: 60% stdout, 40% stderr, with
+    # a fixed reserve for the header lines and section markers.  Each
+    # stream keeps its head and tail; stderr's budget is all tail (errors
+    # come last and must always be visible).
+    reserve = 512
+    stream_budget = max(0, max_chars - reserve)
+    stdout_budget = int(stream_budget * 0.6)
+    stderr_budget = stream_budget - stdout_budget
+    stdout = _fit_stream(proc.stdout, stdout_budget, tail_share=0.3)
+    stderr = _fit_stream(proc.stderr, stderr_budget, tail_share=1.0)
     lines.append("")
     lines.append("--- stdout ---")
     lines.append(stdout if stdout else "(no stdout)")
@@ -17891,7 +21120,12 @@ class RunCommandTool(Tool):
                     },
                     "profile": {
                         "type": "string",
-                        "enum": list(_DEFAULT_ALLOWED_PROFILES),
+                        # H-04: the enum lists every model-selectable profile
+                        # the harness knows (not just the default-allowed
+                        # one), so the model can request profiles the harness
+                        # may allow via ``allowed_profiles``.  The runtime
+                        # check below remains the real gate.
+                        "enum": list(model_selectable_profile_names()),
                         "default": "workspace",
                         "description": "Sandbox profile.",
                     },
@@ -17908,11 +21142,16 @@ class RunCommandTool(Tool):
         name = "run_command"
         command = str(arguments.get("command", "") or "")
         cwd_raw = str(arguments.get("cwd", ".") or ".")
+        raw_timeout = arguments.get("timeout_seconds")
         try:
-            timeout = float(arguments.get("timeout_seconds", 30) or 30)
+            timeout = float(raw_timeout) if raw_timeout is not None else 0.0
         except (TypeError, ValueError):
-            timeout = 30.0
-        profile_name = str(arguments.get("profile", "workspace") or "workspace")
+            timeout = 0.0
+        # M-07: the default profile comes from [sandbox].default_profile via
+        # the harness (context.extra — never from model arguments); the
+        # runtime allowlist check below remains the real gate.
+        default_profile = str(context.extra.get("sandbox_default_profile") or "workspace")
+        profile_name = str(arguments.get("profile") or default_profile)
 
         if not command.strip():
             return _error(call_id, name, "command is required", "invalid_arguments")
@@ -17951,6 +21190,12 @@ class RunCommandTool(Tool):
         except ValueError as exc:
             return _error(call_id, name, str(exc), "invalid_arguments")
 
+        # §7: when the model does not name a wall-clock limit, the profile's
+        # default applies (workspace: 30s, workspace-python: 120s); the tool
+        # schema caps explicit requests at 300s.
+        if timeout <= 0:
+            timeout = profile.timeout_seconds
+
         # Fail closed if the sandbox is unavailable — never run on host.
         check = context.extra.get("sandbox_check")
         if check is None:
@@ -17964,10 +21209,23 @@ class RunCommandTool(Tool):
 
         # Build the sandbox argv.  The command string is a single argv element
         # for the fixed shell entry point; no host shell is involved.
+        # §7 step 3: extra sandbox roots come from the harness config via
+        # context.extra — never from model arguments.  read_roots are bound
+        # read-only at the same absolute path; write_roots are bound only
+        # when [sandbox].bind_write_roots is on (the loop decides what goes
+        # into extra).
         command_argv = [SHELL_ENTRYPOINT, "-c", command]
+        ro_roots = tuple(context.extra.get("sandbox_ro_roots") or ())
+        rw_roots = tuple(context.extra.get("sandbox_rw_roots") or ())
         try:
             argv = build_bwrap_argv(
-                profile, context.workspace, cwd, command_argv, os.environ
+                profile,
+                context.workspace,
+                cwd,
+                command_argv,
+                os.environ,
+                ro_roots=ro_roots,
+                rw_roots=rw_roots,
             )
         except (SandboxPathError, OSError) as exc:
             return _error(call_id, name, f"sandbox setup failed: {exc}", "sandbox_error")
@@ -18021,6 +21279,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import re
 import shutil
 import subprocess
@@ -18043,8 +21302,10 @@ from model.client import list_models, stream_chat_completion
 from model.schemas import ChatMessage, ModelEvent, ModelEventKind
 from permissions.approval import ApprovalRequest, ApprovalResult, set_approval_handler
 from permissions.policy import PermissionPolicy
+from sandbox.bubblewrap import validate_sandbox_environment
 from skills.discovery import discover_skills
 from storage.sessions import Session
+from tools.filesystem import WorkspacePathError, resolve_authorized_roots
 from ui.messages import AssistantMsg, SysMsg, ToolActivityMsg, UserMsg
 from ui.status import format_status
 
@@ -18052,7 +21313,7 @@ HELP = """Keys: Enter send | Ctrl+J newline | Esc stop | Ctrl+T fold/unfold all 
 Ctrl+Y copy reply | Ctrl+K copy code block (press again for earlier ones) | Ctrl+N new chat
 PgUp/PgDn scroll | Up/Down (in prompt) recall earlier prompts | Ctrl+Q quit
 Click a "thinking" bar to fold or unfold it. Hold Shift while dragging to select text with the mouse.
-Commands: /new  /load [n]  /sessions del N  /rename <title>  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /agent  /chat  /tools  /skills [name]  /notes [add|edit|del|search]  /sandbox  /workspace  /permissions  /help"""
+Commands: /new  /load [n]  /more  /sessions del N  /rename <title>  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /agent  /chat  /tools  /skills [name]  /notes [add|edit|del|search]  /sandbox  /workspace  /permissions  /help"""
 
 
 class ApprovalPrompt(Static):
@@ -18060,16 +21321,36 @@ class ApprovalPrompt(Static):
 
     The user approves or denies this one action; approval is never inferred
     from other actions.  Timeout (handled by the approval broker) denies.
+
+    M-10: the prompt is focusable and auto-focused when it appears, so the
+    ``y``/``n`` keys decide it without the mouse.  Write-family requests
+    additionally offer an "Always in <dir>" choice: the resolved directory
+    is remembered **for this session only** (memory, never persisted) and
+    later writes under that exact directory skip the prompt.  The scope is
+    bound to the authorized write roots by the caller (see
+    :meth:`ChatApp._write_scope_dir`).
     """
 
+    can_focus = True
+    BINDINGS = [
+        Binding("y", "approve", "Approve", priority=True),
+        Binding("n", "deny", "Deny", priority=True),
+    ]
+
     class Decision(Message):
-        def __init__(self, prompt: "ApprovalPrompt", approved: bool) -> None:
+        def __init__(
+            self, prompt: "ApprovalPrompt", approved: bool, always: bool = False
+        ) -> None:
             self.prompt = prompt
             self.approved = approved
+            self.always = always
             super().__init__()
 
-    def __init__(self, request: ApprovalRequest, **kw) -> None:
+    def __init__(
+        self, request: ApprovalRequest, session_dir: Path | None = None, **kw
+    ) -> None:
         self.request = request
+        self.session_dir = session_dir
         self.decision_future: asyncio.Future | None = None
         super().__init__(**kw)
 
@@ -18087,9 +21368,26 @@ class ApprovalPrompt(Static):
         with Horizontal(id="approval-buttons"):
             yield Button("Approve", id="approval-approve", variant="success")
             yield Button("Deny", id="approval-deny", variant="error")
+            if self.session_dir is not None:
+                # M-10: session-scoped choice — writes under this exact
+                # directory are pre-approved until the session changes.
+                yield Button(
+                    f"Always in {self.session_dir}",
+                    id="approval-always",
+                    variant="warning",
+                )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.post_message(self.Decision(self, event.button.id == "approval-approve"))
+        if event.button.id == "approval-always":
+            self.post_message(self.Decision(self, approved=True, always=True))
+        else:
+            self.post_message(self.Decision(self, event.button.id == "approval-approve"))
+
+    def action_approve(self) -> None:
+        self.post_message(self.Decision(self, approved=True))
+
+    def action_deny(self) -> None:
+        self.post_message(self.Decision(self, approved=False))
 
 
 class Prompt(TextArea):
@@ -18173,6 +21471,13 @@ class ChatApp(App):
         Binding("ctrl+y", "copy_answer", "Copy reply", priority=True),
         Binding("ctrl+k", "copy_code", "Copy code", priority=True),
         Binding("ctrl+n", "new", "New chat", priority=True),
+        # M-10: decide the oldest pending approval without the mouse.  These
+        # are deliberately NOT priority bindings: while the input box is
+        # focused they must never steal y/n typing — they only fire when no
+        # focused widget consumed the key, and only act while an approval is
+        # actually pending (the focused prompt's own y/n bindings win).
+        Binding("y", "approve_pending", "", show=False),
+        Binding("n", "deny_pending", "", show=False),
         Binding("pageup", "scroll_up_page", "", show=False, priority=True),
         Binding("pagedown", "scroll_down_page", "", show=False, priority=True),
     ]
@@ -18202,14 +21507,37 @@ class ChatApp(App):
         self.agent_cfg = app_cfg.agent
         self.tools_cfg = app_cfg.tools
         self.workspace = app_cfg.workspace.default_root
-        # Per-session skill selection (spec §11); toggled via /skills.
-        self._enabled_skills: list[str] = []
+        # Skill selection (spec §11): initialized from
+        # [skills].default_enabled (M-11); /skills toggles adjust the list
+        # in memory for the rest of the session.
+        self._enabled_skills: list[str] = list(app_cfg.skills.default_enabled)
         self.agent_step = 0
         self.agent_tool_calls = 0
         self._activities: dict[str, ToolActivityMsg] = {}
+        # H-02: one assistant bubble per model step during an agent turn;
+        # ``_turn_bubbles[0]`` is the first step's bubble.
+        self._turn_bubbles: list[AssistantMsg] = []
+        # H-02: pending bubble-mount tasks scheduled at step rotation; a
+        # fast turn must wait for them before finalizing/removing bubbles.
+        self._bubble_mount_tasks: list[asyncio.Task] = []
+        # P-07: the render tick runs only while a turn is generating.
+        self._tick_timer = None
+        # P-10: background sandbox capability probe (UI starts immediately).
+        self._sandbox_probe_task: asyncio.Task | None = None
+        # P-09: cached note count for the status line; refreshed after
+        # /notes mutations instead of queried on every status update.
+        self._note_count_cache: int | None = None
+        # P-08: index of the first rendered session message; /more loads
+        # the previous batch so long sessions stay responsive.
+        self._rendered_start = 0
         # Sandbox capability + pending approvals (spec §6.12).
         self.sandbox_check = getattr(host.services, "sandbox_check", None)
         self._pending_approvals: dict[str, ApprovalPrompt] = {}
+        # M-10: directories the user pre-approved for writes THIS session
+        # only (memory, never persisted; cleared on /new, /load and session
+        # deletion).  Each entry is a resolved directory bound to the
+        # authorized write roots.
+        self._session_write_approvals: set[Path] = set()
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="chat")
@@ -18218,7 +21546,7 @@ class ChatApp(App):
         yield Footer()
 
     async def on_mount(self) -> None:
-        self.set_interval(0.12, self.tick)
+        # P-07: the render tick starts only while a turn is generating.
         self.query_one(Prompt).focus()
         # Register this UI as the approval handler (spec §6.12).  Only one
         # handler is active at a time; it is cleared on cleanup.
@@ -18230,22 +21558,12 @@ class ChatApp(App):
                 severity="warning" if issue.severity == "warning" else "error",
                 timeout=8,
             )
-        if self.sandbox_check is not None and not self.sandbox_check.ok:
-            # Review #46: require_bwrap decides whether a missing sandbox is
-            # an error (bwrap is required) or a warning.  Either way the
-            # terminal tool fails closed per call — nothing runs on host.
-            self.notify(
-                "Sandbox unavailable: terminal commands are disabled "
-                f"({self.sandbox_check.describe()}).",
-                severity=(
-                    "error"
-                    if self.host.services.config.sandbox.require_bwrap
-                    else "warning"
-                ),
-                timeout=10,
-            )
         self.set_status()
         self._probe_task = asyncio.create_task(self._probe())
+        # P-10: the sandbox capability probe can take seconds; run it in the
+        # background so the UI is usable immediately.  The terminal tool
+        # fails closed while the probe has not completed.
+        self._sandbox_probe_task = asyncio.create_task(self._probe_sandbox())
 
     # ---------- session / status ----------
 
@@ -18271,13 +21589,13 @@ class ChatApp(App):
             self.model = session.model
         await self._render_session()
 
-    async def _render_session(self) -> None:
-        chat = self.query_one("#chat")
-        await chat.remove_children()
-        if self.session is None:
-            return
+    # P-08: session history renders the newest batch only; /more loads
+    # older messages on demand so long sessions stay responsive.
+    _RENDER_BATCH = 30
+
+    def _message_widgets(self, messages) -> list:
         widgets = []
-        for m in self.session.messages:
+        for m in messages:
             if m.role == "user":
                 widgets.append(UserMsg(m.content))
             elif m.role == "assistant":
@@ -18305,8 +21623,49 @@ class ChatApp(App):
                 activity = ToolActivityMsg(name, "")
                 activity.update_status("ok" if ok else "error", error=error or None)
                 widgets.append(activity)
+        return widgets
+
+    async def _render_session(self) -> None:
+        chat = self.query_one("#chat")
+        await chat.remove_children()
+        self._rendered_start = 0
+        if self.session is None:
+            return
+        messages = self.session.messages
+        start = max(0, len(messages) - self._RENDER_BATCH)
+        self._rendered_start = start
+        widgets = self._message_widgets(messages[start:])
+        if start > 0:
+            widgets.insert(0, SysMsg(f"{start} older message(s) hidden — /more loads them"))
         if widgets:
             await chat.mount_all(widgets)
+        self.call_after_refresh(chat.scroll_end, animate=False)
+
+    async def _more_command(self) -> None:
+        """P-08: prepend the previous batch of session messages."""
+        if self.session is None:
+            await self.say("No session.")
+            return
+        start = self._rendered_start
+        if start <= 0:
+            await self.say("No older messages.")
+            return
+        messages = self.session.messages
+        new_start = max(0, start - self._RENDER_BATCH)
+        widgets = self._message_widgets(messages[new_start:start])
+        chat = self.query_one("#chat")
+        for notice in list(chat.query(SysMsg)):
+            if notice.message_text.endswith("/more loads them"):
+                await notice.remove()
+        first = next(iter(chat.children()), None)
+        if widgets and first is not None:
+            await chat.mount_all(widgets, before=first)
+        self._rendered_start = new_start
+        if new_start > 0:
+            notice = SysMsg(f"{new_start} older message(s) hidden — /more loads them")
+            anchor = next(iter(chat.children()), None)
+            if anchor is not None:
+                await chat.mount(notice, before=anchor)
         self.call_after_refresh(chat.scroll_end, animate=False)
 
     def _persist_settings(self) -> None:
@@ -18318,6 +21677,14 @@ class ChatApp(App):
             )
         except StorageError as exc:
             self.notify(exc.user_message, severity="warning")
+            return
+        # H-01: /system, /temp and /model previously wrote to SQLite only,
+        # while run_agent reads model/settings from the in-memory session.
+        # Keep the session object in sync with what was just persisted.
+        self.session.model = self.model
+        self.session.settings_json = json.dumps(
+            {"system": self.system, "temp": self.temp}
+        )
 
     def set_status(self) -> None:
         total = self.host.services.config.app.max_context_tokens
@@ -18352,10 +21719,33 @@ class ChatApp(App):
         except Exception:
             self.post_message(StatusEvent(False))
 
+    async def _probe_sandbox(self) -> None:
+        """P-10: background sandbox capability probe (off the startup path)."""
+        check = await asyncio.to_thread(validate_sandbox_environment)
+        self.sandbox_check = check
+        self.host.services.sandbox_check = check
+        if not check.ok:
+            # Review #46 / M-07: a missing sandbox is always an error — the
+            # terminal tool fails closed per call and nothing runs on host.
+            # (The former require_bwrap knob only flavored this severity.)
+            self.notify(
+                "Sandbox unavailable: terminal commands are disabled "
+                f"({check.describe()}).",
+                severity="error",
+                timeout=10,
+            )
+        self.set_status()
+
     def on_status_event(self, event: StatusEvent) -> None:
         self.online = event.online
         if event.model_ids and self.model not in event.model_ids:
             self.model = event.model_ids[0]
+            # H-01: the agent loop reads the model from the in-memory
+            # session, so keep it in sync (and persist) when the probe
+            # auto-selects a different model.
+            if self.session is not None:
+                self.session.model = self.model
+                self._persist_settings()
         self.set_status()
 
     # ---------- input handling ----------
@@ -18454,7 +21844,18 @@ class ChatApp(App):
                     "commands are disabled; nothing falls back to the host."
                 )
         elif cmd == "workspace":
-            await self.say(f"Workspace root: {self.workspace}")
+            # §6.3 step 12: show the workspace plus all read/write roots.
+            ws_cfg = self.host.services.config.workspace
+            lines = [f"Workspace root: {self.workspace}"]
+            if ws_cfg.read_roots:
+                lines.append(
+                    "Read roots: " + ", ".join(str(r) for r in ws_cfg.read_roots)
+                )
+            if ws_cfg.write_roots:
+                lines.append(
+                    "Write roots: " + ", ".join(str(r) for r in ws_cfg.write_roots)
+                )
+            await self.say("\n".join(lines))
         elif cmd == "permissions":
             pol = self.host.services.config.permissions
             await self.say(
@@ -18467,6 +21868,8 @@ class ChatApp(App):
             await self._export()
         elif cmd == "load":
             await self._load(arg)
+        elif cmd == "more":
+            await self._more_command()
         else:
             await self.say("Unknown command. /help lists them.")
         self.set_status()
@@ -18555,6 +21958,7 @@ class ChatApp(App):
             elif sub == "add":
                 title, sep, content = rest.partition("|")
                 note = memory.save_note(title.strip(), content.strip() if sep else "")
+                self._note_count_cache = None
                 await self.say(f"Note saved: {note.id[:8]}  {note.title}")
             elif sub == "edit":
                 note_id, _, remainder = rest.partition("|")
@@ -18570,6 +21974,7 @@ class ChatApp(App):
                     )
                 else:
                     updated = memory.update_note(target.id, content=remainder.strip())
+                self._note_count_cache = None
                 await self.say(f"Note updated: {updated.id[:8]}  {updated.title}")
             elif sub == "del":
                 target = self._find_note(memory, rest.strip())
@@ -18577,6 +21982,7 @@ class ChatApp(App):
                     await self.say(f"Unknown note id: {rest.strip() or '(empty)'}")
                     return
                 memory.delete_note(target.id)
+                self._note_count_cache = None
                 await self.say(f"Note deleted: {target.id[:8]}  {target.title}")
             elif sub == "search":
                 from memory.retrieval import search_notes
@@ -18608,18 +22014,23 @@ class ChatApp(App):
     def _note_count(self) -> int | None:
         """Note count for the status bar: agent mode only, memory gated.
 
-        ``COUNT(*)`` on a small user-managed table is cheap; chat mode
-        never queries it (spec §4: idle/chat startup stays lightweight).
+        P-09: the count is cached and refreshed only after /notes
+        mutations — the status line updates often and should not hit the
+        database every time.  Chat mode never queries it (spec §4:
+        idle/chat startup stays lightweight).
         """
         if self.mode != "agent":
             return None
         memory = self.host.services.memory
         if memory is None or not self.host.services.config.tools.memory:
             return None
+        if self._note_count_cache is not None:
+            return self._note_count_cache
         try:
-            return memory.count_notes()
+            self._note_count_cache = memory.count_notes()
         except StorageError:
             return None
+        return self._note_count_cache
 
     async def _rename_command(self, arg: str) -> None:
         """Rename the current session (step 7 session management)."""
@@ -18675,6 +22086,8 @@ class ChatApp(App):
         if self.session is not None and target.id == self.session.id:
             self.session = self.store.create_session(model=self.model)
             self.ctx_used, self.last_tps = 0, 0.0
+            # M-10: fresh session — forget its write approvals.
+            self._session_write_approvals.clear()
             await self.query_one("#chat").remove_children()
             self._persist_settings()
         await self.say(f"Session deleted ({target.message_count} messages).")
@@ -18725,6 +22138,9 @@ class ChatApp(App):
         if session.model:
             self.model = session.model
         self.ctx_used, self.last_tps = 0, 0.0
+        # M-10: approvals are per-session; loading a session forgets the
+        # previous session's pre-approved write directories.
+        self._session_write_approvals.clear()
         await self._render_session()
 
     # ---------- generation ----------
@@ -18741,6 +22157,7 @@ class ChatApp(App):
         self.active = msg
         self.generating = True
         self._stop = asyncio.Event()
+        self._start_tick()
         self._task = asyncio.create_task(self._run_generation(msg))
 
     def api_messages(self) -> list[ChatMessage]:
@@ -18810,14 +22227,25 @@ class ChatApp(App):
         explicit decision.  The broker enforces the timeout; a cancelled run
         or a missing decision denies rather than approving.
         """
+        # M-10: a directory the user already approved for this session is
+        # pre-approved without a prompt — but only for write-family tools
+        # and only inside the authorized write roots.
+        scope = self._write_scope_dir(request)
+        if scope is not None and scope in self._session_write_approvals:
+            return ApprovalResult(
+                approved=True,
+                reason=f"session approval for writes under {scope}",
+            )
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
-        prompt = ApprovalPrompt(request)
+        prompt = ApprovalPrompt(request, session_dir=scope)
         prompt.decision_future = future
         self._pending_approvals[request.request_id] = prompt
         chat = self.query_one("#chat")
         await chat.mount(prompt)
         self.call_after_refresh(chat.scroll_end, animate=False)
+        # M-10: focus the prompt so y/n decide it immediately.
+        prompt.focus()
         try:
             approved = await future
         except asyncio.CancelledError:
@@ -18835,9 +22263,62 @@ class ChatApp(App):
         )
 
     def on_approval_prompt_decision(self, event: ApprovalPrompt.Decision) -> None:
+        # M-10: "Always in <dir>" remembers the directory for this session.
+        if event.always and event.prompt.session_dir is not None:
+            self._session_write_approvals.add(event.prompt.session_dir)
         future = event.prompt.decision_future
         if future is not None and not future.done():
             future.set_result(event.approved)
+
+    # The write tools whose approvals may be session-scoped (M-10).
+    _WRITE_TOOLS = frozenset({"write_file", "edit_file", "apply_patch"})
+
+    def _write_scope_dir(self, request: ApprovalRequest) -> Path | None:
+        """M-10: the directory a write request's session approval would cover.
+
+        Only write-family tools qualify.  The target ``path`` argument is
+        resolved against the workspace plus the configured write roots
+        (the same containment the tools themselves enforce); the scope is
+        the file's parent directory — or, for ``apply_patch``, the patch
+        base directory.  Returns ``None`` when the request is not a write,
+        the path is unusable, or the scope would not land inside an
+        authorized write root (fail closed: no session approval offered).
+        """
+        if request.tool_name not in self._WRITE_TOOLS:
+            return None
+        raw = request.arguments.get("path")
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        ws_cfg = self.host.services.config.workspace
+        try:
+            resolved = resolve_authorized_roots(
+                self.workspace, raw, tuple(ws_cfg.write_roots), must_exist=False
+            )
+        except (WorkspacePathError, OSError, ValueError):
+            return None
+        scope = resolved if request.tool_name == "apply_patch" else resolved.parent
+        # Bound to the exact write roots: workspace or a configured root.
+        roots = [Path(self.workspace).resolve()]
+        roots.extend(Path(r).resolve() for r in ws_cfg.write_roots)
+        if not any(scope == r or r in scope.parents for r in roots):
+            return None
+        return scope
+
+    def action_approve_pending(self) -> None:
+        self._decide_oldest_pending(approved=True)
+
+    def action_deny_pending(self) -> None:
+        self._decide_oldest_pending(approved=False)
+
+    def _decide_oldest_pending(self, approved: bool) -> None:
+        """M-10 fallback for the app-level y/n bindings: decide the oldest
+        pending approval when no focused widget consumed the key."""
+        if not self._pending_approvals:
+            return
+        prompt = next(iter(self._pending_approvals.values()))
+        future = prompt.decision_future
+        if future is not None and not future.done():
+            future.set_result(approved)
 
     def _agent_config(self):
         # Review #47: build a per-run copy instead of mutating the shared
@@ -18856,11 +22337,14 @@ class ChatApp(App):
         await chat.mount(msg)
         self.call_after_refresh(chat.scroll_end, animate=False)
         self.active = msg
+        self._turn_bubbles = [msg]
+        self._bubble_mount_tasks = []
         self.generating = True
         self._stop = asyncio.Event()
         self.agent_step = 0
         self.agent_tool_calls = 0
         self._activities = {}
+        self._start_tick()
         self._task = asyncio.create_task(self._run_agent_generation(msg))
 
     async def _run_agent_generation(self, msg: AssistantMsg) -> None:
@@ -18884,11 +22368,17 @@ class ChatApp(App):
 
         def emit(event) -> None:
             if isinstance(event, ModelEvent):
-                self._consume_model_event(msg, event, state)
+                # H-02: deltas land on the bubble for the current step.
+                target = self.active if self.active is not None else msg
+                self._consume_model_event(target, event, state)
             elif isinstance(event, ToolActivity):
                 self.post_message(AgentActivityEvent(event))
             elif isinstance(event, AgentStep):
                 self.post_message(AgentStepEvent(event.step, event.tool_calls))
+                # H-02: each model step gets its own bubble so intermediate
+                # narration is not merged into the final answer.
+                if event.step > 1:
+                    self._rotate_agent_bubble()
 
         result = None
         try:
@@ -18906,18 +22396,62 @@ class ChatApp(App):
                 tools_config=config.tools,
                 memory_store=self.host.services.memory,
                 sandbox_check=self.sandbox_check,
+                write_denylist=config.workspace.write_denylist,
+                read_roots=config.workspace.read_roots,
+                write_roots=config.workspace.write_roots,
             )
         except asyncio.CancelledError:
             result = None
         await self._finish_agent_turn(msg, result, pre_count, state)
 
+    def _rotate_agent_bubble(self) -> None:
+        """H-02: finalize the current bubble and start a fresh one for the
+        next model step, so per-step narration is not merged into the
+        final answer."""
+        old = self.active
+        if old is None:
+            return
+        now = time.time()
+        if old.think_end is None:
+            old.think_end = now
+        old.think_secs = old.think_end - old.t0
+        new = AssistantMsg()
+        new.autocollapse = self.autocollapse
+        new.t0 = now
+        self.active = new
+        self._turn_bubbles.append(new)
+        self._bubble_mount_tasks.append(asyncio.ensure_future(self._mount_turn_bubble(old, new)))
+        self._bubble_mount_tasks = [
+            t for t in self._bubble_mount_tasks if not t.done()
+        ]
+        self.call_after_refresh(self.query_one("#chat").scroll_end, animate=False)
+
+    async def _mount_turn_bubble(self, old: AssistantMsg, new: AssistantMsg) -> None:
+        chat = self.query_one("#chat")
+        await old.render_now(final=True)
+        if new.parent is None:
+            await chat.mount(new)
+
     async def _finish_agent_turn(
         self, msg: AssistantMsg, result, pre_count: int, state: dict
     ) -> None:
+        self._stop_tick()
+        # H-02: rotation schedules bubble mounts as tasks; a fast turn can
+        # finish before they run.  Wait for pending mounts so every bubble
+        # is mounted before it is rendered, removed, or queried.
+        if self._bubble_mount_tasks:
+            await asyncio.gather(*self._bubble_mount_tasks, return_exceptions=True)
+            self._bubble_mount_tasks = []
         session = self.session
         chat = self.query_one("#chat")
         stopped = result is None or result.status == "cancelled"
         err = "" if result is None else (result.error or "")
+        # M-03: completed-with-warning — the turn finished, but a limit was
+        # hit on the way (e.g. the step limit forced a summary request).
+        warn = "" if result is None else (result.warning or "")
+        # H-02: the last bubble is the one that may still be active; earlier
+        # bubbles were finalized at step rotation.
+        last = self._turn_bubbles[-1] if self._turn_bubbles else msg
         # Persist everything the loop appended (assistant/tool messages).
         if session is not None:
             for m in session.messages[pre_count:]:
@@ -18926,53 +22460,83 @@ class ChatApp(App):
                 except StorageError as exc:
                     self.notify(exc.user_message, severity="error")
         end = time.time()
-        if msg.think_end is None:
-            msg.think_end = end
-        msg.think_secs = msg.think_end - msg.t0
+        if last.think_end is None:
+            last.think_end = end
+        last.think_secs = last.think_end - last.t0
         us = state.get("usage") or {}
-        toks = us.get("completion_tokens") or (len(msg.answer) // 4)
-        msg.meta_text = (
+        if us.get("prompt_tokens"):
+            # L-03: report the real context size from the last usage event
+            # (agent mode previously left the chat-mode estimate in place).
+            self.ctx_used = us["prompt_tokens"] + us.get("completion_tokens", 0)
+        toks = us.get("completion_tokens") or (len(last.answer) // 4)
+        last.meta_text = (
             f"{toks} tok · step {self.agent_step} · {self.agent_tool_calls} tool calls · "
-            f"{end - msg.t0:.1f}s"
+            f"{end - last.t0:.1f}s"
         ) + ("  · stopped" if stopped else "")
         if err:
-            msg.err = err
-        await msg.render_now(final=True)
+            last.err = err
+        await last.render_now(final=True)
+        # H-02: drop bubbles that ended up empty — a tool-call-only step has
+        # no answer text and its tool activity line already shows what
+        # happened (matches what a reloaded session renders).
+        for bubble in self._turn_bubbles:
+            if (
+                bubble is not last
+                and not bubble.answer.strip()
+                and not bubble.thinking.strip()
+            ):
+                await bubble.remove()
+        self._turn_bubbles = [b for b in self._turn_bubbles if b.parent is not None]
         self.active = None
         self.generating = False
-        if not msg.answer.strip():
-            # Nothing usable came back: roll the whole turn back and give
-            # the user their prompt back (baseline behavior).
-            last_user = None
-            if session is not None:
-                for m in reversed(session.messages[pre_count:]):
-                    try:
-                        self.store.delete_message(m.id)
-                    except StorageError:
-                        pass
-                del session.messages[pre_count:]
-                if session.messages and session.messages[-1].role == "user":
-                    last_user = session.messages.pop()
-                    try:
-                        self.store.delete_message(last_user.id)
-                    except StorageError:
-                        pass
-            for widget in list(self._activities.values()):
-                await widget.remove()
-            self._activities = {}
-            await msg.remove()
-            users = list(chat.query(UserMsg))
-            if users and last_user:
-                await users[-1].remove()
-            if last_user:
-                p = self.query_one(Prompt)
-                p.text = last_user.content
-                p.move_cursor(p.document.end)
-            self.notify(
-                err or "Stopped before any answer. Your prompt is back in the box.",
-                severity="error" if err else "warning",
+        if not last.answer.strip():
+            tools_ran = session is not None and any(
+                m.role == "tool" for m in session.messages[pre_count:]
             )
-            self._probe_task = asyncio.create_task(self._probe())
+            if tools_ran:
+                # H-03: tools already ran and had real effects — never roll
+                # that work back.  Keep the messages and surface the error.
+                self.notify(
+                    err or "Stopped before any answer. The work above was kept.",
+                    severity="error" if err else "warning",
+                )
+            else:
+                # Nothing usable came back and nothing ran: roll the whole
+                # turn back and give the user their prompt back.
+                last_user = None
+                if session is not None:
+                    for m in reversed(session.messages[pre_count:]):
+                        try:
+                            self.store.delete_message(m.id)
+                        except StorageError:
+                            pass
+                    del session.messages[pre_count:]
+                    if session.messages and session.messages[-1].role == "user":
+                        last_user = session.messages.pop()
+                        try:
+                            self.store.delete_message(last_user.id)
+                        except StorageError:
+                            pass
+                for widget in list(self._activities.values()):
+                    await widget.remove()
+                self._activities = {}
+                for bubble in self._turn_bubbles:
+                    await bubble.remove()
+                self._turn_bubbles = []
+                users = list(chat.query(UserMsg))
+                if users and last_user:
+                    await users[-1].remove()
+                if last_user:
+                    p = self.query_one(Prompt)
+                    p.text = last_user.content
+                    p.move_cursor(p.document.end)
+                self.notify(
+                    err or "Stopped before any answer. Your prompt is back in the box.",
+                    severity="error" if err else "warning",
+                )
+                self._probe_task = asyncio.create_task(self._probe())
+        if warn and not err:
+            self.notify(warn, severity="warning")
         self.set_status()
         self.query_one(Prompt).focus()
 
@@ -19028,6 +22592,7 @@ class ChatApp(App):
         )
 
     async def finish(self, msg: AssistantMsg, n: int, first, info: dict, stopped: bool, err: str = "") -> None:
+        self._stop_tick()
         end = time.time()
         if msg.think_end is None:
             msg.think_end = end
@@ -19101,6 +22666,16 @@ class ChatApp(App):
         if follow:
             self.call_after_refresh(chat.scroll_end, animate=False)
 
+    def _start_tick(self) -> None:
+        """P-07: run the render tick only while a turn is generating."""
+        if self._tick_timer is None:
+            self._tick_timer = self.set_interval(0.12, self.tick)
+
+    def _stop_tick(self) -> None:
+        if self._tick_timer is not None:
+            self._tick_timer.stop()
+            self._tick_timer = None
+
     # ---------- lifecycle ----------
 
     async def cleanup(self) -> None:
@@ -19112,7 +22687,11 @@ class ChatApp(App):
             if fut is not None and not fut.done():
                 fut.set_result(False)
         self._pending_approvals.clear()
-        tasks = [t for t in (self._task, self._probe_task) if t is not None and not t.done()]
+        tasks = [
+            t
+            for t in (self._task, self._probe_task, self._sandbox_probe_task)
+            if t is not None and not t.done()
+        ]
         for t in tasks:
             t.cancel()
         if tasks:
@@ -19173,6 +22752,8 @@ class ChatApp(App):
         # The old session stays persisted in SQLite (discoverable via /load).
         self.session = self.store.create_session(model=self.model)
         self.ctx_used, self.last_tps = 0, 0.0
+        # M-10: session-scoped write approvals never cross sessions.
+        self._session_write_approvals.clear()
         await self.query_one("#chat").remove_children()
         self._persist_settings()
         self.set_status()
@@ -19307,6 +22888,9 @@ class AssistantMsg(Vertical):
         self.autocollapse = True
         self._tl = -1
         self._al = -1
+        # P-06: timestamp of the last markdown re-parse; streaming updates
+        # are throttled so the quadratic markdown render runs ~2/s.
+        self._last_md = 0.0
         self._folded_once = False
 
     def compose(self) -> ComposeResult:
@@ -19338,7 +22922,15 @@ class AssistantMsg(Vertical):
             if self.answer and self.autocollapse and not self._folded_once:
                 col.collapsed = True
                 self._folded_once = True
-        if len(self.answer) != self._al or final:
+        if final:
+            # P-06: the final render always updates the markdown.
+            self._last_md = time.time()
+            self._al = len(self.answer)
+            await self.query_one(".ans", Markdown).update(self.answer)
+        elif len(self.answer) != self._al and time.time() - self._last_md >= 0.5:
+            # P-06: throttle markdown re-parses while streaming; the raw
+            # text still updates on every tick via the meta/think line.
+            self._last_md = time.time()
             self._al = len(self.answer)
             await self.query_one(".ans", Markdown).update(self.answer)
         text = self.meta_text + (("  ⚠ " + self.err) if self.err else "")

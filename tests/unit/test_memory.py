@@ -119,6 +119,26 @@ def test_fts_query_cannot_inject_syntax(store):
     assert hits == []  # no match, and no exception
 
 
+def test_fts_search_stopwords_do_not_match_unrelated_notes(store):
+    # M-06: a note that only shares stopwords with the query must not be
+    # retrieved; only salient terms (>= 3 chars, not stopwords) match.
+    store.save_note("Migration runbook", "The migration script moves tables.")
+    store.save_note("Chat log", "Do you remember the thing we discussed?")
+    hits = store.fts_search("how do I run the migration", limit=5)
+    titles = [h.title for h in hits]
+    assert "Migration runbook" in titles
+    assert "Chat log" not in titles
+
+
+def test_all_stopword_query_returns_nothing(store):
+    # M-06: a query with no remaining salient term matches nothing rather
+    # than dragging in every note.
+    store.save_note("Any note", "the and of is are here")
+    assert store.fts_search("how do I do that", limit=5) == []
+    # Short words alone are not salient either.
+    assert store.fts_search("uv pi", limit=5) == []
+
+
 def test_lexical_fallback(lexical_store):
     lexical_store.save_note("Python packaging", "Use uv for venv creation.", tags=())
     lexical_store.save_note("Grocery list", "Milk, eggs, bread.")

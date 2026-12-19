@@ -253,6 +253,82 @@ class TestRedirects:
         assert result.ok
         assert result.metadata["status"] == 304
 
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("status", [301, 302, 303])
+    async def test_redirect_after_post_becomes_get_without_body(self, status):
+        # M-08: 301/302/303 rewrite the request to GET and drop the body.
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.url.path == "/start":
+                return httpx.Response(
+                    status, headers={"location": "https://example.com/next"}
+                )
+            return httpx.Response(200, text="done")
+
+        tool = HttpRequestTool(client_factory=lambda: _mock_client(handler))
+        result = await _run(
+            tool,
+            {
+                "url": "https://example.com/start",
+                "method": "POST",
+                "body": "payload",
+            },
+            _ctx(),
+        )
+        assert result.ok
+        assert len(seen) == 2
+        assert seen[1].method == "GET"
+        assert seen[1].content == b""
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("status", [307, 308])
+    async def test_redirect_preserves_method_and_body(self, status):
+        # M-08: 307/308 keep the original method and body.
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.url.path == "/start":
+                return httpx.Response(
+                    status, headers={"location": "https://example.com/next"}
+                )
+            return httpx.Response(200, text="done")
+
+        tool = HttpRequestTool(client_factory=lambda: _mock_client(handler))
+        result = await _run(
+            tool,
+            {
+                "url": "https://example.com/start",
+                "method": "POST",
+                "body": "payload",
+            },
+            _ctx(),
+        )
+        assert result.ok
+        assert len(seen) == 2
+        assert seen[1].method == "POST"
+        assert seen[1].content == b"payload"
+
+
+class TestEnvTrust:
+    @pytest.mark.anyio
+    async def test_default_client_never_trusts_environment(self, monkeypatch):
+        # H-05: HTTP_PROXY/ALL_PROXY/netrc must never be honored, even
+        # when the environment sets them — a proxy would bypass the SSRF
+        # destination checks and inherit host proxy credentials.
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+        monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:3128")
+        monkeypatch.setenv("ALL_PROXY", "socks5://proxy.example:1080")
+        from tools.http import _default_client
+
+        client = _default_client()
+        try:
+            assert client.trust_env is False
+        finally:
+            await client.aclose()
+
 
 class TestBoundedReads:
     @pytest.mark.anyio
