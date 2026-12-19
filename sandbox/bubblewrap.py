@@ -222,6 +222,8 @@ def build_bwrap_argv(
     *,
     ro_roots: Sequence[Path] = (),
     rw_roots: Sequence[Path] = (),
+    path_roots: Sequence[Path] = (),
+    ld_roots: Sequence[Path] = (),
 ) -> list[str]:
     """Build a Bubblewrap argument vector without invoking a shell.
 
@@ -239,6 +241,20 @@ def build_bwrap_argv(
     ``--bind-try`` tolerate roots that do not exist yet.  Roots are bound
     only for workspace-writable profiles; the caller decides whether write
     roots are passed at all (``[sandbox].bind_write_roots``).
+
+    ``path_roots`` (``[sandbox].path_roots``) are harness-provided
+    directories that become visible read-only (same absolute path) *and*
+    are prepended to the sandbox ``PATH`` — the mechanism that lets the
+    installer guarantee sandboxed commands can reach the user venv's
+    ``bin/`` (or a toolchain's ``bin/``) without weakening isolation.
+    ``ld_roots`` (``[sandbox].ld_roots``) do the same for
+    ``LD_LIBRARY_PATH`` (CUDA toolkit / oneAPI library directories; the
+    host's own value is deliberately not passed through — only the
+    configured roots are set).  Like the other roots they are never
+    model-controlled and apply only to workspace-writable profiles.
+    A path/ld root already covered by an earlier bind is not bound again
+    (bwrap cannot nest a bind under a live symlink destination, and the
+    covering bind exposes the tree either way).
     """
     workspace = Path(workspace).resolve()
     if not workspace.is_dir():
@@ -263,7 +279,8 @@ def build_bwrap_argv(
     argv += ["--die-with-parent"]
 
     # Read-only system runtime mounts (Arch-aware).
-    for mount in _system_runtime_mounts():
+    runtime_mounts = _system_runtime_mounts()
+    for mount in runtime_mounts:
         argv += ["--ro-bind", mount, mount]
 
     # H-06: /proc is required for real workloads (multiprocessing, CPU
@@ -280,9 +297,19 @@ def build_bwrap_argv(
 
     # §7: GPU device nodes (workspace-gpu only), bound read-write.  Only
     # nodes that exist on the host; discovery happens here at call time.
+    # ``--dev-bind`` rather than ``--bind``: a plain bind mount is marked
+    # nodev, and opening a device node on a nodev mount fails with EACCES
+    # regardless of the node's permission bits (verified: mountinfo shows
+    # ``nodev`` for --bind, absent for --dev-bind).
     if profile.gpu_devices:
+        # sysfs is required as well: NVML/CUDA enumerate the GPU through
+        # /sys/bus/pci, and without it cudaGetDeviceCount()/nvmlInit fail
+        # with Error 304 ("OS call failed") even though the device nodes
+        # are visible and openable (verified against NVIDIA 620.85.02).
+        if Path("/sys").exists():
+            argv += ["--ro-bind", "/sys", "/sys"]
         for dev in _gpu_device_mounts():
-            argv += ["--bind", dev, dev]
+            argv += ["--dev-bind", dev, dev]
 
     # Workspace bind + working directory.
     if profile.workspace_writable:
@@ -321,6 +348,47 @@ def build_bwrap_argv(
                     f"sandbox write root must be an absolute path: {root}"
                 )
             argv += ["--bind-try", str(root_path), str(root_path)]
+        # [sandbox].path_roots / [sandbox].ld_roots: visible read-only at
+        # the same absolute path (the PATH / LD_LIBRARY_PATH entries below
+        # only help when the tree is actually bound).  A root whose
+        # destination is already covered by an earlier bind (an ancestor
+        # or descendant of it) is skipped: nesting a bind under a live
+        # symlink destination — oneAPI's ``latest`` is one — makes bwrap
+        # fail with "Can't mount on symlink destination", and the covering
+        # bind already exposes the tree.  The covering bind keeps the
+        # PATH / LD_LIBRARY_PATH entries resolvable inside the sandbox.
+        covered: list[Path] = [Path(m) for m in runtime_mounts]
+        covered.extend(Path(r) for r in ro_roots)
+        covered.extend(Path(r) for r in rw_roots)
+
+        def _is_covered(root_path: Path) -> bool:
+            return any(
+                root_path == done
+                or done in root_path.parents
+                or root_path in done.parents
+                for done in covered
+            )
+
+        for root in path_roots:
+            root_path = Path(root)
+            if not root_path.is_absolute():
+                raise SandboxPathError(
+                    f"sandbox path root must be an absolute path: {root}"
+                )
+            if _is_covered(root_path):
+                continue
+            argv += ["--ro-bind-try", str(root_path), str(root_path)]
+            covered.append(root_path)
+        for root in ld_roots:
+            root_path = Path(root)
+            if not root_path.is_absolute():
+                raise SandboxPathError(
+                    f"sandbox ld root must be an absolute path: {root}"
+                )
+            if _is_covered(root_path):
+                continue
+            argv += ["--ro-bind-try", str(root_path), str(root_path)]
+            covered.append(root_path)
 
     # Environment: clear the host env, then apply the allowlist and a
     # sandbox-local HOME (never the host home), then the profile's fixed
@@ -330,6 +398,21 @@ def build_bwrap_argv(
         value = env.get(key)
         if value:
             argv += ["--setenv", key, value]
+    # path_roots/ld_roots prepend to the (allowlisted) host values; a later
+    # --setenv wins over the allowlist copy.  Falls back to the system
+    # runtime locations when the host PATH is absent.
+    if path_roots and profile.workspace_writable:
+        base_path = env.get("PATH") or "/usr/bin:/bin"
+        entries = [str(Path(root)) for root in path_roots]
+        argv += ["--setenv", "PATH", ":".join([*entries, base_path])]
+    if ld_roots and profile.workspace_writable:
+        # Roots only: the host LD_LIBRARY_PATH is deliberately not
+        # allowlisted and does not pass through — the configured roots
+        # carry the directories the workloads need (installer-detected
+        # CUDA/oneAPI library dirs), keeping the sandbox environment
+        # deterministic.
+        entries = [str(Path(root)) for root in ld_roots]
+        argv += ["--setenv", "LD_LIBRARY_PATH", ":".join(entries)]
     home = WORKSPACE_MOUNT_POINT if profile.workspace_writable else "/tmp"
     argv += ["--setenv", "HOME", home]
     for key, value in profile.fixed_env:

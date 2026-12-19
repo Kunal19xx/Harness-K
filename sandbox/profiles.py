@@ -175,12 +175,14 @@ def _workspace_gpu_profile() -> SandboxProfile:
         timeout_seconds=120.0,
         fixed_env=(*_PYTHON_CACHE_ENV, *_PYTHON_THREAD_ENV),
         # Device nodes (NVIDIA devices, /dev/dri) that exist on the host are
-        # bound read-write by build_bwrap_argv at call time.
+        # bound read-write by build_bwrap_argv at call time, and /sys is
+        # bound read-only (the driver enumerates GPUs through sysfs).
         gpu_devices=True,
         description=(
             "GPU workload sandbox: like workspace-python plus read-write "
             "binds of the NVIDIA device nodes and /dev/dri that exist on "
-            "the host.  Off unless explicitly enabled by configuration."
+            "the host, and a read-only /sys.  Off unless explicitly "
+            "enabled by configuration."
         ),
     )
 

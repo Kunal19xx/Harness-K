@@ -296,10 +296,14 @@ class RunCommandTool(Tool):
         # context.extra — never from model arguments.  read_roots are bound
         # read-only at the same absolute path; write_roots are bound only
         # when [sandbox].bind_write_roots is on (the loop decides what goes
-        # into extra).
+        # into extra).  path_roots / ld_roots are also read-only binds,
+        # plus a PATH / LD_LIBRARY_PATH prepend inside the sandbox
+        # ([sandbox].path_roots, [sandbox].ld_roots).
         command_argv = [SHELL_ENTRYPOINT, "-c", command]
         ro_roots = tuple(context.extra.get("sandbox_ro_roots") or ())
         rw_roots = tuple(context.extra.get("sandbox_rw_roots") or ())
+        path_roots = tuple(context.extra.get("sandbox_path_roots") or ())
+        ld_roots = tuple(context.extra.get("sandbox_ld_roots") or ())
         try:
             argv = build_bwrap_argv(
                 profile,
@@ -309,6 +313,8 @@ class RunCommandTool(Tool):
                 os.environ,
                 ro_roots=ro_roots,
                 rw_roots=rw_roots,
+                path_roots=path_roots,
+                ld_roots=ld_roots,
             )
         except (SandboxPathError, OSError) as exc:
             return _error(call_id, name, f"sandbox setup failed: {exc}", "sandbox_error")

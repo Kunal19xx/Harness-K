@@ -52,7 +52,7 @@ DEFAULT_WRITE_DENYLIST: tuple[str, ...] = (
 
 @dataclass(slots=True)
 class ModelConfig:
-    base_url: str = "http://127.0.0.1:800"
+    base_url: str = "http://127.0.0.1:8080"
     model: str = "qwen4-35b-a3b"
     temperature: float | None = 0.2
     request_timeout: float = 900.0
@@ -102,6 +102,16 @@ class SandboxConfig:
     # caches, longer default timeout).  Default false: the extra profiles
     # stay out of the runtime allowlist until the user asks for them.
     python_profile: bool = False
+    # Directories bound read-only into the sandbox at the same absolute
+    # path *and* prepended to its PATH (the user venv's ``bin/``, a
+    # toolchain's ``bin/``).  Harness-provided via configuration, never
+    # model-controlled; applies to workspace-writable profiles only.
+    # Default empty: the sandbox PATH is the host PATH alone.
+    path_roots: list[Path] = field(default_factory=list)
+    # Same treatment for ``LD_LIBRARY_PATH``: library directories (CUDA
+    # toolkit, oneAPI) that the host exports but the sandbox's
+    # ``--clearenv`` would otherwise drop.  Default empty.
+    ld_roots: list[Path] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -470,6 +480,20 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
             "unless [sandbox].python_profile is true; run_command will be "
             "denied with this default profile",
         )
+    # [sandbox].path_roots / [sandbox].ld_roots: PATH/visibility helpers
+    # for the sandbox shell.  Light validation only (they are bind+env
+    # entries, not file-tool roots): never / or $HOME, and warn when a
+    # root does not exist yet.
+    home_resolved = _resolved(Path.home())
+    for key in ("path_roots", "ld_roots"):
+        for root in getattr(s, key):
+            resolved = _resolved(root)
+            if resolved == Path("/"):
+                err(f"sandbox.{key}", f"root must not be /: {root}")
+            elif resolved == home_resolved:
+                err(f"sandbox.{key}", f"root must not be $HOME: {root}")
+            elif not root.exists():
+                warn(f"sandbox.{key}", f"root does not exist yet: {root}")
     if s.network and s.default_profile == "workspace":
         warn(
             "sandbox.network",

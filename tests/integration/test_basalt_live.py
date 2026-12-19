@@ -3,7 +3,7 @@
 Enabled with ``LOCAL_AGENT_LIVE=1``.  By default this file is skipped so the
 offline test suite never requires a server.
 
-    LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:800 \
+    LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:8080 \
         .venv/bin/python -m pytest tests/integration/test_basalt_live.py
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ import pytest
 from model.schemas import ChatMessage, ModelEventKind
 
 LIVE = os.environ.get("LOCAL_AGENT_LIVE") == "1"
-BASE_URL = os.environ.get("LOCAL_AGENT_BASE_URL", "http://127.0.0.1:800")
+BASE_URL = os.environ.get("LOCAL_AGENT_BASE_URL", "http://127.0.0.1:8080")
 
 pytestmark = pytest.mark.skipif(
     not LIVE, reason="set LOCAL_AGENT_LIVE=1 to run live Basalt tests"

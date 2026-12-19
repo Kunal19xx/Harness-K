@@ -809,6 +809,20 @@ async def _run_turn(
         and getattr(sandbox_config, "bind_write_roots", False)
         else ()
     )
+    # [sandbox].path_roots / [sandbox].ld_roots: directories bound
+    # read-only into the sandbox and prepended to its PATH / LD_LIBRARY_PATH
+    # (user venv bin, CUDA/oneAPI library dirs).  Configuration only —
+    # never model arguments.
+    context.extra["sandbox_path_roots"] = (
+        tuple(getattr(sandbox_config, "path_roots", ()) or ())
+        if sandbox_config is not None
+        else ()
+    )
+    context.extra["sandbox_ld_roots"] = (
+        tuple(getattr(sandbox_config, "ld_roots", ()) or ())
+        if sandbox_config is not None
+        else ()
+    )
     # Review #46: [sandbox].enabled is honored — disabling the sandbox
     # disables the terminal tool (fail closed; never host execution).
     context.extra["sandbox_enabled"] = (

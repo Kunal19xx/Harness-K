@@ -35,7 +35,7 @@ def test_shipped_settings_file_loads():
 
 def test_empty_file_gives_documented_defaults(tmp_path):
     config = load_config(write_toml(tmp_path, ""))
-    assert config.model.base_url == "http://127.0.0.1:800"
+    assert config.model.base_url == "http://127.0.0.1:8080"
     assert config.model.model == "qwen4-35b-a3b"
     assert config.model.temperature == 0.2
     assert config.model.request_timeout == 900.0
@@ -118,6 +118,59 @@ def test_extra_root_lists_defaults(tmp_path):
     assert config.workspace.write_roots == []
     assert config.sandbox.bind_write_roots is False
     assert config.sandbox.python_profile is False
+    assert config.sandbox.path_roots == []
+    assert config.sandbox.ld_roots == []
+
+
+def test_sandbox_path_roots_parsing_and_validation(tmp_path):
+    # [sandbox].path_roots / [sandbox].ld_roots: absolute directories bound
+    # read-only into the sandbox and prepended to PATH / LD_LIBRARY_PATH.
+    # Light validation: never / or $HOME; a missing root warns instead of
+    # failing.
+    good = tmp_path / "venv" / "bin"
+    good.mkdir(parents=True)
+    lib = tmp_path / "cuda" / "lib"
+    lib.mkdir(parents=True)
+    config = load_config(
+        write_toml(
+            tmp_path,
+            f'\n[sandbox]\npath_roots = ["{good}"]\nld_roots = ["{lib}"]\n',
+        )
+    )
+    assert config.sandbox.path_roots == [good]
+    assert config.sandbox.ld_roots == [lib]
+    assert not [
+        i for i in validate_config(config)
+        if i.field in ("sandbox.path_roots", "sandbox.ld_roots")
+    ]
+
+    # Reject / and $HOME outright (for both knobs).
+    for key in ("path_roots", "ld_roots"):
+        for bad_root in ("/", str(Path.home())):
+            config = load_config(
+                write_toml(
+                    tmp_path,
+                    f'\n[sandbox]\n{key} = ["{bad_root}"]\n',
+                )
+            )
+            issues = [
+                i for i in validate_config(config)
+                if i.field == f"sandbox.{key}" and i.severity == "error"
+            ]
+            assert issues, f"expected an error for {key} {bad_root!r}"
+
+    # A missing root is a warning, not an error.
+    config = load_config(
+        write_toml(
+            tmp_path,
+            f'\n[sandbox]\npath_roots = ["{tmp_path / "nope"}"]\n',
+        )
+    )
+    issues = [
+        i for i in validate_config(config)
+        if i.field == "sandbox.path_roots" and i.severity == "warning"
+    ]
+    assert issues
 
 
 def test_python_profile_toggle(tmp_path):

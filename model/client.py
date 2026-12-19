@@ -31,7 +31,7 @@ from model.schemas import (
 )
 from model.streaming import iter_sse_payloads
 
-DEFAULT_BASE_URL = "http://127.0.0.1:800"
+DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 DEFAULT_REQUEST_TIMEOUT = 900.0
 
 

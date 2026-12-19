@@ -323,6 +323,107 @@ class TestBuildBwrapArgv:
         )
         assert "--ro-bind-try" not in argv
 
+    def test_path_roots_bound_read_only_and_prepended_to_path(self, workspace, tmp_path):
+        # [sandbox].path_roots: visible read-only at the same absolute path
+        # and prepended to the sandbox PATH (the installer wires the user
+        # venv's bin/ through this).
+        venv_bin = tmp_path / "venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        profile = get_sandbox_profile("workspace-network")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin:/bin"},
+            path_roots=[venv_bin],
+        )
+        i = argv.index("--ro-bind-try")
+        assert argv[i + 1] == str(venv_bin)
+        assert argv[i + 2] == str(venv_bin)
+        # The allowlisted host PATH is set first, then overridden by the
+        # prepended value (last --setenv wins).
+        path_values = [
+            argv[k + 2]
+            for k in range(len(argv) - 2)
+            if argv[k] == "--setenv" and argv[k + 1] == "PATH"
+        ]
+        assert path_values[-1] == f"{venv_bin}:/usr/bin:/bin"
+
+    def test_path_roots_relative_rejected(self, workspace):
+        profile = get_sandbox_profile("workspace")
+        with pytest.raises(SandboxPathError):
+            build_bwrap_argv(
+                profile,
+                workspace,
+                workspace,
+                ["/usr/bin/true"],
+                {"PATH": "/usr/bin"},
+                path_roots=[Path("relative/bin")],
+            )
+
+    def test_path_roots_ignored_for_non_workspace_profiles(self, workspace, tmp_path):
+        extra = tmp_path / "extra"
+        extra.mkdir()
+        profile = get_sandbox_profile("browser")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin"},
+            path_roots=[extra],
+        )
+        assert str(extra) not in argv
+        # The allowlisted host PATH passes through unchanged (no prepend).
+        path_values = [
+            argv[k + 2]
+            for k in range(len(argv) - 2)
+            if argv[k] == "--setenv" and argv[k + 1] == "PATH"
+        ]
+        assert path_values == ["/usr/bin"]
+
+    def test_ld_roots_bound_and_set_ld_library_path(self, workspace, tmp_path):
+        # [sandbox].ld_roots: CUDA/oneAPI library directories are bound
+        # read-only and set as the sandbox LD_LIBRARY_PATH.  The host
+        # value is not allowlisted and must not pass through.
+        cuda_lib = tmp_path / "opt" / "cuda" / "targets" / "x86_64-linux" / "lib"
+        cuda_lib.mkdir(parents=True)
+        profile = get_sandbox_profile("workspace-gpu")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"LD_LIBRARY_PATH": "/host/should/not/pass/through"},
+            ld_roots=[cuda_lib],
+        )
+        assert "--ro-bind-try" in argv
+        i = argv.index("--ro-bind-try")
+        assert argv[i + 1] == str(cuda_lib)
+        ld_values = [
+            argv[k + 2]
+            for k in range(len(argv) - 2)
+            if argv[k] == "--setenv" and argv[k + 1] == "LD_LIBRARY_PATH"
+        ]
+        # Roots only — the host value is dropped.
+        assert ld_values == [str(cuda_lib)]
+
+    def test_ld_roots_without_host_value(self, workspace, tmp_path):
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {},
+            ld_roots=[lib],
+        )
+        ld_values = [
+            argv[k + 2]
+            for k in range(len(argv) - 2)
+            if argv[k] == "--setenv" and argv[k + 1] == "LD_LIBRARY_PATH"
+        ]
+        assert ld_values == [str(lib)]
+
     def test_fixed_env_applied_after_allowlist(self, workspace):
         profile = get_sandbox_profile("workspace-python")
         assert profile.fixed_env  # the python family declares fixed env
@@ -355,21 +456,32 @@ class TestBuildBwrapArgv:
         assert "--bind" in argv  # workspace bind
         # No nvidia device binds without the gpu profile.
         assert not any(t.startswith("/dev/nvidia") for t in argv)
+        # No sysfs bind without the gpu profile.
+        assert "--ro-bind" not in argv or "/sys" not in argv
         gpu = get_sandbox_profile("workspace-gpu")
         argv_gpu = build_bwrap_argv(
             gpu, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
         )
-        # Existing host device nodes are bound read-write at the same path.
+        # Existing host device nodes are bound read-write at the same path
+        # with --dev-bind (a plain --bind would mark the mount nodev, and
+        # opening a device node on a nodev mount fails with EACCES).
         for dev in sorted(Path("/dev").glob("nvidia*")):
-            i = argv_gpu.index("--bind")
-            # find the bind pair for this device
             found = any(
-                argv_gpu[j] == "--bind" and argv_gpu[j + 1] == str(dev)
+                argv_gpu[j] == "--dev-bind" and argv_gpu[j + 1] == str(dev)
                 for j in range(len(argv_gpu) - 1)
             )
-            assert found, f"{dev} not bound"
+            assert found, f"{dev} not bound with --dev-bind"
         if Path("/dev/dri").exists():
             assert "/dev/dri" in argv_gpu
+        # sysfs is bound read-only for the gpu profile (the driver needs
+        # /sys/bus/pci to enumerate GPUs; without it CUDA fails with
+        # Error 304 even with the device nodes present).
+        if Path("/sys").exists():
+            found_sys = any(
+                argv_gpu[j] == "--ro-bind" and argv_gpu[j + 1] == "/sys"
+                for j in range(len(argv_gpu) - 1)
+            )
+            assert found_sys, "/sys not bound read-only for the gpu profile"
 
 
 # ---------------------------------------------------------------------------

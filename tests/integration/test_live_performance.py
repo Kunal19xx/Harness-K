@@ -21,7 +21,7 @@ import pytest
 from model.schemas import ChatMessage, ModelEventKind
 
 LIVE = os.environ.get("LOCAL_AGENT_LIVE") == "1"
-BASE_URL = os.environ.get("LOCAL_AGENT_BASE_URL", "http://127.0.0.1:800")
+BASE_URL = os.environ.get("LOCAL_AGENT_BASE_URL", "http://127.0.0.1:8080")
 
 pytestmark = pytest.mark.skipif(
     not LIVE, reason="set LOCAL_AGENT_LIVE=1 to run live performance tests"

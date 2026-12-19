@@ -51,6 +51,13 @@ bind_write_roots = false
 # §7: allow the workspace-python / workspace-gpu sandbox profiles (no
 # RLIMIT_AS, higher process/fd caps, sandbox-local caches, 120s default).
 python_profile = false
+# Directories bound read-only into the sandbox at the same absolute path
+# AND prepended to its PATH (e.g. the user venv's bin/, a toolchain's
+# bin/).  Harness configuration only — never model-controlled.
+path_roots = []
+# Same for LD_LIBRARY_PATH: library directories (CUDA toolkit, oneAPI)
+# that the host exports but the sandbox environment would otherwise drop.
+ld_roots = []
 
 [permissions]
 approval_mode = "ask"

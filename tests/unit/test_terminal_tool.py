@@ -319,15 +319,54 @@ class TestProfileTimeoutAndRoots:
         assert argv[j + 1] == str(rw) and argv[j + 2] == str(rw)
 
     @pytest.mark.anyio
+    async def test_path_roots_from_context_extra_reach_argv(self, workspace, tmp_path, monkeypatch):
+        calls = self._install_fake(monkeypatch)
+        venv_bin = tmp_path / "venv" / "bin"
+        cuda_lib = tmp_path / "cuda" / "lib"
+        venv_bin.mkdir(parents=True)
+        cuda_lib.mkdir(parents=True)
+        ctx = _ctx(
+            workspace,
+            sandbox_check=_UP_CHECK,
+            sandbox_path_roots=(venv_bin,),
+            sandbox_ld_roots=(cuda_lib,),
+        )
+        await RunCommandTool().execute(
+            {"command": "true", "_call_id": "c1"}, ctx
+        )
+        argv = calls[0]["argv"]
+        # Both roots are bound read-only at the same absolute path...
+        ro_pairs = {
+            (argv[k + 1], argv[k + 2])
+            for k in range(len(argv) - 2)
+            if argv[k] == "--ro-bind-try"
+        }
+        assert (str(venv_bin), str(venv_bin)) in ro_pairs
+        assert (str(cuda_lib), str(cuda_lib)) in ro_pairs
+        # ...and prepended to the corresponding environment variables.
+        assert any(
+            argv[k] == "--setenv"
+            and argv[k + 1] == "PATH"
+            and argv[k + 2].startswith(f"{venv_bin}:")
+            for k in range(len(argv) - 2)
+        )
+        assert any(
+            argv[k] == "--setenv"
+            and argv[k + 1] == "LD_LIBRARY_PATH"
+            and argv[k + 2] == str(cuda_lib)
+            for k in range(len(argv) - 2)
+        )
+
+    @pytest.mark.anyio
     async def test_roots_cannot_be_injected_via_arguments(self, workspace, tmp_path, monkeypatch):
-        # Model arguments have no ro/rw-root fields; anything smuggled in
+        # Model arguments have no ro/rw/path-root fields; anything smuggled in
         # via a made-up argument key must not reach the argv.
         calls = self._install_fake(monkeypatch)
         sneaky = tmp_path / "sneaky"
         sneaky.mkdir()
         ctx = _ctx(workspace, sandbox_check=_UP_CHECK)
         await RunCommandTool().execute(
-            {"command": "true", "ro_roots": [str(sneaky)], "_call_id": "c1"},
+            {"command": "true", "ro_roots": [str(sneaky)], "path_roots": [str(sneaky)], "ld_roots": [str(sneaky)], "_call_id": "c1"},
             ctx,
         )
         argv = calls[0]["argv"]

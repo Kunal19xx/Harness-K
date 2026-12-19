@@ -179,3 +179,98 @@ class TestResourceLimits:
         assert proc.cancelled
         # Bounded: SIGTERM grace + SIGKILL escalation, not the full 60s.
         assert proc.elapsed_seconds < 15
+
+# ---------------------------------------------------------------------------
+# path_roots: harness-provided bind+PATH roots (the installer's guarantee
+# that sandboxed commands can reach the user venv / toolchain bins)
+# ---------------------------------------------------------------------------
+
+
+class TestPathRoots:
+    async def test_path_root_tool_runs_via_sandbox_path(self, workspace, tmp_path, bwrap_ready):
+        # A [sandbox].path_roots directory is bound read-only at the same
+        # absolute path and prepended to the sandbox PATH, so a tool placed
+        # there (e.g. the user venv's bin/) is executable by bare name.
+        venv = tmp_path / "fakevenv"
+        bin_dir = venv / "bin"
+        bin_dir.mkdir(parents=True)
+        tool = bin_dir / "fake-python"
+        tool.write_text("#!/usr/bin/env bash\necho venv-tool-ok\n")
+        tool.chmod(0o755)
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/bash", "-c", "fake-python"],
+            os.environ,
+            path_roots=[bin_dir],
+        )
+        proc = await supervise_process(
+            argv,
+            timeout_seconds=15,
+            output_limit_bytes=100_000,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        assert proc.ok, proc.stderr
+        assert "venv-tool-ok" in proc.stdout
+
+    async def test_path_root_bind_is_read_only(self, workspace, tmp_path, bwrap_ready):
+        # The bound tree stays read-only: a write from inside the sandbox
+        # fails and the host file is never modified.
+        venv = tmp_path / "fakevenv"
+        bin_dir = venv / "bin"
+        bin_dir.mkdir(parents=True)
+        canary = bin_dir / "canary.txt"
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            [
+                "/usr/bin/bash",
+                "-c",
+                f"echo pwned > {canary} 2>/dev/null && echo WROTE || echo BLOCKED",
+            ],
+            os.environ,
+            path_roots=[bin_dir],
+        )
+        proc = await supervise_process(
+            argv,
+            timeout_seconds=15,
+            output_limit_bytes=100_000,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        assert "BLOCKED" in proc.stdout
+        assert not canary.exists(), "sandbox wrote to a read-only path root!"
+
+    async def test_ld_root_visible_and_on_ld_library_path(self, workspace, tmp_path, bwrap_ready):
+        # A [sandbox].ld_roots directory is bound read-only and its path
+        # lands in the sandbox LD_LIBRARY_PATH (the host value is cleared).
+        cuda_lib = tmp_path / "fakelibs" / "lib"
+        cuda_lib.mkdir(parents=True)
+        (cuda_lib / "libfake.so").write_text("not-a-real-library")
+        profile = get_sandbox_profile("workspace-network")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            [
+                "/usr/bin/bash",
+                "-c",
+                'echo "$LD_LIBRARY_PATH"; ls "$LD_LIBRARY_PATH" 2>/dev/null | head -1',
+            ],
+            os.environ,
+            ld_roots=[cuda_lib],
+        )
+        proc = await supervise_process(
+            argv,
+            timeout_seconds=15,
+            output_limit_bytes=100_000,
+            env={"PATH": "/usr/bin:/bin", "LD_LIBRARY_PATH": "/host/should/not/pass/through"},
+        )
+        assert proc.ok, proc.stderr
+        first_line = proc.stdout.splitlines()[0]
+        assert first_line.startswith(str(cuda_lib))
+        assert "/host/should/not/pass/through" not in proc.stdout
+        assert "libfake.so" in proc.stdout
