@@ -1,17 +1,19 @@
 # Handover — local-agent harness
 
-Snapshot after the **acceptance pass**, the post-acceptance **docs + review
-artifacts** (`830587e`), and the **code-review backlog** (`CODE_REVIEW.md`;
-all suggested-order steps plus every no-design-discussion fix landed through
-`33fa6fd`).  All §16 phases are built; read this first if you are picking the
-work up cold.
+Snapshot after the **code-review backlog** (`CODE_REVIEW_local-agent.md`;
+suggested-order steps 1–7 + every no-design-discussion fix, plus the
+untrusted-content design items #23/#24), the **post-backlog batches**
+(port correction `8b8a58f`, sandbox + installer `6315069`, defaults
+`3cfe719`), and the **`/tools` mode-awareness fix** (`69c4ecb`) +
+all-in-one regen (`e3ef51b`).  All §16 phases are built; read this first
+if you are picking the work up cold.
 
 - **Spec:** `local_agent_harness_spec.md` (repo root). This is the source
   of truth; section numbers below (`§n`) refer to it.
 - **Repo:** `https://github.com/Kunal19xx/Harness-K.git`, branch `master`.
-- **Last commit:** `33fa6fd` — "Review fixes: test gaps (anyio pin, fuzz,
-  /load+/sessions, turn bounds)" (see §6i).
-- **Test status:** offline `664 passed, 10 skipped`; against a running
+- **Latest code commits:** `69c4ecb` (/tools fix) + `e3ef51b` (all-in-one
+  regen); this doc update lands right after them.
+- **Test status:** offline `813 passed, 10 skipped`; against a running
   Basalt server `8 passed, 2 skipped` (the 2 skips need outbound DNS,
   which this sandbox lacks; see "Running tests" below).
 
@@ -48,7 +50,8 @@ Everything lives directly at the repo root (no `local-agent/` subdir).
 main.py                  # TUI entry point
 errors.py                # shared typed-error hierarchy (§13)
 pyproject.toml           # pytest config (pythonpath=["."]), deps
-README.md                # build-step checklist + documented deviations
+README.md                # user-facing setup + configuration guide
+local_agent_all_in_one.py  # generated single-file review copy (§6h.2)
 
 config/
   settings.toml          # [model][app][agent][workspace][sandbox][permissions][skills][tools]
@@ -94,8 +97,9 @@ sandbox/
   profiles.py            # SandboxProfile, get_sandbox_profile (§6.8/§9)
   bubblewrap.py          # build_bwrap_argv, validate_sandbox_environment,
                          # validate_workspace_path, supervise_process (§6.8)
+scripts/                 # HK launcher; install.sh (Harness-K installer)
 skills/                  # manifest.py / discovery.py / loader.py (§6.11)
-  code-review/             # example skill (SKILL.toml + instructions.md)
+  bash-usage/, code-review/, python-venv/   # starter skills
 memory/                  # manager.py (MemoryStore, MemoryNote) + retrieval.py (§6.14, step 7)
 workspaces/              # default workspace root placeholder (.gitkeep)
 tests/
@@ -247,10 +251,9 @@ These are deliberate; see the "Documented deviations" section of
 - **No editable install.** pytest uses `pythonpath=["."]` from
   `pyproject.toml`. Run tests from the repo root.
 - **Basalt (the model server)** is an OpenAI-compatible streaming
-  backend. Config default is `http://127.0.0.1:800`, but **the running
-  instance is currently on `:8080`** (`:800` is down). Override with
-  `LOCAL_AGENT_BASE_URL=http://127.0.0.1:8080` (legacy `BCHAT_URL` also
-  works). Model id `qwen4-35b-a3b`, n_ctx 131072.
+  backend. Default `base_url` is `http://127.0.0.1:8080` (moved from
+  `:800` in `8b8a58f`); override with `LOCAL_AGENT_BASE_URL` (legacy
+  `BCHAT_URL` also works). Model id `qwen4-35b-a3b`, n_ctx 262144.
 - **Bubblewrap (`bwrap`) works, with an Arch-specific quirk.** On this
   CachyOS/Arch box you must bind **both** `/usr` and `/lib64` read-only.
   Verified working command:
@@ -739,7 +742,7 @@ concatenation** — every project `.py` file appended verbatim under a
 `# FILE: <path>` banner, in a plain path-walk order (root files and each
 package folder alphabetically).  What a reviewer should know:
 
-- **Read-only; not runnable by design.**  77 files / ~16,700 lines.
+- **Read-only; not runnable by design.**  82 files / ~23,600 lines.
   Internal `from <package> import ...` lines and repeated
   `from __future__ import annotations` statements are concatenation
   artifacts.  Nothing imports it and pytest does not collect it.
@@ -752,17 +755,24 @@ package folder alphabetically).  What a reviewer should know:
   throwaway generator was deliberately not committed.  If the file goes
   stale, regenerate it from the tree rather than hand-editing it.
 
-## 6i. Code-review backlog — progress (`8c4095c` … `33fa6fd`)
+## 6i. Code-review backlog — progress (`8c4095c` … `995c1e9`)
 
-The user-submitted review is captured verbatim in **`CODE_REVIEW.md`** (commit
-`be1f73c`), which is now the **backlog source of truth**: a status header
-(done / rejected / remaining) + an "Arguments & decisions" section, followed by
-the verbatim review.  Read that file rather than re-deriving the list.  Note
-the **Optimizations** list restarts numbering at `#1`, so "Optimization #8"
+The user-submitted review is captured verbatim in **`CODE_REVIEW_local-agent.md`**
+(full findings + implementation guide).  It replaced the earlier `CODE_REVIEW.md`
+status tracker in `8b8a58f`; that tracker's "Arguments & decisions" section
+survives only in git history (`git show c4a7379:CODE_REVIEW.md`).  Note the
+**Optimizations** list restarts numbering at `#1`, so "Optimization #8"
 (the `rg` argument bug) ≠ "Bug #8" (`finish_reason == "length"`).
 
 Commits landing review work (newest first):
 
+- `995c1e9` — #22 follow-up: redaction must not corrupt source code in tool
+  output.
+- `393986f` — #24: skill content delimited; notes moved out of the `system`
+  role into a labelled user-role message.
+- `513da59` — approval-fingerprint hardening: TOCTOU re-check + fail-closed
+  on unbound state.
+- `51e00b3` — #23: tool output delimited; §14 redaction; `truncated` flag.
 - `33fa6fd` — test gaps: `anyio_backend` pinned to asyncio, seeded fuzz for
   `_parse_patch` + `validate_tool_arguments`, UI `/load`+`/sessions` with tool
   messages, cross-turn structural bounds test.
@@ -819,34 +829,46 @@ review work through `33fa6fd`: **664 passed, 10 skipped**.
 
 - **#4** — `_finish_agent_turn` rollback is correct (`pre_count` captured after
   the user message is appended; rollback deletes only post-prompt messages).
-- **#6** — `DEFAULT_BASE_URL = "http://127.0.0.1:800"` is not a typo for
-  `8080` (matches `test_basalt_live.py` + `README.md`; only `bchat.py` uses
-  `8080`).
+- **#6** — the `:800` default was originally judged "not a typo", but it
+  moved to `:8080` in `8b8a58f` anyway (matching the running server).
 
 ### 6i.3 Still open / next
 
-All suggested-order steps (1–7) and every item fixable without a design
-discussion are **done**.  Remaining work needs a focused design decision
-first (tiers recorded in `CODE_REVIEW.md` → "Arguments & decisions"):
+All suggested-order steps (1–7), every no-design-discussion fix, and the
+two untrusted-content design items (#23 `51e00b3`, #24 `393986f`) are
+**done**.  Remaining work needs a focused design decision first:
 
 - **Ripple-effect:** #18 remainder (bwrap `--new-session`, `--cap-drop ALL`,
   `--unshare-cgroup`, seccomp; silent `prlimit` skip, `rlimit_fsize is None`).
-- **Untrusted-content design:** #23 (delimiter-wrap tool output), #24 (move
-  notes/skills out of the `system` role into labelled untrusted context).
 - **Architectural security:** #13 (SSRF DNS-rebinding → custom `httpx`
   transport pinning IP + SNI), #15 (run Chromium under bwrap — the `"browser"`
   profile is dead code), #19 (`workspace-network` egress control).
-- **Deferred by decision** (rationale in `CODE_REVIEW.md`): #28 session-scoped
-  approval grants (per-action-only is deliberate), #29 approval countdown,
-  #32 token-estimate calibration, #33 `ctx_total` from the model's real
-  context length, #34 model-connect retry/backoff, #37 parallel tool exec
-  (parallel-safe low-risk only, by design), #39 streaming tool-call args,
-  #49 non-text tool content.
+- **Deferred by decision:** #28 session-scoped approval grants
+  (per-action-only is deliberate), #29 approval countdown, #32 token-estimate
+  calibration, #33 `ctx_total` from the model's real context length, #34
+  model-connect retry/backoff, #37 parallel tool exec (parallel-safe
+  low-risk only, by design), #39 streaming tool-call args, #49 non-text tool
+  content.
 - **Optimizations #1–#7, #9:** not worth it without profiling evidence; the
   RAM-first design already bounds the hot paths.
-- **`local_agent_all_in_one.py` is stale** relative to `8c4095c`…`33fa6fd`;
-  regenerate from the tree (raw concatenation, generator kept out of repo)
-  rather than hand-editing — see §6h.2.
+
+## 6j. Post-backlog work (`87f03e4` … `3cfe719`)
+
+- `87f03e4` — README rewritten as a full setup + configuration guide.
+- `8b8a58f` — port correction: `model.base_url` default `:800` → `:8080`
+  (dataclass + `settings.toml` + tests); the `CODE_REVIEW.md` status tracker
+  was replaced by `CODE_REVIEW_local-agent.md` (full review + implementation
+  guide); added the `HK` launcher and the `bash-usage` starter skill; the
+  all-in-one was regenerated in the same commit.
+- `6315069` — sandbox: `[sandbox].path_roots` / `ld_roots` config keys, GPU
+  sysfs fix, `scripts/install.sh` (Harness-K installer: user-level config +
+  `~/.local/bin/harness-k` launcher).
+- `3cfe719` — defaults refresh: `model.temperature` 0.2 → 0.8;
+  `app.max_context_tokens` 100,000 → 262,144 (matches the server's 256K
+  `n_ctx`; supersedes the review's P-03 "24–32k" advice — KV-cache tuning is
+  left to the server); README port references fixed.
+- `69c4ecb` + `e3ef51b` — `/tools` mode-awareness fix (§8) and the
+  all-in-one regen that followed.
 
 ## 7. Conventions to keep
 
