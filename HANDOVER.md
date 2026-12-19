@@ -737,22 +737,22 @@ checklist and deviations sections are unchanged.
 
 ### 6h.2 All-in-one review copy (`local_agent_all_in_one.py`)
 
-A single-file copy of the source for review, produced by **simple raw
-concatenation** — every project `.py` file appended verbatim under a
-`# FILE: <path>` banner, in a plain path-walk order (root files and each
-package folder alphabetically).  What a reviewer should know:
+A single-file copy of the repo for review, produced by **simple raw
+concatenation** — every file (code, docs, config, tests, scripts) appended
+verbatim under a `# FILE: <path>` banner, in a plain path-walk order
+(directories and files interleaved alphabetically).  The scope was widened
+from ".py only" to **all files** so a large-LLM reviewer gets the full
+context.  What a reviewer should know:
 
-- **Read-only; not runnable by design.**  82 files / ~23,600 lines.
-  Internal `from <package> import ...` lines and repeated
-  `from __future__ import annotations` statements are concatenation
-  artifacts.  Nothing imports it and pytest does not collect it.
-- **The modular package tree is canonical.**  Edit the modules, never this
-  file.  It includes the tests (at the end) and the legacy `bchat.py`
-  (dead code) for completeness; the generated header explains the folder
-  structure and how the pieces fit.
-- **Regeneration is trivial** (concatenate `sorted(rglob("*.py"))` with
-  banners, skipping `.venv`/`__pycache__`/the output itself); the
-  throwaway generator was deliberately not committed.  If the file goes
+- **Read-only; not runnable by design** — not even valid Python.
+  102 files / ~27,300 lines.  Nothing imports it and pytest does not
+  collect it.
+- **The modular package tree is canonical.**  Edit the real files, never
+  this one.  It includes the tests and the legacy `bchat.py` (dead code)
+  for completeness.
+- **Regeneration is trivial** (concatenate a sorted path walk with banners,
+  skipping `.git`/`.venv`/`__pycache__`/`.pytest_cache`/the output itself);
+  the throwaway generator was deliberately not committed.  If the file goes
   stale, regenerate it from the tree rather than hand-editing it.
 
 ## 6i. Code-review backlog — progress (`8c4095c` … `995c1e9`)
@@ -875,6 +875,8 @@ two untrusted-content design items (#23 `51e00b3`, #24 `393986f`) are
   and detects `$HOME/.venv`); the README launcher section now documents
   `install.sh`; `main.py` argparse prog/version renamed `HK` →
   `harness-k`.
+- All-in-one scope widened to **every file** in the repo (not just `.py`):
+  102 files / ~27,300 lines, for a large-LLM reviewer (§6h.2).
 
 ## 7. Conventions to keep
 
