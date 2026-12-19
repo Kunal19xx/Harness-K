@@ -97,7 +97,7 @@ sandbox/
   profiles.py            # SandboxProfile, get_sandbox_profile (§6.8/§9)
   bubblewrap.py          # build_bwrap_argv, validate_sandbox_environment,
                          # validate_workspace_path, supervise_process (§6.8)
-scripts/                 # HK launcher; install.sh (Harness-K installer)
+scripts/                 # install.sh (Harness-K installer → harness-k launcher)
 skills/                  # manifest.py / discovery.py / loader.py (§6.11)
   bash-usage/, code-review/, python-venv/   # starter skills
 memory/                  # manager.py (MemoryStore, MemoryNote) + retrieval.py (§6.14, step 7)
@@ -869,6 +869,12 @@ two untrusted-content design items (#23 `51e00b3`, #24 `393986f`) are
   left to the server); README port references fixed.
 - `69c4ecb` + `e3ef51b` — `/tools` mode-awareness fix (§8) and the
   all-in-one regen that followed.
+- Cleanup (post-`1462157`): removed `scripts/HK` — superseded by the
+  `harness-k` launcher that `scripts/install.sh` generates (HK hardcoded
+  this machine's root; the generated launcher also passes the user config
+  and detects `$HOME/.venv`); the README launcher section now documents
+  `install.sh`; `main.py` argparse prog/version renamed `HK` →
+  `harness-k`.
 
 ## 7. Conventions to keep
 

@@ -8,8 +8,9 @@ Environment overrides: LOCAL_AGENT_BASE_URL (legacy BCHAT_URL),
 LOCAL_AGENT_WORKSPACE (workspace root), LOCAL_AGENT_DATA_DIR.
 
 L-07: ``--workspace`` is the flag form of LOCAL_AGENT_WORKSPACE (the flag
-wins); ``--help`` and ``--version`` come from argparse.  The HK launcher
-(§5) passes remaining arguments through to this entry point.
+wins); ``--help`` and ``--version`` come from argparse.  The ``harness-k``
+launcher (``scripts/install.sh``) passes remaining arguments through to
+this entry point.
 """
 from __future__ import annotations
 
@@ -45,7 +46,7 @@ def _version_string() -> str:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="HK",
+        prog="harness-k",
         description=(
             "local-agent TUI: chat and agent mode over an "
             "OpenAI-compatible server."
@@ -69,7 +70,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--version", action="version", version=f"HK {_version_string()}"
+        "--version", action="version", version=f"harness-k {_version_string()}"
     )
     return parser
 

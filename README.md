@@ -456,28 +456,32 @@ suite stays green without sandbox support, but sandbox regressions would
 go unnoticed. Install `bubblewrap` on CI runners and allow unprivileged
 user namespaces for full coverage.
 
-### The HK launcher
+### The `harness-k` launcher
 
-`scripts/HK` is a small bash launcher so the TUI opens from any directory
-(review §5). Install it once:
+`scripts/install.sh` sets up the harness for use from any directory:
 
 ```sh
-mkdir -p ~/.local/bin
-cp scripts/HK ~/.local/bin/HK
-chmod +x ~/.local/bin/HK
-ln -sf HK ~/.local/bin/hk        # optional lowercase alias
+git clone https://github.com/Kunal19xx/Harness-K.git
+cd Harness-K && scripts/install.sh
 ```
 
+It installs:
+
+- `~/.config/harness-k/settings.toml` — user-level configuration
+- `~/.local/bin/harness-k` — launcher; the workspace is the directory you
+  run it from (refuses `$HOME` and `/`)
+- `~/.local/share/harness-k/` — data dir (sessions, skills)
+
 Make sure `~/.local/bin` is on your PATH (for fish:
-`fish_add_path $HOME/.local/bin`). Then, from any directory:
+`fish_add_path $HOME/.local/bin`), then run `harness-k` from any project
+directory; remaining arguments pass through to `main.py`.
 
-- `HK` — open the TUI with the default workspace.
-- `HK --here` — use the current directory as the workspace (refuses `$HOME`
-  and `/`).
-- Remaining arguments pass through to `main.py` (e.g. a settings path).
-
-The launcher hardcodes the project root; edit `ROOT=` in `scripts/HK` if you
-move the checkout. If the TUI crashes and leaves the terminal in raw mode,
+The installer deliberately does **not** create a venv, run sudo/pacman, or
+modify the system Python: it reuses `$HOME/.venv` when usable, else system
+`python3`, and tells you what is missing otherwise (`bubblewrap` is
+required — `run_command` fails closed without it). Install-time knobs:
+`HARNESS_K_BASE_URL` (default `http://127.0.0.1:8080`) and
+`HARNESS_K_MODEL`. If the TUI crashes and leaves the terminal in raw mode,
 type `reset`.
 
 Async tests use the installed `anyio` pytest plugin. A regular
