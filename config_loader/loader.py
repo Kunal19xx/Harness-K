@@ -54,7 +54,7 @@ DEFAULT_WRITE_DENYLIST: tuple[str, ...] = (
 class ModelConfig:
     base_url: str = "http://127.0.0.1:8080"
     model: str = "qwen4-35b-a3b"
-    temperature: float | None = 0.2
+    temperature: float | None = 0.8
     request_timeout: float = 900.0
 
 
@@ -62,7 +62,8 @@ class ModelConfig:
 class AppSection:
     data_dir: Path = field(default_factory=lambda: _expand("~/.local/share/local-agent"))
     default_mode: str = "chat"
-    max_context_tokens: int = 100_000
+    # 256K (2^18) history budget.
+    max_context_tokens: int = 262_144
 
 
 @dataclass(slots=True)

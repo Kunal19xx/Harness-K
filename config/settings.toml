@@ -8,15 +8,14 @@
 [model]
 base_url = "http://127.0.0.1:8080"
 model = "qwen4-35b-a3b"
-temperature = 0.2
+temperature = 0.8
 request_timeout = 900
 
 [app]
 data_dir = "~/.local/share/local-agent"
 default_mode = "chat"
-# P-03: a smaller working budget keeps local-model KV-cache hits cheap;
-# the dataclass default stays 100000 for headless callers.
-max_context_tokens = 32768
+# 256K (2^18) history budget; the dataclass default matches.
+max_context_tokens = 262144
 
 [agent]
 max_steps = 20

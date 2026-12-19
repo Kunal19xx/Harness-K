@@ -60,7 +60,7 @@ public web via the gated `http`/`browser` tools.
 | Component | Needed for | Notes |
 |---|---|---|
 | **Python 3.14+** | everything | `requires-python = ">=3.14"` |
-| **Model server** | chat & agent | Any OpenAI-compatible **streaming** server. Default `http://127.0.0.1:800`. |
+| **Model server** | chat & agent | Any OpenAI-compatible **streaming** server. Default `http://127.0.0.1:8080`. |
 | **`bwrap`** (bubblewrap) | `run_command` | Without it the terminal tool fails closed (`sandbox_unavailable`). |
 | **Playwright + Chromium** | `browser` tools | Optional; both groups are off by default. |
 
@@ -107,11 +107,11 @@ it serves.
 
 ```toml
 [model]
-base_url = "http://127.0.0.1:800"     # your server
+base_url = "http://127.0.0.1:8080"     # your server
 model   = "qwen4-35b-a3b"             # the model id it serves
 ```
 
-The bundled default assumes a **Basalt** server on `127.0.0.1:800`. Override
+The bundled default assumes a **Basalt** server on `127.0.0.1:8080`. Override
 the endpoint without editing the file with `LOCAL_AGENT_BASE_URL` (see
 [Environment overrides](#environment-overrides)). You can also switch models
 at runtime with `/model <name>`.
@@ -136,16 +136,16 @@ at runtime with `/model <name>`.
 ```toml
 # ── Model ──────────────────────────────────────────────────────────────
 [model]
-base_url = "http://127.0.0.1:800"   # OpenAI-compatible streaming endpoint
+base_url = "http://127.0.0.1:8080"   # OpenAI-compatible streaming endpoint
 model = "qwen4-35b-a3b"             # model id served by the endpoint
-temperature = 0.2                   # 0.0–2.0, or null for the server default
+temperature = 0.8                   # 0.0–2.0, or null for the server default
 request_timeout = 900               # seconds; must be > 0
 
 # ── Application ────────────────────────────────────────────────────────
 [app]
 data_dir = "~/.local/share/local-agent"  # sessions DB, audit log, skills
 default_mode = "chat"                    # "chat" | "agent"
-max_context_tokens = 100000              # history budget; > 0
+max_context_tokens = 262144              # history budget; > 0
 
 # ── Agent loop limits ──────────────────────────────────────────────────
 [agent]
@@ -208,9 +208,9 @@ memory = true        # retrieve user notes into context
 
 | Key | Default | Meaning |
 |---|---|---|
-| `base_url` | `http://127.0.0.1:800` | OpenAI-compatible streaming endpoint (http/https). |
+| `base_url` | `http://127.0.0.1:8080` | OpenAI-compatible streaming endpoint (http/https). |
 | `model` | `qwen4-35b-a3b` | Model id sent with each request. |
-| `temperature` | `0.2` | Sampling temperature, `0.0`–`2.0`, or `null` for server default. |
+| `temperature` | `0.8` | Sampling temperature, `0.0`–`2.0`, or `null` for server default. |
 | `request_timeout` | `900` | Per-request timeout in seconds. |
 
 **`[app]`**
@@ -219,7 +219,7 @@ memory = true        # retrieve user notes into context
 |---|---|---|
 | `data_dir` | `~/.local/share/local-agent` | Where the SQLite DB, audit log and skills live. |
 | `default_mode` | `chat` | Startup mode: `chat` or `agent`. |
-| `max_context_tokens` | `100000` | History token budget for compaction. |
+| `max_context_tokens` | `262144` | History token budget for compaction. |
 
 **`[agent]`** — loop bounds. All must be positive unless noted. See the
 annotated file above for each key; `approval_mode` is owned by `[permissions]`
@@ -486,7 +486,7 @@ Async tests use the installed `anyio` pytest plugin. A regular
 Live-server tests are opt-in and skipped by default:
 
 ```sh
-LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:800 \
+LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:8080 \
     .venv/bin/python -m pytest tests/integration/test_basalt_live.py
 ```
 

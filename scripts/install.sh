@@ -172,7 +172,7 @@ cat > "$CONFIG" <<EOF
 [model]
 base_url = $(toml_str "$MODEL_URL")
 model = $(toml_str "$MODEL")
-temperature = 0.2
+temperature = 0.8
 request_timeout = 900
 
 [app]

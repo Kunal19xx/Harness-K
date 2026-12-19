@@ -37,10 +37,10 @@ def test_empty_file_gives_documented_defaults(tmp_path):
     config = load_config(write_toml(tmp_path, ""))
     assert config.model.base_url == "http://127.0.0.1:8080"
     assert config.model.model == "qwen4-35b-a3b"
-    assert config.model.temperature == 0.2
+    assert config.model.temperature == 0.8
     assert config.model.request_timeout == 900.0
     assert config.app.default_mode == "chat"
-    assert config.app.max_context_tokens == 100_000
+    assert config.app.max_context_tokens == 262_144
     # Spec §8 loop-limit defaults:
     assert config.agent.max_steps == 20
     assert config.agent.max_tool_calls == 30
