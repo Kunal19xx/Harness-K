@@ -863,3 +863,28 @@ first (tiers recorded in `CODE_REVIEW.md` → "Arguments & decisions"):
 - Preserve existing `bchat.py`-baseline behaviors when touching the UI.
 - Commit style: `git -c user.name="kunal" -c user.email="kunal@local"
   commit -m "Step N: ..."`.
+
+## 8. `/tools` mode-awareness fix
+
+`/tools` used to print `Enabled tools: …` from the `[tools]` config gates
+regardless of mode — so a chat-mode user (the default) saw a listing that
+looked like live capability while chat mode actually sends **no tools at
+all** to the model (`_run_generation` calls `stream_chat_completion`
+without `tools=`).
+
+Fix (`ui/chat.py`):
+
+- `_configured_tool_names()` — pure config-gate listing (mode-independent).
+- `_enabled_tool_names()` — thin wrapper: returns `[]` unless
+  `self.mode == "agent"`.
+- The `/tools` branch is mode-aware: agent mode keeps
+  `Enabled tools: …`; chat mode says
+  `Chat mode: no tools are enabled (tools only run in agent mode).
+  Configured for agent mode: …` (or `…; none configured either)`).
+
+Invariant: **`/tools` never enables tools and never mutates config or mode
+in any mode**; in chat mode it never reports them as enabled.  Tests:
+`test_tools_command_in_chat_mode_reports_no_enabled_tools`,
+`test_chat_mode_request_carries_no_tools` (wire-level: no `tools` kwarg on
+the chat-mode request), plus the extended network-gate test — all in
+`tests/integration/test_ui_smoke.py`.

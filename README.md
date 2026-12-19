@@ -322,7 +322,7 @@ once at startup; `/sandbox` reports the result. There is no host fallback: if
 | `/export` | export the transcript to Markdown |
 | `/model <name>` | switch model |
 | `/chat`, `/agent` | switch mode |
-| `/tools` | list enabled tools (reflects `[tools]` gates) |
+| `/tools` | list tools; tools only run in agent mode (chat mode lists them as agent-configured) |
 | `/skills [name]` | list skills / toggle selection |
 | `/notes [add\|edit\|del\|search]` | user-managed memory notes (bare `/notes` lists) |
 | `/sandbox`, `/workspace`, `/permissions` | show sandbox / workspace / permission state |

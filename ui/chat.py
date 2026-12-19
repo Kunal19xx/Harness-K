@@ -557,8 +557,26 @@ class ChatApp(App):
             self.mode = "chat"
             await self.say("Chat mode on: plain conversation, no tools.")
         elif cmd == "tools":
-            names = self._enabled_tool_names()
-            await self.say("Enabled tools: " + (", ".join(names) if names else "none"))
+            if self.mode == "agent":
+                names = self._enabled_tool_names()
+                await self.say(
+                    "Enabled tools: " + (", ".join(names) if names else "none")
+                )
+            else:
+                # Chat mode never has tools enabled and never enables any;
+                # show the agent-mode configuration only as information.
+                configured = self._configured_tool_names()
+                if configured:
+                    await self.say(
+                        "Chat mode: no tools are enabled (tools only run in "
+                        "agent mode). Configured for agent mode: "
+                        + ", ".join(configured)
+                    )
+                else:
+                    await self.say(
+                        "Chat mode: no tools are enabled (tools only run in "
+                        "agent mode; none configured either)."
+                    )
         elif cmd == "skills":
             await self._skills_command(arg)
         elif cmd == "notes":
@@ -923,7 +941,17 @@ class ChatApp(App):
             state["error"] = ev.error or "server error"
 
     def _enabled_tool_names(self) -> list[str]:
-        """Tool names enabled for agent mode, from the [tools] config.
+        """Tool names enabled for this run.
+
+        Tools only exist in agent mode: chat mode always sends no tools to
+        the model, so nothing is "enabled" there regardless of the config.
+        """
+        if self.mode != "agent":
+            return []
+        return self._configured_tool_names()
+
+    def _configured_tool_names(self) -> list[str]:
+        """Tool names permitted by the [tools] config gates (mode-independent).
 
         The terminal tool is only listed when ``[tools].terminal`` is on and
         the sandbox is available; otherwise it fails closed.  The step-4

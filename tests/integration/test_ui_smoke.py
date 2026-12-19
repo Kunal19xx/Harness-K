@@ -776,8 +776,9 @@ async def test_skills_command_lists_toggles_and_indicates(tmp_path, monkeypatch)
 
 @pytest.mark.anyio
 async def test_tools_command_lists_network_tools_when_enabled(tmp_path, monkeypatch):
-    """/tools reflects the [tools] gate: http/browser names appear only
-    when their toggles are on (step 6)."""
+    """/tools reflects the [tools] gate as agent-mode configuration: the
+    http/browser names appear in the chat-mode listing only when their
+    toggles are on (step 6); chat mode never reports them as enabled."""
     monkeypatch.setattr(chat_module, "stream_chat_completion", fake_events())
 
     async def fake_list_models(*, timeout=3.0):
@@ -786,7 +787,7 @@ async def test_tools_command_lists_network_tools_when_enabled(tmp_path, monkeypa
     monkeypatch.setattr(chat_module, "list_models", fake_list_models)
 
     host = make_host(tmp_path)
-    # Off by default: network tools are not listed.
+    # Off by default: network tools are not configured.
     app = ChatApp(host)
     async with app.run_test() as pilot:
         await pilot.pause()
@@ -797,7 +798,10 @@ async def test_tools_command_lists_network_tools_when_enabled(tmp_path, monkeypa
         prompt.post_message(Prompt.Submit())
         await pilot.pause()
         notices = [m.message_text for m in app.query(SysMsg)]
-        listing = next(t for t in notices if "Enabled tools" in t)
+        # Chat mode never reports tools as enabled ...
+        assert any("no tools are enabled" in t for t in notices)
+        # ... and the gates that are off keep their names out entirely.
+        listing = next(t for t in notices if "Configured for agent mode" in t)
         assert "http_request" not in listing
         assert "browser_open" not in listing
 
@@ -816,10 +820,122 @@ async def test_tools_command_lists_network_tools_when_enabled(tmp_path, monkeypa
         prompt.post_message(Prompt.Submit())
         await pilot.pause()
         notices = [m.message_text for m in app2.query(SysMsg)]
-        listing = next(t for t in notices if "Enabled tools" in t)
+        # Still chat mode: the names show up only behind the agent-mode
+        # caveat, never as "Enabled tools".
+        assert any("no tools are enabled" in t for t in notices)
+        listing = next(t for t in notices if "Configured for agent mode" in t)
         assert "http_request" in listing
         for name in ("browser_open", "browser_click", "browser_type", "browser_extract", "browser_close"):
             assert name in listing
+
+
+@pytest.mark.anyio
+async def test_tools_command_in_chat_mode_reports_no_enabled_tools(tmp_path, monkeypatch):
+    """Chat mode must never report tools as enabled (and never enable any);
+    /tools shows the agent-mode configuration as information only."""
+    monkeypatch.setattr(chat_module, "stream_chat_completion", fake_events())
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        from ui.messages import SysMsg
+
+        def last_tools_listing():
+            notices = [m.message_text for m in app.query(SysMsg)]
+            matches = [
+                t
+                for t in notices
+                if "Enabled tools" in t or "no tools are enabled" in t
+            ]
+            assert matches, "no /tools listing was rendered"
+            return matches[-1]
+
+        # Default mode is chat with the shipped [tools] gates on.
+        assert app.mode == "chat"
+        prompt.text = "/tools"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        listing = last_tools_listing()
+        assert "Enabled tools" not in listing
+        assert "no tools are enabled" in listing
+        # Configured names appear only behind the agent-mode caveat.
+        assert "Configured for agent mode" in listing
+        assert "read_file" in listing and "run_command" in listing
+        # Read-only: /tools changed neither mode nor config gates.
+        assert app.mode == "chat"
+        assert host.services.config.tools.filesystem is True
+        assert host.services.config.tools.terminal is True
+
+        # In agent mode the same gates read as actually enabled.
+        prompt.text = "/agent"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        prompt.text = "/tools"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        listing = last_tools_listing()
+        assert "Enabled tools:" in listing
+        assert "read_file" in listing and "run_command" in listing
+
+        # Back to chat: the mode-aware wording returns.
+        prompt.text = "/chat"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        prompt.text = "/tools"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        listing = last_tools_listing()
+        assert "Enabled tools" not in listing
+        assert "no tools are enabled" in listing
+        assert app.mode == "chat"
+
+
+@pytest.mark.anyio
+async def test_chat_mode_request_carries_no_tools(tmp_path, monkeypatch):
+    """The chat-mode wire request must carry no tool schemas at all,
+    regardless of what /tools prints: chat mode sends no tools."""
+    captured: dict = {}
+
+    async def fake(*args, **kwargs):
+        captured.update(kwargs)
+        yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="ok")
+        yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "stream_chat_completion", fake)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        assert app.mode == "chat"
+
+        prompt.text = "hello"
+        prompt.post_message(Prompt.Submit())
+        for _ in range(100):
+            if app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        for _ in range(300):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        assert captured, "the model was never called"
+        assert "tools" not in captured
 
 
 @pytest.mark.anyio
