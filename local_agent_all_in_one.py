@@ -1234,6 +1234,20 @@ async def _run_turn(
         and getattr(sandbox_config, "bind_write_roots", False)
         else ()
     )
+    # [sandbox].path_roots / [sandbox].ld_roots: directories bound
+    # read-only into the sandbox and prepended to its PATH / LD_LIBRARY_PATH
+    # (user venv bin, CUDA/oneAPI library dirs).  Configuration only —
+    # never model arguments.
+    context.extra["sandbox_path_roots"] = (
+        tuple(getattr(sandbox_config, "path_roots", ()) or ())
+        if sandbox_config is not None
+        else ()
+    )
+    context.extra["sandbox_ld_roots"] = (
+        tuple(getattr(sandbox_config, "ld_roots", ()) or ())
+        if sandbox_config is not None
+        else ()
+    )
     # Review #46: [sandbox].enabled is honored — disabling the sandbox
     # disables the terminal tool (fail closed; never host execution).
     context.extra["sandbox_enabled"] = (
@@ -2058,9 +2072,9 @@ DEFAULT_WRITE_DENYLIST: tuple[str, ...] = (
 
 @dataclass(slots=True)
 class ModelConfig:
-    base_url: str = "http://127.0.0.1:800"
+    base_url: str = "http://127.0.0.1:8080"
     model: str = "qwen4-35b-a3b"
-    temperature: float | None = 0.2
+    temperature: float | None = 0.8
     request_timeout: float = 900.0
 
 
@@ -2068,7 +2082,8 @@ class ModelConfig:
 class AppSection:
     data_dir: Path = field(default_factory=lambda: _expand("~/.local/share/local-agent"))
     default_mode: str = "chat"
-    max_context_tokens: int = 100_000
+    # 256K (2^18) history budget.
+    max_context_tokens: int = 262_144
 
 
 @dataclass(slots=True)
@@ -2108,6 +2123,16 @@ class SandboxConfig:
     # caches, longer default timeout).  Default false: the extra profiles
     # stay out of the runtime allowlist until the user asks for them.
     python_profile: bool = False
+    # Directories bound read-only into the sandbox at the same absolute
+    # path *and* prepended to its PATH (the user venv's ``bin/``, a
+    # toolchain's ``bin/``).  Harness-provided via configuration, never
+    # model-controlled; applies to workspace-writable profiles only.
+    # Default empty: the sandbox PATH is the host PATH alone.
+    path_roots: list[Path] = field(default_factory=list)
+    # Same treatment for ``LD_LIBRARY_PATH``: library directories (CUDA
+    # toolkit, oneAPI) that the host exports but the sandbox's
+    # ``--clearenv`` would otherwise drop.  Default empty.
+    ld_roots: list[Path] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -2476,6 +2501,20 @@ def validate_config(config: AppConfig) -> list[ConfigIssue]:
             "unless [sandbox].python_profile is true; run_command will be "
             "denied with this default profile",
         )
+    # [sandbox].path_roots / [sandbox].ld_roots: PATH/visibility helpers
+    # for the sandbox shell.  Light validation only (they are bind+env
+    # entries, not file-tool roots): never / or $HOME, and warn when a
+    # root does not exist yet.
+    home_resolved = _resolved(Path.home())
+    for key in ("path_roots", "ld_roots"):
+        for root in getattr(s, key):
+            resolved = _resolved(root)
+            if resolved == Path("/"):
+                err(f"sandbox.{key}", f"root must not be /: {root}")
+            elif resolved == home_resolved:
+                err(f"sandbox.{key}", f"root must not be $HOME: {root}")
+            elif not root.exists():
+                warn(f"sandbox.{key}", f"root does not exist yet: {root}")
     if s.network and s.default_profile == "workspace":
         warn(
             "sandbox.network",
@@ -3768,7 +3807,7 @@ from model.schemas import (
 )
 from model.streaming import iter_sse_payloads
 
-DEFAULT_BASE_URL = "http://127.0.0.1:800"
+DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 DEFAULT_REQUEST_TIMEOUT = 900.0
 
 
@@ -4281,43 +4320,56 @@ async def iter_sse_payloads(
     behaviour is identical to before.
     """
     ait = lines.__aiter__()
-    while True:
-        if stop_event is not None and stop_event.is_set():
-            return
-        if stop_event is None:
+    line_task: asyncio.Future | None = None
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return
+            if stop_event is None:
+                try:
+                    line = await ait.__anext__()
+                except StopAsyncIteration:
+                    return
+            else:
+                line_task = asyncio.ensure_future(ait.__anext__())
+                stop_task = asyncio.ensure_future(stop_event.wait())
+                done, _ = await asyncio.wait(
+                    {line_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if stop_task in done:
+                    # Cancellation requested while waiting for the next line.
+                    line_task.cancel()
+                    await asyncio.gather(line_task, return_exceptions=True)
+                    line_task = None
+                    return
+                stop_task.cancel()
+                await asyncio.gather(stop_task, return_exceptions=True)
+                try:
+                    line = line_task.result()
+                except StopAsyncIteration:
+                    return
+                finally:
+                    line_task = None
+                if stop_event.is_set():
+                    return  # stop fired around the same time the line arrived
+            payload = extract_sse_payload(line)
+            if payload is None:
+                continue
             try:
-                line = await ait.__anext__()
-            except StopAsyncIteration:
-                return
-        else:
-            line_task = asyncio.ensure_future(ait.__anext__())
-            stop_task = asyncio.ensure_future(stop_event.wait())
-            done, _ = await asyncio.wait(
-                {line_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if stop_task in done:
-                # Cancellation requested while waiting for the next line.
-                line_task.cancel()
-                await asyncio.gather(line_task, return_exceptions=True)
-                return
-            stop_task.cancel()
-            await asyncio.gather(stop_task, return_exceptions=True)
-            try:
-                line = line_task.result()
-            except StopAsyncIteration:
-                return
-            if stop_event.is_set():
-                return  # stop fired around the same time the line arrived
-        payload = extract_sse_payload(line)
-        if payload is None:
-            continue
-        try:
-            obj = json.loads(payload)
-        except ValueError:
-            # Fragmented or corrupt record: skip it and keep streaming.
-            continue
-        if isinstance(obj, Mapping):
-            yield obj
+                obj = json.loads(payload)
+            except ValueError:
+                # Fragmented or corrupt record: skip it and keep streaming.
+                continue
+            if isinstance(obj, Mapping):
+                yield obj
+    finally:
+        # If the consumer abandons the generator (break, aclose, or an
+        # exception upstream), a pending ``__anext__`` fetch must still be
+        # cancelled and retrieved, or asyncio logs "Task exception was
+        # never retrieved" when the connection later drops.
+        if line_task is not None and not line_task.done():
+            line_task.cancel()
+            await asyncio.gather(line_task, return_exceptions=True)
 
 ##############################################################################
 # FILE: permissions/__init__.py
@@ -5128,6 +5180,8 @@ def build_bwrap_argv(
     *,
     ro_roots: Sequence[Path] = (),
     rw_roots: Sequence[Path] = (),
+    path_roots: Sequence[Path] = (),
+    ld_roots: Sequence[Path] = (),
 ) -> list[str]:
     """Build a Bubblewrap argument vector without invoking a shell.
 
@@ -5145,6 +5199,20 @@ def build_bwrap_argv(
     ``--bind-try`` tolerate roots that do not exist yet.  Roots are bound
     only for workspace-writable profiles; the caller decides whether write
     roots are passed at all (``[sandbox].bind_write_roots``).
+
+    ``path_roots`` (``[sandbox].path_roots``) are harness-provided
+    directories that become visible read-only (same absolute path) *and*
+    are prepended to the sandbox ``PATH`` — the mechanism that lets the
+    installer guarantee sandboxed commands can reach the user venv's
+    ``bin/`` (or a toolchain's ``bin/``) without weakening isolation.
+    ``ld_roots`` (``[sandbox].ld_roots``) do the same for
+    ``LD_LIBRARY_PATH`` (CUDA toolkit / oneAPI library directories; the
+    host's own value is deliberately not passed through — only the
+    configured roots are set).  Like the other roots they are never
+    model-controlled and apply only to workspace-writable profiles.
+    A path/ld root already covered by an earlier bind is not bound again
+    (bwrap cannot nest a bind under a live symlink destination, and the
+    covering bind exposes the tree either way).
     """
     workspace = Path(workspace).resolve()
     if not workspace.is_dir():
@@ -5169,7 +5237,8 @@ def build_bwrap_argv(
     argv += ["--die-with-parent"]
 
     # Read-only system runtime mounts (Arch-aware).
-    for mount in _system_runtime_mounts():
+    runtime_mounts = _system_runtime_mounts()
+    for mount in runtime_mounts:
         argv += ["--ro-bind", mount, mount]
 
     # H-06: /proc is required for real workloads (multiprocessing, CPU
@@ -5186,9 +5255,19 @@ def build_bwrap_argv(
 
     # §7: GPU device nodes (workspace-gpu only), bound read-write.  Only
     # nodes that exist on the host; discovery happens here at call time.
+    # ``--dev-bind`` rather than ``--bind``: a plain bind mount is marked
+    # nodev, and opening a device node on a nodev mount fails with EACCES
+    # regardless of the node's permission bits (verified: mountinfo shows
+    # ``nodev`` for --bind, absent for --dev-bind).
     if profile.gpu_devices:
+        # sysfs is required as well: NVML/CUDA enumerate the GPU through
+        # /sys/bus/pci, and without it cudaGetDeviceCount()/nvmlInit fail
+        # with Error 304 ("OS call failed") even though the device nodes
+        # are visible and openable (verified against NVIDIA 620.85.02).
+        if Path("/sys").exists():
+            argv += ["--ro-bind", "/sys", "/sys"]
         for dev in _gpu_device_mounts():
-            argv += ["--bind", dev, dev]
+            argv += ["--dev-bind", dev, dev]
 
     # Workspace bind + working directory.
     if profile.workspace_writable:
@@ -5227,6 +5306,47 @@ def build_bwrap_argv(
                     f"sandbox write root must be an absolute path: {root}"
                 )
             argv += ["--bind-try", str(root_path), str(root_path)]
+        # [sandbox].path_roots / [sandbox].ld_roots: visible read-only at
+        # the same absolute path (the PATH / LD_LIBRARY_PATH entries below
+        # only help when the tree is actually bound).  A root whose
+        # destination is already covered by an earlier bind (an ancestor
+        # or descendant of it) is skipped: nesting a bind under a live
+        # symlink destination — oneAPI's ``latest`` is one — makes bwrap
+        # fail with "Can't mount on symlink destination", and the covering
+        # bind already exposes the tree.  The covering bind keeps the
+        # PATH / LD_LIBRARY_PATH entries resolvable inside the sandbox.
+        covered: list[Path] = [Path(m) for m in runtime_mounts]
+        covered.extend(Path(r) for r in ro_roots)
+        covered.extend(Path(r) for r in rw_roots)
+
+        def _is_covered(root_path: Path) -> bool:
+            return any(
+                root_path == done
+                or done in root_path.parents
+                or root_path in done.parents
+                for done in covered
+            )
+
+        for root in path_roots:
+            root_path = Path(root)
+            if not root_path.is_absolute():
+                raise SandboxPathError(
+                    f"sandbox path root must be an absolute path: {root}"
+                )
+            if _is_covered(root_path):
+                continue
+            argv += ["--ro-bind-try", str(root_path), str(root_path)]
+            covered.append(root_path)
+        for root in ld_roots:
+            root_path = Path(root)
+            if not root_path.is_absolute():
+                raise SandboxPathError(
+                    f"sandbox ld root must be an absolute path: {root}"
+                )
+            if _is_covered(root_path):
+                continue
+            argv += ["--ro-bind-try", str(root_path), str(root_path)]
+            covered.append(root_path)
 
     # Environment: clear the host env, then apply the allowlist and a
     # sandbox-local HOME (never the host home), then the profile's fixed
@@ -5236,6 +5356,21 @@ def build_bwrap_argv(
         value = env.get(key)
         if value:
             argv += ["--setenv", key, value]
+    # path_roots/ld_roots prepend to the (allowlisted) host values; a later
+    # --setenv wins over the allowlist copy.  Falls back to the system
+    # runtime locations when the host PATH is absent.
+    if path_roots and profile.workspace_writable:
+        base_path = env.get("PATH") or "/usr/bin:/bin"
+        entries = [str(Path(root)) for root in path_roots]
+        argv += ["--setenv", "PATH", ":".join([*entries, base_path])]
+    if ld_roots and profile.workspace_writable:
+        # Roots only: the host LD_LIBRARY_PATH is deliberately not
+        # allowlisted and does not pass through — the configured roots
+        # carry the directories the workloads need (installer-detected
+        # CUDA/oneAPI library dirs), keeping the sandbox environment
+        # deterministic.
+        entries = [str(Path(root)) for root in ld_roots]
+        argv += ["--setenv", "LD_LIBRARY_PATH", ":".join(entries)]
     home = WORKSPACE_MOUNT_POINT if profile.workspace_writable else "/tmp"
     argv += ["--setenv", "HOME", home]
     for key, value in profile.fixed_env:
@@ -5597,12 +5732,14 @@ def _workspace_gpu_profile() -> SandboxProfile:
         timeout_seconds=120.0,
         fixed_env=(*_PYTHON_CACHE_ENV, *_PYTHON_THREAD_ENV),
         # Device nodes (NVIDIA devices, /dev/dri) that exist on the host are
-        # bound read-write by build_bwrap_argv at call time.
+        # bound read-write by build_bwrap_argv at call time, and /sys is
+        # bound read-only (the driver enumerates GPUs through sysfs).
         gpu_devices=True,
         description=(
             "GPU workload sandbox: like workspace-python plus read-write "
             "binds of the NVIDIA device nodes and /dev/dri that exist on "
-            "the host.  Off unless explicitly enabled by configuration."
+            "the host, and a read-only /sys.  Off unless explicitly "
+            "enabled by configuration."
         ),
     )
 
@@ -8696,7 +8833,7 @@ class TestCloseOpenToolCalls:
 Enabled with ``LOCAL_AGENT_LIVE=1``.  By default this file is skipped so the
 offline test suite never requires a server.
 
-    LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:800 \
+    LOCAL_AGENT_LIVE=1 LOCAL_AGENT_BASE_URL=http://127.0.0.1:8080 \
         .venv/bin/python -m pytest tests/integration/test_basalt_live.py
 """
 from __future__ import annotations
@@ -8708,7 +8845,7 @@ import pytest
 from model.schemas import ChatMessage, ModelEventKind
 
 LIVE = os.environ.get("LOCAL_AGENT_LIVE") == "1"
-BASE_URL = os.environ.get("LOCAL_AGENT_BASE_URL", "http://127.0.0.1:800")
+BASE_URL = os.environ.get("LOCAL_AGENT_BASE_URL", "http://127.0.0.1:8080")
 
 pytestmark = pytest.mark.skipif(
     not LIVE, reason="set LOCAL_AGENT_LIVE=1 to run live Basalt tests"
@@ -9004,7 +9141,7 @@ import pytest
 from model.schemas import ChatMessage, ModelEventKind
 
 LIVE = os.environ.get("LOCAL_AGENT_LIVE") == "1"
-BASE_URL = os.environ.get("LOCAL_AGENT_BASE_URL", "http://127.0.0.1:800")
+BASE_URL = os.environ.get("LOCAL_AGENT_BASE_URL", "http://127.0.0.1:8080")
 
 pytestmark = pytest.mark.skipif(
     not LIVE, reason="set LOCAL_AGENT_LIVE=1 to run live performance tests"
@@ -10461,8 +10598,9 @@ async def test_skills_command_lists_toggles_and_indicates(tmp_path, monkeypatch)
 
 @pytest.mark.anyio
 async def test_tools_command_lists_network_tools_when_enabled(tmp_path, monkeypatch):
-    """/tools reflects the [tools] gate: http/browser names appear only
-    when their toggles are on (step 6)."""
+    """/tools reflects the [tools] gate as agent-mode configuration: the
+    http/browser names appear in the chat-mode listing only when their
+    toggles are on (step 6); chat mode never reports them as enabled."""
     monkeypatch.setattr(chat_module, "stream_chat_completion", fake_events())
 
     async def fake_list_models(*, timeout=3.0):
@@ -10471,7 +10609,7 @@ async def test_tools_command_lists_network_tools_when_enabled(tmp_path, monkeypa
     monkeypatch.setattr(chat_module, "list_models", fake_list_models)
 
     host = make_host(tmp_path)
-    # Off by default: network tools are not listed.
+    # Off by default: network tools are not configured.
     app = ChatApp(host)
     async with app.run_test() as pilot:
         await pilot.pause()
@@ -10482,7 +10620,10 @@ async def test_tools_command_lists_network_tools_when_enabled(tmp_path, monkeypa
         prompt.post_message(Prompt.Submit())
         await pilot.pause()
         notices = [m.message_text for m in app.query(SysMsg)]
-        listing = next(t for t in notices if "Enabled tools" in t)
+        # Chat mode never reports tools as enabled ...
+        assert any("no tools are enabled" in t for t in notices)
+        # ... and the gates that are off keep their names out entirely.
+        listing = next(t for t in notices if "Configured for agent mode" in t)
         assert "http_request" not in listing
         assert "browser_open" not in listing
 
@@ -10501,10 +10642,122 @@ async def test_tools_command_lists_network_tools_when_enabled(tmp_path, monkeypa
         prompt.post_message(Prompt.Submit())
         await pilot.pause()
         notices = [m.message_text for m in app2.query(SysMsg)]
-        listing = next(t for t in notices if "Enabled tools" in t)
+        # Still chat mode: the names show up only behind the agent-mode
+        # caveat, never as "Enabled tools".
+        assert any("no tools are enabled" in t for t in notices)
+        listing = next(t for t in notices if "Configured for agent mode" in t)
         assert "http_request" in listing
         for name in ("browser_open", "browser_click", "browser_type", "browser_extract", "browser_close"):
             assert name in listing
+
+
+@pytest.mark.anyio
+async def test_tools_command_in_chat_mode_reports_no_enabled_tools(tmp_path, monkeypatch):
+    """Chat mode must never report tools as enabled (and never enable any);
+    /tools shows the agent-mode configuration as information only."""
+    monkeypatch.setattr(chat_module, "stream_chat_completion", fake_events())
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        from ui.messages import SysMsg
+
+        def last_tools_listing():
+            notices = [m.message_text for m in app.query(SysMsg)]
+            matches = [
+                t
+                for t in notices
+                if "Enabled tools" in t or "no tools are enabled" in t
+            ]
+            assert matches, "no /tools listing was rendered"
+            return matches[-1]
+
+        # Default mode is chat with the shipped [tools] gates on.
+        assert app.mode == "chat"
+        prompt.text = "/tools"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        listing = last_tools_listing()
+        assert "Enabled tools" not in listing
+        assert "no tools are enabled" in listing
+        # Configured names appear only behind the agent-mode caveat.
+        assert "Configured for agent mode" in listing
+        assert "read_file" in listing and "run_command" in listing
+        # Read-only: /tools changed neither mode nor config gates.
+        assert app.mode == "chat"
+        assert host.services.config.tools.filesystem is True
+        assert host.services.config.tools.terminal is True
+
+        # In agent mode the same gates read as actually enabled.
+        prompt.text = "/agent"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        prompt.text = "/tools"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        listing = last_tools_listing()
+        assert "Enabled tools:" in listing
+        assert "read_file" in listing and "run_command" in listing
+
+        # Back to chat: the mode-aware wording returns.
+        prompt.text = "/chat"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        prompt.text = "/tools"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        listing = last_tools_listing()
+        assert "Enabled tools" not in listing
+        assert "no tools are enabled" in listing
+        assert app.mode == "chat"
+
+
+@pytest.mark.anyio
+async def test_chat_mode_request_carries_no_tools(tmp_path, monkeypatch):
+    """The chat-mode wire request must carry no tool schemas at all,
+    regardless of what /tools prints: chat mode sends no tools."""
+    captured: dict = {}
+
+    async def fake(*args, **kwargs):
+        captured.update(kwargs)
+        yield ModelEvent(kind=ModelEventKind.CONTENT_DELTA, text="ok")
+        yield ModelEvent(kind=ModelEventKind.FINISH, finish_reason="stop")
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "stream_chat_completion", fake)
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        assert app.mode == "chat"
+
+        prompt.text = "hello"
+        prompt.post_message(Prompt.Submit())
+        for _ in range(100):
+            if app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+        for _ in range(300):
+            if not app.generating:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+
+        assert captured, "the model was never called"
+        assert "tools" not in captured
 
 
 @pytest.mark.anyio
@@ -11497,6 +11750,107 @@ class TestBuildBwrapArgv:
         )
         assert "--ro-bind-try" not in argv
 
+    def test_path_roots_bound_read_only_and_prepended_to_path(self, workspace, tmp_path):
+        # [sandbox].path_roots: visible read-only at the same absolute path
+        # and prepended to the sandbox PATH (the installer wires the user
+        # venv's bin/ through this).
+        venv_bin = tmp_path / "venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        profile = get_sandbox_profile("workspace-network")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin:/bin"},
+            path_roots=[venv_bin],
+        )
+        i = argv.index("--ro-bind-try")
+        assert argv[i + 1] == str(venv_bin)
+        assert argv[i + 2] == str(venv_bin)
+        # The allowlisted host PATH is set first, then overridden by the
+        # prepended value (last --setenv wins).
+        path_values = [
+            argv[k + 2]
+            for k in range(len(argv) - 2)
+            if argv[k] == "--setenv" and argv[k + 1] == "PATH"
+        ]
+        assert path_values[-1] == f"{venv_bin}:/usr/bin:/bin"
+
+    def test_path_roots_relative_rejected(self, workspace):
+        profile = get_sandbox_profile("workspace")
+        with pytest.raises(SandboxPathError):
+            build_bwrap_argv(
+                profile,
+                workspace,
+                workspace,
+                ["/usr/bin/true"],
+                {"PATH": "/usr/bin"},
+                path_roots=[Path("relative/bin")],
+            )
+
+    def test_path_roots_ignored_for_non_workspace_profiles(self, workspace, tmp_path):
+        extra = tmp_path / "extra"
+        extra.mkdir()
+        profile = get_sandbox_profile("browser")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin"},
+            path_roots=[extra],
+        )
+        assert str(extra) not in argv
+        # The allowlisted host PATH passes through unchanged (no prepend).
+        path_values = [
+            argv[k + 2]
+            for k in range(len(argv) - 2)
+            if argv[k] == "--setenv" and argv[k + 1] == "PATH"
+        ]
+        assert path_values == ["/usr/bin"]
+
+    def test_ld_roots_bound_and_set_ld_library_path(self, workspace, tmp_path):
+        # [sandbox].ld_roots: CUDA/oneAPI library directories are bound
+        # read-only and set as the sandbox LD_LIBRARY_PATH.  The host
+        # value is not allowlisted and must not pass through.
+        cuda_lib = tmp_path / "opt" / "cuda" / "targets" / "x86_64-linux" / "lib"
+        cuda_lib.mkdir(parents=True)
+        profile = get_sandbox_profile("workspace-gpu")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"LD_LIBRARY_PATH": "/host/should/not/pass/through"},
+            ld_roots=[cuda_lib],
+        )
+        assert "--ro-bind-try" in argv
+        i = argv.index("--ro-bind-try")
+        assert argv[i + 1] == str(cuda_lib)
+        ld_values = [
+            argv[k + 2]
+            for k in range(len(argv) - 2)
+            if argv[k] == "--setenv" and argv[k + 1] == "LD_LIBRARY_PATH"
+        ]
+        # Roots only — the host value is dropped.
+        assert ld_values == [str(cuda_lib)]
+
+    def test_ld_roots_without_host_value(self, workspace, tmp_path):
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {},
+            ld_roots=[lib],
+        )
+        ld_values = [
+            argv[k + 2]
+            for k in range(len(argv) - 2)
+            if argv[k] == "--setenv" and argv[k + 1] == "LD_LIBRARY_PATH"
+        ]
+        assert ld_values == [str(lib)]
+
     def test_fixed_env_applied_after_allowlist(self, workspace):
         profile = get_sandbox_profile("workspace-python")
         assert profile.fixed_env  # the python family declares fixed env
@@ -11529,21 +11883,32 @@ class TestBuildBwrapArgv:
         assert "--bind" in argv  # workspace bind
         # No nvidia device binds without the gpu profile.
         assert not any(t.startswith("/dev/nvidia") for t in argv)
+        # No sysfs bind without the gpu profile.
+        assert "--ro-bind" not in argv or "/sys" not in argv
         gpu = get_sandbox_profile("workspace-gpu")
         argv_gpu = build_bwrap_argv(
             gpu, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
         )
-        # Existing host device nodes are bound read-write at the same path.
+        # Existing host device nodes are bound read-write at the same path
+        # with --dev-bind (a plain --bind would mark the mount nodev, and
+        # opening a device node on a nodev mount fails with EACCES).
         for dev in sorted(Path("/dev").glob("nvidia*")):
-            i = argv_gpu.index("--bind")
-            # find the bind pair for this device
             found = any(
-                argv_gpu[j] == "--bind" and argv_gpu[j + 1] == str(dev)
+                argv_gpu[j] == "--dev-bind" and argv_gpu[j + 1] == str(dev)
                 for j in range(len(argv_gpu) - 1)
             )
-            assert found, f"{dev} not bound"
+            assert found, f"{dev} not bound with --dev-bind"
         if Path("/dev/dri").exists():
             assert "/dev/dri" in argv_gpu
+        # sysfs is bound read-only for the gpu profile (the driver needs
+        # /sys/bus/pci to enumerate GPUs; without it CUDA fails with
+        # Error 304 even with the device nodes present).
+        if Path("/sys").exists():
+            found_sys = any(
+                argv_gpu[j] == "--ro-bind" and argv_gpu[j + 1] == "/sys"
+                for j in range(len(argv_gpu) - 1)
+            )
+            assert found_sys, "/sys not bound read-only for the gpu profile"
 
 
 # ---------------------------------------------------------------------------
@@ -11836,6 +12201,101 @@ class TestResourceLimits:
         assert proc.cancelled
         # Bounded: SIGTERM grace + SIGKILL escalation, not the full 60s.
         assert proc.elapsed_seconds < 15
+
+# ---------------------------------------------------------------------------
+# path_roots: harness-provided bind+PATH roots (the installer's guarantee
+# that sandboxed commands can reach the user venv / toolchain bins)
+# ---------------------------------------------------------------------------
+
+
+class TestPathRoots:
+    async def test_path_root_tool_runs_via_sandbox_path(self, workspace, tmp_path, bwrap_ready):
+        # A [sandbox].path_roots directory is bound read-only at the same
+        # absolute path and prepended to the sandbox PATH, so a tool placed
+        # there (e.g. the user venv's bin/) is executable by bare name.
+        venv = tmp_path / "fakevenv"
+        bin_dir = venv / "bin"
+        bin_dir.mkdir(parents=True)
+        tool = bin_dir / "fake-python"
+        tool.write_text("#!/usr/bin/env bash\necho venv-tool-ok\n")
+        tool.chmod(0o755)
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/bash", "-c", "fake-python"],
+            os.environ,
+            path_roots=[bin_dir],
+        )
+        proc = await supervise_process(
+            argv,
+            timeout_seconds=15,
+            output_limit_bytes=100_000,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        assert proc.ok, proc.stderr
+        assert "venv-tool-ok" in proc.stdout
+
+    async def test_path_root_bind_is_read_only(self, workspace, tmp_path, bwrap_ready):
+        # The bound tree stays read-only: a write from inside the sandbox
+        # fails and the host file is never modified.
+        venv = tmp_path / "fakevenv"
+        bin_dir = venv / "bin"
+        bin_dir.mkdir(parents=True)
+        canary = bin_dir / "canary.txt"
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            [
+                "/usr/bin/bash",
+                "-c",
+                f"echo pwned > {canary} 2>/dev/null && echo WROTE || echo BLOCKED",
+            ],
+            os.environ,
+            path_roots=[bin_dir],
+        )
+        proc = await supervise_process(
+            argv,
+            timeout_seconds=15,
+            output_limit_bytes=100_000,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        assert "BLOCKED" in proc.stdout
+        assert not canary.exists(), "sandbox wrote to a read-only path root!"
+
+    async def test_ld_root_visible_and_on_ld_library_path(self, workspace, tmp_path, bwrap_ready):
+        # A [sandbox].ld_roots directory is bound read-only and its path
+        # lands in the sandbox LD_LIBRARY_PATH (the host value is cleared).
+        cuda_lib = tmp_path / "fakelibs" / "lib"
+        cuda_lib.mkdir(parents=True)
+        (cuda_lib / "libfake.so").write_text("not-a-real-library")
+        profile = get_sandbox_profile("workspace-network")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            [
+                "/usr/bin/bash",
+                "-c",
+                'echo "$LD_LIBRARY_PATH"; ls "$LD_LIBRARY_PATH" 2>/dev/null | head -1',
+            ],
+            os.environ,
+            ld_roots=[cuda_lib],
+        )
+        proc = await supervise_process(
+            argv,
+            timeout_seconds=15,
+            output_limit_bytes=100_000,
+            env={"PATH": "/usr/bin:/bin", "LD_LIBRARY_PATH": "/host/should/not/pass/through"},
+        )
+        assert proc.ok, proc.stderr
+        first_line = proc.stdout.splitlines()[0]
+        assert first_line.startswith(str(cuda_lib))
+        assert "/host/should/not/pass/through" not in proc.stdout
+        assert "libfake.so" in proc.stdout
 
 ##############################################################################
 # FILE: tests/sandbox/test_profiles.py
@@ -12340,12 +12800,12 @@ def test_shipped_settings_file_loads():
 
 def test_empty_file_gives_documented_defaults(tmp_path):
     config = load_config(write_toml(tmp_path, ""))
-    assert config.model.base_url == "http://127.0.0.1:800"
+    assert config.model.base_url == "http://127.0.0.1:8080"
     assert config.model.model == "qwen4-35b-a3b"
-    assert config.model.temperature == 0.2
+    assert config.model.temperature == 0.8
     assert config.model.request_timeout == 900.0
     assert config.app.default_mode == "chat"
-    assert config.app.max_context_tokens == 100_000
+    assert config.app.max_context_tokens == 262_144
     # Spec §8 loop-limit defaults:
     assert config.agent.max_steps == 20
     assert config.agent.max_tool_calls == 30
@@ -12423,6 +12883,59 @@ def test_extra_root_lists_defaults(tmp_path):
     assert config.workspace.write_roots == []
     assert config.sandbox.bind_write_roots is False
     assert config.sandbox.python_profile is False
+    assert config.sandbox.path_roots == []
+    assert config.sandbox.ld_roots == []
+
+
+def test_sandbox_path_roots_parsing_and_validation(tmp_path):
+    # [sandbox].path_roots / [sandbox].ld_roots: absolute directories bound
+    # read-only into the sandbox and prepended to PATH / LD_LIBRARY_PATH.
+    # Light validation: never / or $HOME; a missing root warns instead of
+    # failing.
+    good = tmp_path / "venv" / "bin"
+    good.mkdir(parents=True)
+    lib = tmp_path / "cuda" / "lib"
+    lib.mkdir(parents=True)
+    config = load_config(
+        write_toml(
+            tmp_path,
+            f'\n[sandbox]\npath_roots = ["{good}"]\nld_roots = ["{lib}"]\n',
+        )
+    )
+    assert config.sandbox.path_roots == [good]
+    assert config.sandbox.ld_roots == [lib]
+    assert not [
+        i for i in validate_config(config)
+        if i.field in ("sandbox.path_roots", "sandbox.ld_roots")
+    ]
+
+    # Reject / and $HOME outright (for both knobs).
+    for key in ("path_roots", "ld_roots"):
+        for bad_root in ("/", str(Path.home())):
+            config = load_config(
+                write_toml(
+                    tmp_path,
+                    f'\n[sandbox]\n{key} = ["{bad_root}"]\n',
+                )
+            )
+            issues = [
+                i for i in validate_config(config)
+                if i.field == f"sandbox.{key}" and i.severity == "error"
+            ]
+            assert issues, f"expected an error for {key} {bad_root!r}"
+
+    # A missing root is a warning, not an error.
+    config = load_config(
+        write_toml(
+            tmp_path,
+            f'\n[sandbox]\npath_roots = ["{tmp_path / "nope"}"]\n',
+        )
+    )
+    issues = [
+        i for i in validate_config(config)
+        if i.field == "sandbox.path_roots" and i.severity == "warning"
+    ]
+    assert issues
 
 
 def test_python_profile_toggle(tmp_path):
@@ -17928,15 +18441,54 @@ class TestProfileTimeoutAndRoots:
         assert argv[j + 1] == str(rw) and argv[j + 2] == str(rw)
 
     @pytest.mark.anyio
+    async def test_path_roots_from_context_extra_reach_argv(self, workspace, tmp_path, monkeypatch):
+        calls = self._install_fake(monkeypatch)
+        venv_bin = tmp_path / "venv" / "bin"
+        cuda_lib = tmp_path / "cuda" / "lib"
+        venv_bin.mkdir(parents=True)
+        cuda_lib.mkdir(parents=True)
+        ctx = _ctx(
+            workspace,
+            sandbox_check=_UP_CHECK,
+            sandbox_path_roots=(venv_bin,),
+            sandbox_ld_roots=(cuda_lib,),
+        )
+        await RunCommandTool().execute(
+            {"command": "true", "_call_id": "c1"}, ctx
+        )
+        argv = calls[0]["argv"]
+        # Both roots are bound read-only at the same absolute path...
+        ro_pairs = {
+            (argv[k + 1], argv[k + 2])
+            for k in range(len(argv) - 2)
+            if argv[k] == "--ro-bind-try"
+        }
+        assert (str(venv_bin), str(venv_bin)) in ro_pairs
+        assert (str(cuda_lib), str(cuda_lib)) in ro_pairs
+        # ...and prepended to the corresponding environment variables.
+        assert any(
+            argv[k] == "--setenv"
+            and argv[k + 1] == "PATH"
+            and argv[k + 2].startswith(f"{venv_bin}:")
+            for k in range(len(argv) - 2)
+        )
+        assert any(
+            argv[k] == "--setenv"
+            and argv[k + 1] == "LD_LIBRARY_PATH"
+            and argv[k + 2] == str(cuda_lib)
+            for k in range(len(argv) - 2)
+        )
+
+    @pytest.mark.anyio
     async def test_roots_cannot_be_injected_via_arguments(self, workspace, tmp_path, monkeypatch):
-        # Model arguments have no ro/rw-root fields; anything smuggled in
+        # Model arguments have no ro/rw/path-root fields; anything smuggled in
         # via a made-up argument key must not reach the argv.
         calls = self._install_fake(monkeypatch)
         sneaky = tmp_path / "sneaky"
         sneaky.mkdir()
         ctx = _ctx(workspace, sandbox_check=_UP_CHECK)
         await RunCommandTool().execute(
-            {"command": "true", "ro_roots": [str(sneaky)], "_call_id": "c1"},
+            {"command": "true", "ro_roots": [str(sneaky)], "path_roots": [str(sneaky)], "ld_roots": [str(sneaky)], "_call_id": "c1"},
             ctx,
         )
         argv = calls[0]["argv"]
@@ -21213,10 +21765,14 @@ class RunCommandTool(Tool):
         # context.extra — never from model arguments.  read_roots are bound
         # read-only at the same absolute path; write_roots are bound only
         # when [sandbox].bind_write_roots is on (the loop decides what goes
-        # into extra).
+        # into extra).  path_roots / ld_roots are also read-only binds,
+        # plus a PATH / LD_LIBRARY_PATH prepend inside the sandbox
+        # ([sandbox].path_roots, [sandbox].ld_roots).
         command_argv = [SHELL_ENTRYPOINT, "-c", command]
         ro_roots = tuple(context.extra.get("sandbox_ro_roots") or ())
         rw_roots = tuple(context.extra.get("sandbox_rw_roots") or ())
+        path_roots = tuple(context.extra.get("sandbox_path_roots") or ())
+        ld_roots = tuple(context.extra.get("sandbox_ld_roots") or ())
         try:
             argv = build_bwrap_argv(
                 profile,
@@ -21226,6 +21782,8 @@ class RunCommandTool(Tool):
                 os.environ,
                 ro_roots=ro_roots,
                 rw_roots=rw_roots,
+                path_roots=path_roots,
+                ld_roots=ld_roots,
             )
         except (SandboxPathError, OSError) as exc:
             return _error(call_id, name, f"sandbox setup failed: {exc}", "sandbox_error")
@@ -21822,8 +22380,26 @@ class ChatApp(App):
             self.mode = "chat"
             await self.say("Chat mode on: plain conversation, no tools.")
         elif cmd == "tools":
-            names = self._enabled_tool_names()
-            await self.say("Enabled tools: " + (", ".join(names) if names else "none"))
+            if self.mode == "agent":
+                names = self._enabled_tool_names()
+                await self.say(
+                    "Enabled tools: " + (", ".join(names) if names else "none")
+                )
+            else:
+                # Chat mode never has tools enabled and never enables any;
+                # show the agent-mode configuration only as information.
+                configured = self._configured_tool_names()
+                if configured:
+                    await self.say(
+                        "Chat mode: no tools are enabled (tools only run in "
+                        "agent mode). Configured for agent mode: "
+                        + ", ".join(configured)
+                    )
+                else:
+                    await self.say(
+                        "Chat mode: no tools are enabled (tools only run in "
+                        "agent mode; none configured either)."
+                    )
         elif cmd == "skills":
             await self._skills_command(arg)
         elif cmd == "notes":
@@ -22188,7 +22764,17 @@ class ChatApp(App):
             state["error"] = ev.error or "server error"
 
     def _enabled_tool_names(self) -> list[str]:
-        """Tool names enabled for agent mode, from the [tools] config.
+        """Tool names enabled for this run.
+
+        Tools only exist in agent mode: chat mode always sends no tools to
+        the model, so nothing is "enabled" there regardless of the config.
+        """
+        if self.mode != "agent":
+            return []
+        return self._configured_tool_names()
+
+    def _configured_tool_names(self) -> list[str]:
+        """Tool names permitted by the [tools] config gates (mode-independent).
 
         The terminal tool is only listed when ``[tools].terminal`` is on and
         the sandbox is available; otherwise it fails closed.  The step-4
@@ -22912,6 +23498,8 @@ class AssistantMsg(Vertical):
         return f"💭 thought for {s:.1f}s" if self.think_end else f"💭 thinking… {s:.1f}s"
 
     async def render_now(self, final: bool = False) -> None:
+        if not self.is_mounted:
+            return
         col = self.query_one(Collapsible)
         if self.thinking:
             col.display = True
