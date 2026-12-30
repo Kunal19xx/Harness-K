@@ -48,7 +48,7 @@ HELP = """Keys: Enter send | Ctrl+J newline | Esc stop | Ctrl+T fold/unfold all 
 Ctrl+Y copy reply | Ctrl+K copy code block (press again for earlier ones) | Ctrl+N new chat
 PgUp/PgDn scroll | Up/Down (in prompt) recall earlier prompts | Ctrl+Q quit
 Click a "thinking" bar to fold or unfold it. Hold Shift while dragging to select text with the mouse.
-Commands: /new  /load [n]  /more  /sessions del N  /rename <title>  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /agent  /chat  /tools  /skills [name]  /notes [add|edit|del|search]  /sandbox  /workspace  /permissions  /help"""
+Commands: /new  /load [n]  /more  /sessions del N  /rename <title>  /export  /system <text>  /temp <0-2|off>  /collapse  /model <name>  /agent  /chat  /tools  /skills [name]  /notes [add|edit|del|search]  /sandbox  /workspace  /permissions  /yolo  /help"""
 
 
 class ApprovalPrompt(Static):
@@ -273,6 +273,12 @@ class ChatApp(App):
         # deletion).  Each entry is a resolved directory bound to the
         # authorized write roots.
         self._session_write_approvals: set[Path] = set()
+        # /yolo: session-scoped allow-all override — reads, writes and
+        # commands are auto-approved for the rest of this session
+        # (privilege escalation stays hard-denied by the policy itself).
+        # In memory only, never persisted; cleared on every session
+        # boundary (/new, /load, deleting the open session).
+        self.yolo = False
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="chat")
@@ -439,6 +445,7 @@ class ChatApp(App):
                 has_system=bool(self.system),
                 autocollapse=self.autocollapse,
                 mode=self.mode,
+                yolo=self.yolo,
                 agent_counters=(self.agent_step, self.agent_tool_calls)
                 if self.mode == "agent"
                 else None,
@@ -611,12 +618,33 @@ class ChatApp(App):
             await self.say("\n".join(lines))
         elif cmd == "permissions":
             pol = self.host.services.config.permissions
+            yolo = (
+                " · ⚠ YOLO session override ON (everything auto-approved "
+                "except privilege escalation)"
+                if self.yolo
+                else ""
+            )
             await self.say(
                 f"Approval mode: {pol.approval_mode} · workspace reads: "
                 f"{'allowed' if pol.allow_workspace_reads else 'denied'} · "
                 f"writes need approval: {pol.ask_before_workspace_writes} · "
                 f"commands need approval: {pol.ask_before_commands}"
+                f"{yolo}"
             )
+        elif cmd == "yolo":
+            self.yolo = not self.yolo
+            if self.yolo:
+                await self.say(
+                    "⚠ YOLO mode ON: this session auto-approves every read, "
+                    "write and command (privilege escalation stays denied). "
+                    "In memory only — /new, /load or deleting the session "
+                    "clears it.  /yolo again to turn off."
+                )
+            else:
+                await self.say(
+                    "YOLO mode off: approvals follow [permissions] again."
+                )
+            self.set_status()
         elif cmd == "export":
             await self._export()
         elif cmd == "load":
@@ -841,6 +869,7 @@ class ChatApp(App):
             self.ctx_used, self.last_tps = 0, 0.0
             # M-10: fresh session — forget its write approvals.
             self._session_write_approvals.clear()
+            self.yolo = False
             await self.query_one("#chat").remove_children()
             self._persist_settings()
         await self.say(f"Session deleted ({target.message_count} messages).")
@@ -892,8 +921,10 @@ class ChatApp(App):
             self.model = session.model
         self.ctx_used, self.last_tps = 0, 0.0
         # M-10: approvals are per-session; loading a session forgets the
-        # previous session's pre-approved write directories.
+        # previous session's pre-approved write directories.  /yolo is
+        # session-scoped too and never crosses a session boundary.
         self._session_write_approvals.clear()
+        self.yolo = False
         await self._render_session()
 
     # ---------- generation ----------
@@ -1091,6 +1122,7 @@ class ChatApp(App):
             self.agent_cfg,
             enabled_tools=self._enabled_tool_names(),
             enabled_skills=list(self._enabled_skills),
+            approval_mode="auto" if self.yolo else self.agent_cfg.approval_mode,
         )
 
     async def _begin_agent_generation(self) -> None:
@@ -1127,6 +1159,10 @@ class ChatApp(App):
         policy = PermissionPolicy.from_config(
             config.permissions, tool_names=self._enabled_tool_names()
         )
+        if self.yolo:
+            # /yolo session override: auto-approve reads/writes/commands.
+            # Privilege escalation remains hard-denied by the policy.
+            policy.approval_mode = "auto"
         state: dict = {"n": 0, "first": None, "usage": {}, "timings": {}}
 
         def emit(event) -> None:
@@ -1515,8 +1551,10 @@ class ChatApp(App):
         # The old session stays persisted in SQLite (discoverable via /load).
         self.session = self.store.create_session(model=self.model)
         self.ctx_used, self.last_tps = 0, 0.0
-        # M-10: session-scoped write approvals never cross sessions.
+        # M-10: session-scoped write approvals never cross sessions;
+        # /yolo is session-scoped too.
         self._session_write_approvals.clear()
+        self.yolo = False
         await self.query_one("#chat").remove_children()
         self._persist_settings()
         self.set_status()

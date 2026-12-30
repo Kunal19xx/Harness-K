@@ -178,6 +178,7 @@ runs the bounded, permission-checked tool loop.
 | `/skills [name]` | list / toggle skills |
 | `/notes [add\|edit\|del\|search]` | memory notes (bare `/notes` lists) |
 | `/sandbox`, `/workspace`, `/permissions` | show state |
+| `/yolo` | toggle session-wide auto-approval (reads/writes/commands; privilege escalation still denied). In memory only — cleared by `/new`, `/load` or deleting the session |
 | `/system <text>`, `/temp <0-2\|off>` | runtime system prompt / temperature |
 | `/collapse` | collapse the thinking block |
 

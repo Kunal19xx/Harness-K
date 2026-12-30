@@ -23,6 +23,7 @@ def format_status(
     has_system: bool = False,
     autocollapse: bool = True,
     mode: str | None = None,
+    yolo: bool = False,
     agent_counters: tuple[int, int] | None = None,
     skills: Sequence[str] | None = None,
     notes: int | None = None,
@@ -39,6 +40,8 @@ def format_status(
     parts.append("auto-fold on" if autocollapse else "auto-fold off")
     if mode:
         parts.append(f"mode: {mode}")
+    if yolo:
+        parts.append("⚠ yolo ON")
     if skills:
         parts.append(f"skills: {', '.join(skills)}")
     if notes is not None:

@@ -1552,3 +1552,73 @@ async def test_session_write_approval_non_write_tools_not_affected(tmp_path):
         await pilot.press("n")
         result = await asyncio.wait_for(task, timeout=5)
         assert result.approved is False
+
+
+@pytest.mark.anyio
+async def test_yolo_command_toggles_and_resets_per_session(tmp_path, monkeypatch):
+    """/yolo: session-scoped allow-all override (read/write/commands).
+
+    Toggles in memory, overrides the per-run agent config's approval
+    mode, shows in the status bar, and is cleared on every session
+    boundary (/new, /load, deleting the open session).
+    """
+    monkeypatch.setattr(chat_module, "stream_chat_completion", fake_events())
+
+    async def fake_list_models(*, timeout=3.0):
+        return [ModelInfo(id="test-model")]
+
+    monkeypatch.setattr(chat_module, "list_models", fake_list_models)
+
+    host = make_host(tmp_path)
+    app = ChatApp(host)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one(Prompt)
+        base_mode = app.agent_cfg.approval_mode
+
+        # Off by default; the per-run config mirrors [permissions].
+        assert app.yolo is False
+        assert app._agent_config().approval_mode == base_mode
+
+        # Toggle ON: override visible in the agent config and status bar.
+        prompt.text = "/yolo"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app.yolo is True
+        assert app._agent_config().approval_mode == "auto"
+        status = app.query_one("#status")
+        assert "yolo ON" in str(status.render())
+
+        # /permissions reports the override.
+        prompt.text = "/permissions"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        notices = list(app.query(SysMsg))
+        assert "YOLO session override ON" in notices[-1].message_text
+
+        # Toggle OFF restores the configured mode.
+        prompt.text = "/yolo"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app.yolo is False
+        assert app._agent_config().approval_mode == base_mode
+
+        # Session boundaries clear it: /new.
+        prompt.text = "/yolo"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app.yolo is True
+        prompt.text = "/new"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app.yolo is False
+
+        # ...and /load.
+        prompt.text = "/yolo"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app.yolo is True
+        prompt.text = "/load 1"
+        prompt.post_message(Prompt.Submit())
+        await pilot.pause()
+        assert app.yolo is False
