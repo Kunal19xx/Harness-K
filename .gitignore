@@ -1,7 +1,40 @@
+# Python
 .venv/
 __pycache__/
-*.pyc
-.pytest_cache/
+*.py[cod]
 *.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Environment / secrets
+.env
+.env.*
+*.local
+
+# Logs & runtime data
+*.log
+data/
+*.sqlite
+*.sqlite3
+*.db
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Vendored reference repos (don't commit third-party code)
+reference/
+vendor/
+
+# Workspaces (keep dir, ignore contents)
 workspaces/*
 !workspaces/.gitkeep
+# Generated review bundle (regenerate locally, never publish)
+local_agent_all_in_one.py

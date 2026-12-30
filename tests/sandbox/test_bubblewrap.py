@@ -87,6 +87,69 @@ class TestBuildBwrapArgv:
         assert "--dev" in argv and "/dev" in argv
         assert "--tmpfs" in argv and "/tmp" in argv
 
+    def test_new_session_and_private_shm(self, workspace):
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        # Sandboxed commands must not control the host terminal...
+        assert "--new-session" in argv
+        # ...and /dev/shm is a private RAM-backed tmpfs, never the host's.
+        assert argv[argv.index("--tmpfs") + 1] == "/dev/shm"
+
+    def test_protect_git_binds_dangerous_paths_read_only(self, workspace):
+        (workspace / ".git" / "hooks").mkdir(parents=True)
+        (workspace / ".git" / "config").write_text("[core]\n")
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin"},
+            protect_git=True,
+        )
+        ro_pairs = {
+            (argv[i + 1], argv[i + 2])
+            for i, a in enumerate(argv)
+            if a == "--ro-bind"
+        }
+        ws = workspace.resolve()
+        for src, dst in (
+            (str(ws / ".git" / "hooks"), f"{WORKSPACE_MOUNT_POINT}/.git/hooks"),
+            (str(ws / ".git" / "config"), f"{WORKSPACE_MOUNT_POINT}/.git/config"),
+        ):
+            assert (src, dst) in ro_pairs
+            # The ro bind must come AFTER the writable workspace bind so
+            # it wins (later mounts overlay earlier ones in bwrap).
+            positions = [
+                i
+                for i, a in enumerate(argv)
+                if a == "--ro-bind" and (argv[i + 1], argv[i + 2]) == (src, dst)
+            ]
+            assert positions and min(positions) > argv.index("--bind")
+
+    def test_protect_git_off_by_default(self, workspace):
+        (workspace / ".git" / "hooks").mkdir(parents=True)
+        profile = get_sandbox_profile("workspace")
+        argv = build_bwrap_argv(
+            profile, workspace, workspace, ["/usr/bin/true"], {"PATH": "/usr/bin"}
+        )
+        assert not any(a.endswith("/.git/hooks") for a in argv)
+
+    def test_protect_git_skipped_for_non_writable_profiles(self, workspace):
+        (workspace / ".git" / "hooks").mkdir(parents=True)
+        profile = get_sandbox_profile("browser")
+        argv = build_bwrap_argv(
+            profile,
+            workspace,
+            workspace,
+            ["/usr/bin/true"],
+            {"PATH": "/usr/bin"},
+            protect_git=True,
+        )
+        assert not any(".git/hooks" in a for a in argv)
+
     def test_workspace_bound_writable_and_chdir(self, workspace):
         profile = get_sandbox_profile("workspace")
         argv = build_bwrap_argv(

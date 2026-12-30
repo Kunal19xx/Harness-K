@@ -823,6 +823,14 @@ async def _run_turn(
         if sandbox_config is not None
         else ()
     )
+    # H-07: <workspace>/.git/hooks and .git/config are bound read-only
+    # inside the sandbox over the writable workspace bind
+    # ([sandbox].protect_git, default true).
+    context.extra["sandbox_protect_git"] = (
+        bool(getattr(sandbox_config, "protect_git", True))
+        if sandbox_config is not None
+        else True
+    )
     # Review #46: [sandbox].enabled is honored — disabling the sandbox
     # disables the terminal tool (fail closed; never host execution).
     context.extra["sandbox_enabled"] = (

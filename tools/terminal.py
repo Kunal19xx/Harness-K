@@ -304,6 +304,7 @@ class RunCommandTool(Tool):
         rw_roots = tuple(context.extra.get("sandbox_rw_roots") or ())
         path_roots = tuple(context.extra.get("sandbox_path_roots") or ())
         ld_roots = tuple(context.extra.get("sandbox_ld_roots") or ())
+        protect_git = bool(context.extra.get("sandbox_protect_git", True))
         try:
             argv = build_bwrap_argv(
                 profile,
@@ -315,6 +316,7 @@ class RunCommandTool(Tool):
                 rw_roots=rw_roots,
                 path_roots=path_roots,
                 ld_roots=ld_roots,
+                protect_git=protect_git,
             )
         except (SandboxPathError, OSError) as exc:
             return _error(call_id, name, f"sandbox setup failed: {exc}", "sandbox_error")

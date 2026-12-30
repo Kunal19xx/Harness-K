@@ -57,6 +57,12 @@ path_roots = []
 # Same for LD_LIBRARY_PATH: library directories (CUDA toolkit, oneAPI)
 # that the host exports but the sandbox environment would otherwise drop.
 ld_roots = []
+# H-07 (sandbox side): bind <workspace>/.git/hooks and .git/config
+# read-only INSIDE the sandbox over the writable workspace bind, so
+# sandboxed commands cannot plant git hooks or rewrite git config
+# (mirrors the file tools' write deny list).  git itself keeps working:
+# objects/refs/index stay writable.
+protect_git = true
 
 [permissions]
 approval_mode = "ask"

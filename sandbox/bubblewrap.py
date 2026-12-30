@@ -224,6 +224,7 @@ def build_bwrap_argv(
     rw_roots: Sequence[Path] = (),
     path_roots: Sequence[Path] = (),
     ld_roots: Sequence[Path] = (),
+    protect_git: bool = False,
 ) -> list[str]:
     """Build a Bubblewrap argument vector without invoking a shell.
 
@@ -255,6 +256,12 @@ def build_bwrap_argv(
     A path/ld root already covered by an earlier bind is not bound again
     (bwrap cannot nest a bind under a live symlink destination, and the
     covering bind exposes the tree either way).
+
+    ``protect_git`` (``[sandbox].protect_git``) binds
+    ``<workspace>/.git/hooks`` and ``<workspace>/.git/config`` read-only
+    *over* the writable workspace bind (H-07: sandboxed commands must not
+    be able to plant git hooks or rewrite git config).  Workspace-writable
+    profiles only, and only for paths that exist on the host.
     """
     workspace = Path(workspace).resolve()
     if not workspace.is_dir():
@@ -275,8 +282,9 @@ def build_bwrap_argv(
     argv += ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts"]
     if not profile.network:
         argv += ["--unshare-net"]
-    # Die with the parent so an orphaned harness never leaves strays.
-    argv += ["--die-with-parent"]
+    # Die with the parent so an orphaned harness never leaves strays;
+    # new session so sandboxed commands cannot ioctl the host terminal.
+    argv += ["--die-with-parent", "--new-session"]
 
     # Read-only system runtime mounts (Arch-aware).
     runtime_mounts = _system_runtime_mounts()
@@ -292,8 +300,8 @@ def build_bwrap_argv(
     for mount in _etc_file_mounts():
         argv += ["--ro-bind", mount, mount]
 
-    # Minimal /dev and a private /tmp.
-    argv += ["--dev", "/dev", "--tmpfs", "/tmp"]
+    # Minimal /dev, a private /tmp and a private RAM-backed /dev/shm.
+    argv += ["--dev", "/dev", "--tmpfs", "/dev/shm", "--tmpfs", "/tmp"]
 
     # §7: GPU device nodes (workspace-gpu only), bound read-write.  Only
     # nodes that exist on the host; discovery happens here at call time.
@@ -326,6 +334,17 @@ def build_bwrap_argv(
         # The cwd must exist inside the sandbox; create it on the host side
         # is the caller's job.  Point at the workspace root if missing.
         argv += ["--chdir", in_sandbox_cwd]
+        # H-07 (sandbox side): the workspace is bound read-write, so
+        # sandboxed commands could otherwise plant git hooks or rewrite
+        # git config (host-executed code risk, mirrors the file tools'
+        # write deny list).  Bind the dangerous git paths read-only OVER
+        # the workspace bind — later binds win, and git itself keeps
+        # working (objects/refs/index stay writable).
+        if protect_git:
+            for sub in (".git/hooks", ".git/config"):
+                src = workspace / sub
+                if src.exists():
+                    argv += ["--ro-bind", str(src), f"{WORKSPACE_MOUNT_POINT}/{sub}"]
     else:
         # Browser-style profile: no workspace access; work in private /tmp.
         argv += ["--chdir", "/tmp"]

@@ -108,6 +108,8 @@ class AssistantMsg(Vertical):
         return f"💭 thought for {s:.1f}s" if self.think_end else f"💭 thinking… {s:.1f}s"
 
     async def render_now(self, final: bool = False) -> None:
+        if not self.is_mounted:
+            return
         col = self.query_one(Collapsible)
         if self.thinking:
             col.display = True

@@ -113,6 +113,13 @@ class SandboxConfig:
     # toolkit, oneAPI) that the host exports but the sandbox's
     # ``--clearenv`` would otherwise drop.  Default empty.
     ld_roots: list[Path] = field(default_factory=list)
+    # H-07 (sandbox side): bind <workspace>/.git/hooks and
+    # <workspace>/.git/config read-only INSIDE the sandbox over the
+    # writable workspace bind, so sandboxed commands cannot plant git
+    # hooks or rewrite git config (mirrors the file tools' write
+    # deny list).  Default true; set false only if a workload
+    # legitimately needs to write those paths from run_command.
+    protect_git: bool = True
 
 
 @dataclass(slots=True)

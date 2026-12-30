@@ -120,6 +120,16 @@ def test_extra_root_lists_defaults(tmp_path):
     assert config.sandbox.python_profile is False
     assert config.sandbox.path_roots == []
     assert config.sandbox.ld_roots == []
+    # H-07: git-hook/config protection inside the sandbox is on by default.
+    assert config.sandbox.protect_git is True
+
+    off = """
+[sandbox]
+protect_git = false
+"""
+    config = load_config(write_toml(tmp_path, off))
+    assert config.sandbox.protect_git is False
+    assert not [i for i in validate_config(config) if i.severity == "error"]
 
 
 def test_sandbox_path_roots_parsing_and_validation(tmp_path):
