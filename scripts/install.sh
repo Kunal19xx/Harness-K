@@ -164,6 +164,20 @@ add_ld_root \
 LD_ROOTS_TOML="$(render_array ${LD_ROOTS[@]+"${LD_ROOTS[@]}"})"
 
 # ---------------------------------------------------------------------------
+# Sandbox default profile: torch/CUDA reserve large virtual address ranges
+# at import time, which the 4 GiB RLIMIT_AS of the workspace / workspace-
+# network profiles kills before any real work happens.  When GPU devices
+# are present, default to workspace-gpu (no address-space cap, thread
+# caps, sandbox-local caches, NVIDIA device nodes + ro /sys bound).
+# Otherwise keep workspace-network (the historical default).
+# ---------------------------------------------------------------------------
+PROFILE="workspace-network"
+if compgen -G "/dev/nvidia*" >/dev/null 2>&1 || [[ -e /dev/dri ]] ||
+    { command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; }; then
+    PROFILE="workspace-gpu"
+fi
+
+# ---------------------------------------------------------------------------
 # Generate user configuration.
 # ---------------------------------------------------------------------------
 cat > "$CONFIG" <<EOF
@@ -186,7 +200,11 @@ read_roots = $READ_ROOTS_TOML
 
 [sandbox]
 enabled = true
-default_profile = "workspace-network"
+# Detected at install time: GPU devices present -> workspace-gpu (no
+# RLIMIT_AS cap, 8-thread BLAS/OMP caps, /tmp caches, device nodes bound);
+# otherwise workspace-network.  The agent can still request any allowed
+# profile per run_command call.
+default_profile = "$PROFILE"
 network = true
 # Allow the workspace-python / workspace-gpu profiles (torch/CUDA: no
 # RLIMIT_AS, sandbox-local caches; workspace-gpu also binds the NVIDIA
@@ -294,6 +312,7 @@ echo "Data:     $DATA"
 echo "Sandbox read roots: $READ_ROOTS_TOML"
 echo "Sandbox path roots: $PATH_ROOTS_TOML"
 echo "Sandbox ld roots:   $LD_ROOTS_TOML"
+echo "Sandbox profile:    $PROFILE"
 echo
 echo "Run:"
 echo "  cd /path/to/project"

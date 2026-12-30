@@ -51,9 +51,13 @@ affected capability (see [Troubleshooting](#troubleshooting)).
 `~/.local/bin/harness-k` launcher (workspace = the directory you run it from;
 refuses `$HOME` and `/`) and `~/.local/share/harness-k/` (data). It reuses
 `~/.venv` when usable, never creates one, and never runs sudo/pacman.
-Knobs: `HARNESS_K_BASE_URL`, `HARNESS_K_MODEL`. Ensure `~/.local/bin` is on
-PATH (`fish_add_path $HOME/.local/bin` for fish), then run `harness-k` from
-any project directory; extra args pass through to `main.py`.
+Knobs: `HARNESS_K_BASE_URL`, `HARNESS_K_MODEL`. The installer also picks the
+sandbox default profile by detection: GPU devices present →
+`workspace-gpu` (no address-space cap so `import torch` works, 8-thread
+BLAS/OMP caps, sandbox-local caches, NVIDIA device nodes bound); otherwise
+`workspace-network`. Ensure `~/.local/bin` is on PATH (`fish_add_path
+$HOME/.local/bin` for fish), then run `harness-k` from any project directory;
+extra args pass through to `main.py`.
 
 ## Configuration
 
